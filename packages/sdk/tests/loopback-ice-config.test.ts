@@ -33,6 +33,8 @@ const ICE_SERVER_ALLOWLIST: Record<string, string> = {
   'packages/sdk/tests/sdk.test.ts':
     'asserts getConfiguration() echoes the config; never gathers candidates',
   'packages/sdk/tests/loopback-ice-config.test.ts': 'this guard',
+  'packages/sdk/tests/prewarm-ice-servers.test.ts':
+    'resolves an IP-literal and a .invalid url only; never creates a peer connection or gathers',
 }
 
 const EXAMPLES_DIR = join(REPO_ROOT, 'examples')

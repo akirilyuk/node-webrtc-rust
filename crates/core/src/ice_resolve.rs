@@ -214,6 +214,34 @@ pub(crate) async fn resolve_ice_servers(servers: Vec<IceServer>) -> Vec<IceServe
     out
 }
 
+/// Fills the process-wide resolve cache for `servers` and returns one notice per url that
+/// could not be resolved (same text as the dropped-url notices of a PC creation, also written
+/// to stderr and `log::warn!`). A later `resolve_ice_servers` for the same servers then hits
+/// the cache and does no lookup.
+pub async fn prewarm_ice_servers(servers: Vec<IceServer>) -> Vec<String> {
+    let skipped = prewarm_with(servers, default_lookup, resolve_timeout(), global_cache()).await;
+    for notice in &skipped {
+        eprintln!("{notice}");
+        log::warn!("{notice}");
+    }
+    skipped
+}
+
+pub(crate) async fn prewarm_with<F, Fut>(
+    servers: Vec<IceServer>,
+    resolver: F,
+    timeout: Duration,
+    cache: &Cache,
+) -> Vec<String>
+where
+    F: Fn(String) -> Fut + Clone + Send + Sync + 'static,
+    Fut: Future<Output = io::Result<Vec<SocketAddr>>> + Send + 'static,
+{
+    resolve_with_notices(servers, resolver, timeout, cache)
+        .await
+        .1
+}
+
 /// One line per url dropped by [`resolve_with_notices`]. Carries no credentials: ICE
 /// usernames and passwords are separate fields, never part of the url.
 pub(crate) fn skip_notice(url: &str, timeout_ms: u128, reason: &str) -> String {
@@ -554,6 +582,51 @@ mod tests {
         assert_eq!(out[0].urls, vec!["stun:9.9.9.9:19302"]);
         assert!(skipped.is_empty());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prewarm_then_resolve_hits_cache_without_lookup() {
+        let cache = Cache::default();
+        let (calls, resolver) = scripted(vec!["stall", "ok"]);
+        let skipped = prewarm_with(
+            vec![server("stun:stun.example:19302")],
+            resolver.clone(),
+            Duration::from_millis(2_000),
+            &cache,
+        )
+        .await;
+        assert!(skipped.is_empty());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let out = resolve_with(
+            vec![server("stun:stun.example:19302")],
+            resolver,
+            Duration::from_millis(2_000),
+            &cache,
+        )
+        .await;
+        assert_eq!(out[0].urls, vec!["stun:9.9.9.9:19302"]);
+        assert_eq!(calls.load(Ordering::SeqCst), 2, "no lookup after pre-warm");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prewarm_reports_skipped_url() {
+        let cache = Cache::default();
+        let (_calls, resolver) = scripted(vec!["stall", "stall"]);
+        let skipped = prewarm_with(
+            vec![server("stun:stun.example:19302")],
+            resolver,
+            Duration::from_millis(2_000),
+            &cache,
+        )
+        .await;
+        assert_eq!(
+            skipped,
+            vec![skip_notice(
+                "stun:stun.example:19302",
+                2_000,
+                "timed out (2 attempts)"
+            )]
+        );
     }
 
     #[tokio::test(start_paused = true)]

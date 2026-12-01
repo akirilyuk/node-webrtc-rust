@@ -48,6 +48,17 @@ impl From<IceServer> for JsRTCIceServer {
     }
 }
 
+/// Resolves the hostnames of `ice_servers` into the process-wide ICE resolve cache, so a later
+/// peer connection creation does no DNS lookup for them. Returns one notice per url that could
+/// not be resolved (those urls would be dropped by a peer connection created now).
+#[napi]
+pub async fn prewarm_ice_servers(ice_servers: Vec<JsRTCIceServer>) -> Vec<String> {
+    node_webrtc_rust_core::prewarm_ice_servers(
+        ice_servers.into_iter().map(IceServer::from).collect(),
+    )
+    .await
+}
+
 /// Peer connection configuration exposed to JavaScript.
 #[napi(object)]
 #[derive(Debug, Clone, Default)]

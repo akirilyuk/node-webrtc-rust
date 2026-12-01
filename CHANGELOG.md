@@ -8,6 +8,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.23.2] - 2026-12-01
+
 ### Added
 
 - **sdk / core:** `prewarmIceServers(iceServers)` resolves STUN/TURN hostnames into the process-wide ICE resolve cache and returns `{ skipped }`, one notice per url that could not be resolved. A service calls it at boot (and refreshes it) so the first peer connection no longer pays a cold DNS stall.

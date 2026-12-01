@@ -22,6 +22,7 @@ pub use data_channel::*;
 pub use debug::{debug_event, debug_fn, is_debug_enabled, set_debug_enabled};
 pub use error::CoreError;
 pub use events::*;
+pub use ice_resolve::prewarm_ice_servers;
 pub use media::{PcmSample, *};
 pub use offer_answer::{AnswerOptions, OfferOptions};
 pub use peer_connection::*;

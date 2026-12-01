@@ -72,6 +72,12 @@ export interface JsRtcIceServer {
   credential?: string
   credentialType?: string
 }
+/**
+ * Resolves the hostnames of `ice_servers` into the process-wide ICE resolve cache, so a later
+ * peer connection creation does no DNS lookup for them. Returns one notice per url that could
+ * not be resolved (those urls would be dropped by a peer connection created now).
+ */
+export declare function prewarmIceServers(iceServers: Array<JsRtcIceServer>): Promise<Array<string>>
 /** Peer connection configuration exposed to JavaScript. */
 export interface JsRtcConfiguration {
   iceServers?: Array<JsRtcIceServer>

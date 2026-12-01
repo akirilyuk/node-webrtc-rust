@@ -23,8 +23,8 @@ pub use conference::{
     JsParticipantMutedEvent, JsRoomErrorEvent, JsRoomOptions,
 };
 pub use config::{
-    JsRTCAnswerOptions, JsRTCConfiguration, JsRTCIceCandidate, JsRTCIceServer, JsRTCOfferOptions,
-    JsRTCSessionDescription,
+    prewarm_ice_servers, JsRTCAnswerOptions, JsRTCConfiguration, JsRTCIceCandidate, JsRTCIceServer,
+    JsRTCOfferOptions, JsRTCSessionDescription,
 };
 pub use data_channel::{JsRTCDataChannel, JsRTCDataChannelInit};
 pub use media::{JsLocalAudioTrack, JsMediaStream, JsMediaStreamTrack};

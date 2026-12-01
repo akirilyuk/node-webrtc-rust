@@ -501,3 +501,13 @@ node-webrtc-rust is source-available under the [Business Source License 1.1](htt
 - Versions 0.13.4 and earlier were published under the MIT License and remain MIT.
 
 The LICENSE file is the binding text; this summary is not. Vendored third-party code keeps its own licenses, see THIRD_PARTY_NOTICES.md in the repository.
+
+## Pre-warming ICE DNS
+
+`prewarmIceServers(iceServers)` resolves STUN/TURN hostnames into the process-wide ICE resolve cache, so the first `RTCPeerConnection` created with those servers does no DNS lookup. A service calls it at boot and refreshes it while it lives. It returns `{ skipped: string[] }`, one notice per url that could not be resolved (a peer connection created now would drop that url); an empty list means every hostname is cached.
+
+```ts
+import { prewarmIceServers } from '@node-webrtc-rust/sdk'
+
+const { skipped } = await prewarmIceServers([{ urls: 'stun:stun.l.google.com:19302' }])
+```

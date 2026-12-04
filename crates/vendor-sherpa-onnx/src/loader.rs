@@ -40,16 +40,16 @@ pub(crate) fn clamp_to_cpu_limit(threads: i32) -> i32 {
     }
 }
 
-/// CPUs this process may use, computed once and logged once (`cpus=<n>`): the smaller of the CPU
-/// affinity count and the cgroup CPU quota (same algorithm as the sherpa-onnx cgroup-threads patch).
-/// `None` means no limit is known (non-Linux).
+/// CPUs this process may use, computed once and logged once (`cpus=<n>`): the smaller of the
+/// `sched_getaffinity` count and the cgroup CPU quota rounded up. This is the same algorithm as
+/// the sherpa-onnx cgroup-threads patch (`GetCpuLimit`), so the loader and sherpa agree.
+/// `std::thread::available_parallelism` is not used: it applies the quota itself and rounds it
+/// down (1.5 CPUs → 1, where sherpa says 2). `None` means no limit is known (non-Linux).
 pub(crate) fn cpu_limit() -> Option<usize> {
     static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
     *LIMIT.get_or_init(|| {
         let limit = if cfg!(target_os = "linux") {
-            // On Linux std reports the affinity mask size (and also applies the cgroup quota).
-            let affinity = std::thread::available_parallelism().ok().map(|n| n.get());
-            compute_cpu_limit(affinity, std::path::Path::new("/sys/fs/cgroup"))
+            compute_cpu_limit(affinity_count(), std::path::Path::new("/sys/fs/cgroup"))
         } else {
             None
         };
@@ -61,6 +61,26 @@ pub(crate) fn cpu_limit() -> Option<usize> {
         }
         limit
     })
+}
+
+/// Number of CPUs in this process's affinity mask (`sched_getaffinity`), without any cgroup quota.
+#[cfg(target_os = "linux")]
+pub(crate) fn affinity_count() -> Option<usize> {
+    // SAFETY: `set` is a plain bitmask, zero-initialised and passed with its own size.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) != 0 {
+            return None;
+        }
+        usize::try_from(libc::CPU_COUNT(&set))
+            .ok()
+            .filter(|&n| n > 0)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn affinity_count() -> Option<usize> {
+    None
 }
 
 /// min(affinity, ceil(cgroup v2 `cpu.max` quota/period), ceil(cgroup v1 quota/period)), at least 1.
@@ -330,7 +350,10 @@ pub fn reset_create_counters() {
 
 #[cfg(test)]
 mod thread_env_tests {
-    use super::{compute_cpu_limit, lid_num_threads, parse_thread_env, stt_num_threads};
+    use super::{
+        clamp_to_cpu_limit, compute_cpu_limit, cpu_limit, lid_num_threads, parse_thread_env,
+        stt_num_threads,
+    };
 
     struct EnvGuard {
         key: &'static str,
@@ -371,8 +394,11 @@ mod thread_env_tests {
         {
             let _lid = EnvGuard::set("SHERPA_LID_NUM_THREADS", "3");
             let _stt = EnvGuard::set("SHERPA_STT_NUM_THREADS", "2");
-            assert_eq!(lid_num_threads(), 3);
-            assert_eq!(stt_num_threads(), 2);
+            // Values are capped at the CPUs this process may use.
+            let cap = cpu_limit().map_or(i32::MAX, |c| c as i32);
+            assert_eq!(lid_num_threads(), 3.min(cap));
+            assert_eq!(stt_num_threads(), 2.min(cap));
+            assert_eq!(clamp_to_cpu_limit(i32::MAX), cap);
             assert_eq!(parse_thread_env("SHERPA_LID_NUM_THREADS"), Some(3));
             assert_eq!(parse_thread_env("SHERPA_STT_NUM_THREADS"), Some(2));
         }
@@ -395,6 +421,11 @@ mod thread_env_tests {
         assert_eq!(compute_cpu_limit(Some(40), &one), Some(1));
         let frac = case("frac", &[("cpu.max", "150000 100000\n")]);
         assert_eq!(compute_cpu_limit(None, &frac), Some(2));
+        assert_eq!(
+            compute_cpu_limit(Some(40), &frac),
+            Some(2),
+            "a 1.5 CPU quota rounds up, like sherpa's GetCpuLimit"
+        );
         let max = case("max", &[("cpu.max", "max 100000\n")]);
         assert_eq!(compute_cpu_limit(None, &max), None);
         assert_eq!(compute_cpu_limit(Some(40), &max), Some(40));
@@ -425,5 +456,24 @@ mod thread_env_tests {
         );
         assert_eq!(compute_cpu_limit(Some(8), &four), Some(4));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn affinity_count_ignores_cgroup_quota() {
+        let status = std::fs::read_to_string("/proc/self/status").expect("read /proc/self/status");
+        let list = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Cpus_allowed_list:"))
+            .expect("Cpus_allowed_list")
+            .trim();
+        let expected: usize = list
+            .split(',')
+            .map(|range| match range.split_once('-') {
+                Some((a, b)) => b.parse::<usize>().unwrap() - a.parse::<usize>().unwrap() + 1,
+                None => 1,
+            })
+            .sum();
+        assert_eq!(super::affinity_count(), Some(expected));
     }
 }

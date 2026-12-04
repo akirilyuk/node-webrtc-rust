@@ -18,10 +18,6 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **helpers:** `VoiceAgentSessionHost` and `SessionPod` options `answerTimeoutMs` (offer sent → answer applied, default `DEFAULT_ANSWER_TIMEOUT_MS` = 30000) and `connectTimeoutMs` (answer applied → connectionState `connected`, default `DEFAULT_CONNECT_TIMEOUT_MS` = 30000; a replacement offered after transport loss adds `transportDisconnectGraceMs`). `0` disables either bound. `PeerDisconnectReason` gains `'answer-timeout'` and `'connect-timeout'`, and `VoiceSessionHandler.onPeerSignalingLost` now receives the reason as an optional second argument.
 
-### Security
-
-- **helpers:** a client that stays on signaling without answering the host's offer, or answers and never connects, no longer holds its session, voice agent and session-budget slot for as long as it keeps its signaling socket open. The host's transport timers started only once ICE moved, and `SessionPod`'s never-connected grace only once the peer count was zero, so any client with signaling access could exhaust a host's capacity. The host now closes such a peer when `answerTimeoutMs` or `connectTimeoutMs` expires (one metadata-only log line naming the phase), and a `SessionPod` then tears the session down through its existing never-connected path.
-
 ### Fixed
 
 - **core (sherpa):** sherpa thread pools are now capped at the number of CPUs the process may use (CPU affinity and cgroup quota). Models loaded in a small container no longer start host-sized ONNX Runtime thread pools.
@@ -33,6 +29,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **mixer:** isolated mix groups fail closed. A member left alone in a group, a member whose last allowed source left, and a client removed from its group (`removeInput`, `removeFromGroup`, or a `setGroupMembers` that drops it) now keep an empty route (hear nobody) instead of losing it and hearing every participant on the graph. `setListenerSources(listener, [])` now means "hear nobody"; `clearListenerRoutes(listener)` is the explicit way back to hear-everyone. A targeted `playAudio` clip that ends restores the listener's previous hear-everyone route. Reported by @arhuman (KwalitAI).
 
 - **signaling:** `SignalingServer` and `SignalingClient` validate each message's shape before use and ignore malformed ones; rejected messages are logged once per source IP per 10 minutes. A non-object message or a join without a string `peerId` no longer throws out of the ws listener and exits the process; any other handler error closes only that socket (code 1011). Messages are capped at 256 KiB (`maxPayloadBytes`) and each connection at a burst of 200 messages refilled at 50/s (`rateLimit`); a connection over either limit is closed. A WebSocket protocol error from one client (invalid UTF-8, oversized frame) closes only that connection instead of exiting the process. Reported by @arhuman (KwalitAI).
+
+- **helpers:** a client that stays on signaling without answering the host's offer, or answers and never connects, no longer holds its session, voice agent and session-budget slot for as long as it keeps its signaling socket open. The host's transport timers started only once ICE moved, and `SessionPod`'s never-connected grace only once the peer count was zero, so any client with signaling access could exhaust a host's capacity. The host now closes such a peer when `answerTimeoutMs` or `connectTimeoutMs` expires (one metadata-only log line naming the phase), and a `SessionPod` then tears the session down through its existing never-connected path.
 
 ## [0.23.3] - 2026-12-04
 

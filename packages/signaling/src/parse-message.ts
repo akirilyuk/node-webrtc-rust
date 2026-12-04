@@ -1,5 +1,17 @@
 import type { SignalingMessage } from './types'
 
+/** Result of {@link validateSignalingMessage}: a message, or a metadata-only rejection reason. */
+export type SignalingValidation = { message: SignalingMessage } | { reason: string }
+
+const KNOWN_TYPES = new Set([
+  'join',
+  'offer',
+  'answer',
+  'ice-candidate',
+  'peer-joined',
+  'peer-left',
+])
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -8,57 +20,69 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
 }
 
+/** Required fields per message type: `s` non-empty string, `r` string (empty allowed), `o` object. */
+const FIELDS: Record<string, Array<[string, 's' | 'r' | 'o']>> = {
+  join: [
+    ['room', 'r'],
+    ['peerId', 's'],
+  ],
+  offer: [
+    ['room', 'r'],
+    ['peerId', 's'],
+    ['targetPeerId', 's'],
+    ['sdp', 'o'],
+  ],
+  answer: [
+    ['room', 'r'],
+    ['peerId', 's'],
+    ['targetPeerId', 's'],
+    ['sdp', 'o'],
+  ],
+  'ice-candidate': [
+    ['room', 'r'],
+    ['peerId', 's'],
+    ['targetPeerId', 's'],
+    ['candidate', 'o'],
+  ],
+  'peer-joined': [['peerId', 's']],
+  'peer-left': [['peerId', 's']],
+}
+
 /**
  * Parses and shape-validates one signaling wire message (server and client side).
  *
- * Returns `null` for anything that is not valid JSON, not a plain object with a known string
- * `type`, or lacks the fields the handlers dereference. Never throws.
+ * Rejections carry a reason naming the message type (only when it is a known type) and the
+ * failed field. The reason never contains the raw payload. Never throws.
  */
-export function parseSignalingMessage(raw: string): SignalingMessage | null {
+export function validateSignalingMessage(raw: string): SignalingValidation {
   let value: unknown
   try {
     value = JSON.parse(raw)
   } catch {
-    return null
+    return { reason: 'not valid JSON' }
   }
-  if (!isRecord(value) || typeof value.type !== 'string') {
-    return null
+  if (!isRecord(value)) {
+    return { reason: 'not a JSON object' }
   }
+  if (typeof value.type !== 'string') {
+    return { reason: 'missing string type' }
+  }
+  if (!KNOWN_TYPES.has(value.type)) {
+    return { reason: 'unknown type' }
+  }
+  for (const [field, kind] of FIELDS[value.type]) {
+    const v = value[field]
+    const ok =
+      kind === 's' ? isNonEmptyString(v) : kind === 'r' ? typeof v === 'string' : isRecord(v)
+    if (!ok) {
+      return { reason: `type=${value.type} invalid field ${field}` }
+    }
+  }
+  return { message: value as unknown as SignalingMessage }
+}
 
-  switch (value.type) {
-    case 'join':
-      if (isNonEmptyString(value.peerId) && typeof value.room === 'string') {
-        return value as SignalingMessage
-      }
-      return null
-    case 'offer':
-    case 'answer':
-      if (
-        typeof value.room === 'string' &&
-        isNonEmptyString(value.peerId) &&
-        isNonEmptyString(value.targetPeerId) &&
-        isRecord(value.sdp)
-      ) {
-        return value as SignalingMessage
-      }
-      return null
-    case 'ice-candidate':
-      if (
-        typeof value.room === 'string' &&
-        isNonEmptyString(value.peerId) &&
-        isNonEmptyString(value.targetPeerId) &&
-        isRecord(value.candidate)
-      ) {
-        return value as SignalingMessage
-      }
-      return null
-    case 'peer-joined':
-    case 'peer-left':
-      if (isNonEmptyString(value.peerId)) {
-        return value as SignalingMessage
-      }
-      return null
-    default:
-      return null
-  }
+/** Like {@link validateSignalingMessage}, returning `null` for any rejected message. */
+export function parseSignalingMessage(raw: string): SignalingMessage | null {
+  const result = validateSignalingMessage(raw)
+  return 'message' in result ? result.message : null
 }

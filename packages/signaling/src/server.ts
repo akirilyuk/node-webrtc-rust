@@ -4,7 +4,7 @@ import { createServer, type Server as HttpServer } from 'http'
 import { WebSocket, WebSocketServer } from 'ws'
 
 import { debugEvent, debugFn } from './debug'
-import { parseSignalingMessage } from './parse-message'
+import { validateSignalingMessage } from './parse-message'
 import type { SignalingMessage, SignalingServerOptions } from './types'
 
 interface Peer {
@@ -198,11 +198,17 @@ export class SignalingServer extends EventEmitter {
   }
 
   private handleMessage(socket: WebSocket, raw: string, setPeer: (peer: Peer) => void): void {
-    const message = parseSignalingMessage(raw)
-    if (!message) {
-      debugEvent('signaling::SignalingServer', 'message', 'ignored malformed message')
+    const result = validateSignalingMessage(raw)
+    if (!('message' in result)) {
+      debugEvent(
+        'signaling::SignalingServer',
+        'message',
+        `ignored malformed message: ${result.reason}`,
+      )
+      console.warn(`[signaling] ignored malformed message: ${result.reason}`)
       return
     }
+    const message = result.message
 
     debugEvent('signaling::SignalingServer', 'message', `type=${message.type}`)
 

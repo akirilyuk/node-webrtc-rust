@@ -1,8 +1,8 @@
 import { WebSocket } from 'ws'
-import { afterAll, beforeAll, describe, expect, test } from 'vitest'
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest'
 
 import { SignalingClient, SignalingServer } from '../src'
-import { parseSignalingMessage } from '../src/parse-message'
+import { parseSignalingMessage, validateSignalingMessage } from '../src/parse-message'
 
 const sdp = { type: 'offer', sdp: 'v=0' }
 
@@ -125,5 +125,61 @@ describe('SignalingServer malformed messages', () => {
     a.disconnect()
     b.disconnect()
     expect(crashes).toEqual([])
+  })
+
+  test('handler throw closes only that socket', async () => {
+    const url = `ws://127.0.0.1:${server.port}`
+    const c = new SignalingClient({ url, room: 'r2', peerId: 'c' })
+    await c.connect()
+    // c's join is processed server-side only once a later peer in r2 is announced to c; the
+    // spy below must not be consumed by c's own join.
+    const x = new SignalingClient({ url, room: 'r2', peerId: 'x' })
+    const sawX = new Promise<string>((resolve) => c.once('peer-joined', resolve))
+    await x.connect()
+    await expect(sawX).resolves.toBe('x')
+    let cDisconnected = false
+    c.once('disconnected', () => {
+      cDisconnected = true
+    })
+
+    const spy = vi
+      .spyOn(SignalingServer.prototype as unknown as { handleMessage: () => void }, 'handleMessage')
+      .mockImplementationOnce(() => {
+        throw new Error('boom')
+      })
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const w = new WebSocket(url)
+      await new Promise<void>((resolve, reject) => {
+        w.once('open', () => resolve())
+        w.once('error', reject)
+      })
+      const closed = new Promise<number>((resolve) => w.once('close', (code) => resolve(code)))
+      w.send('{"type":"join","room":"r2","peerId":"w"}')
+      await expect(closed).resolves.toBe(1011)
+    } finally {
+      spy.mockRestore()
+      errSpy.mockRestore()
+    }
+
+    expect(cDisconnected).toBe(false)
+    const d = new SignalingClient({ url, room: 'r2', peerId: 'd' })
+    const sawD = new Promise<string>((resolve) => c.once('peer-joined', resolve))
+    await d.connect()
+    await expect(sawD).resolves.toBe('d')
+    expect(crashes).toEqual([])
+    c.disconnect()
+    d.disconnect()
+    x.disconnect()
+  })
+})
+
+describe('validateSignalingMessage reasons', () => {
+  test('names the failed field and never echoes the payload', () => {
+    expect(validateSignalingMessage('{"type":"join","peerId":"","room":"r"}')).toEqual({
+      reason: 'type=join invalid field peerId',
+    })
+    const result = validateSignalingMessage('{"type":"SECRET-PAYLOAD"}')
+    expect(result).toEqual({ reason: 'unknown type' })
   })
 })

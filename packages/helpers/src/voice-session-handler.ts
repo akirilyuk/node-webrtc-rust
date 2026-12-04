@@ -44,8 +44,24 @@ export interface VoiceSessionContext {
 /**
  * Implement this in your app (see `examples/voice-agent-local-sherpa-multi-client/src/voice-handler.ts`).
  */
-/** Why a peer went away; see {@link VoiceSessionHandler.onPeerDisconnected}. */
-export type PeerDisconnectReason = 'hangup' | 'transport' | 'other'
+/**
+ * Why a peer went away; see {@link VoiceSessionHandler.onPeerDisconnected} and
+ * {@link VoiceSessionHandler.onPeerSignalingLost}.
+ *
+ * - `'hangup'`: the client ended the session (`client_hangup`, or it closed its control channel).
+ * - `'transport'`: the transport disconnect grace expired.
+ * - `'answer-timeout'`: the peer did not answer an offer within `answerTimeoutMs`.
+ * - `'connect-timeout'`: the peer answered but did not connect within `connectTimeoutMs`.
+ * - `'other'`: anything else (signaling left, host close, connect stall, setup error).
+ *
+ * New values may be added; treat unknown values like `'other'`.
+ */
+export type PeerDisconnectReason =
+  | 'hangup'
+  | 'transport'
+  | 'answer-timeout'
+  | 'connect-timeout'
+  | 'other'
 
 export interface VoiceSessionHandler {
   /**
@@ -67,7 +83,9 @@ export interface VoiceSessionHandler {
   /**
    * Called when a browser peer disconnects (before teardown).
    * `reason` is `'hangup'` for an intentional client end (`client_hangup` or the client closing
-   * its control data channel), `'transport'` when the transport grace expired, else `'other'`.
+   * its control data channel), `'transport'` when the transport grace expired, else `'other'`
+   * (see {@link PeerDisconnectReason}; the connect-phase reasons only reach
+   * {@link onPeerSignalingLost}, since such a peer never became transport-ready).
    */
   onPeerDisconnected?: (
     ctx: VoiceSessionContext,
@@ -79,8 +97,15 @@ export interface VoiceSessionHandler {
    * (peer-left or transport closed before {@link onPeerTransportReady}).
    * After transport-ready, teardown uses {@link onPeerDisconnected} even if
    * {@link onPeerConnected} has not fired yet.
+   *
+   * `reason` is `'answer-timeout'` / `'connect-timeout'` when the host closed a peer that never
+   * answered its offer or never connected (`answerTimeoutMs` / `connectTimeoutMs`),
+   * `'transport'` when the transport grace expired, else `'other'`.
    */
-  onPeerSignalingLost?: (ctx: VoiceSessionContext) => void | Promise<void>
+  onPeerSignalingLost?: (
+    ctx: VoiceSessionContext,
+    reason?: PeerDisconnectReason,
+  ) => void | Promise<void>
 
   /**
    * Called for each pipeline event: VAD (`user_speaking_*`), STT (`user_speech_*`),

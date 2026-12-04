@@ -18,6 +18,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **core (sherpa):** sherpa thread pools are now capped at the number of CPUs the process may use (CPU affinity and cgroup quota). Models loaded in a small container no longer start host-sized ONNX Runtime thread pools.
 
+- **helpers:** a client that left signaling before its transport connected (it received the offer and left before answering, or left while ICE was still checking) no longer keeps its session open forever. The transport disconnect grace closed a peer only when its connection was `disconnected`, `failed` or `closed`, so a peer stuck in `new` or `connecting` stayed in `VoiceAgentSessionHost`: the host kept counting it, its slot stayed allocated, and a `SessionPod` waiting for zero connections never tore the session down. When the grace (`transportDisconnectGraceMs`) expires, the host now also closes a peer whose client left signaling and whose transport never got established. A client still on signaling keeps today's behaviour.
+
+### Security
+
+- **mixer:** isolated mix groups fail closed. A member left alone in a group, a member whose last allowed source left, and a client removed from its group (`removeInput`, `removeFromGroup`, or a `setGroupMembers` that drops it) now keep an empty route (hear nobody) instead of losing it and hearing every participant on the graph. `setListenerSources(listener, [])` now means "hear nobody"; `clearListenerRoutes(listener)` is the explicit way back to hear-everyone. A targeted `playAudio` clip that ends restores the listener's previous hear-everyone route. Reported by @arhuman (KwalitAI).
+
+- **signaling:** `SignalingServer` and `SignalingClient` validate each message's shape before use and ignore malformed ones; rejected messages are logged once per source IP per 10 minutes. A non-object message or a join without a string `peerId` no longer throws out of the ws listener and exits the process; any other handler error closes only that socket (code 1011). Messages are capped at 256 KiB (`maxPayloadBytes`) and each connection at a burst of 200 messages refilled at 50/s (`rateLimit`); a connection over either limit is closed. A WebSocket protocol error from one client (invalid UTF-8, oversized frame) closes only that connection instead of exiting the process. Reported by @arhuman (KwalitAI).
+
 ## [0.23.3] - 2026-12-04
 
 ### Fixed

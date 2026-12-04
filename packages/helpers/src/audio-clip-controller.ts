@@ -375,7 +375,10 @@ export class AudioClipController {
         hadExplicit: current != null,
         previousSources: current != null ? [...current] : null,
       })
+      // The flag reflects the route as it was at this pin: an explicit route (a group placed
+      // the listener while an earlier play was active) must never be reopened later.
       if (current == null) this.implicitRouteListeners.add(listenerId)
+      else this.implicitRouteListeners.delete(listenerId)
       graph.setListenerSources(listenerId, nextSources)
     }
   }

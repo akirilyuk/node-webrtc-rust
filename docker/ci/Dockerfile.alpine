@@ -14,6 +14,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     PATH=/usr/local/cargo/bin:$PATH
 
 COPY scripts/ci/build-sherpa-onnx-musl-libs.sh /usr/local/bin/build-sherpa-onnx-musl-libs.sh
+COPY scripts/ci/patches /usr/local/bin/patches
 RUN chmod +x /usr/local/bin/build-sherpa-onnx-musl-libs.sh \
   && build-sherpa-onnx-musl-libs.sh
 

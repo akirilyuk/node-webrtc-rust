@@ -19,6 +19,7 @@ case "$KIND" in
       scripts/ci/install-alpine-native-toolchain.sh
       scripts/ci/build-sherpa-onnx-musl-libs.sh
     )
+    while IFS= read -r f; do PATHS+=("$f"); done < <(find scripts/ci/patches -type f | LC_ALL=C sort)
     ;;
   *)
     echo "usage: $0 glibc|alpine" >&2

@@ -15,7 +15,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 SHERPA_VERSION="${SHERPA_ONNX_VERSION:-1.13.2}"
 PREFIX="${SHERPA_MUSL_PREFIX:-/opt/sherpa-musl}"
-MARKER="$PREFIX/.sherpa-musl-v${SHERPA_VERSION}"
+PATCH_DIR="${SHERPA_PATCH_DIR:-$(cd "$(dirname "$0")" && pwd)/patches}"
+shopt -s nullglob
+PATCHES=("$PATCH_DIR"/sherpa-onnx-"${SHERPA_VERSION}"-*.patch)
+shopt -u nullglob
+# Fail closed: 1.13.2 libs must never be built without the LID probe patch.
+if [[ "$SHERPA_VERSION" == "1.13.2" ]] && ((${#PATCHES[@]} == 0)); then
+  echo "ERROR: sherpa patch dir $PATCH_DIR has no patches; refusing to build unpatched 1.13.2 libs" >&2
+  exit 1
+fi
+# The marker carries a hash of the patch set, so libs cached without a patch are rebuilt.
+if ((${#PATCHES[@]})); then
+  PATCH_HASH="$(cat "${PATCHES[@]}" | sha256sum | cut -c1-12)"
+else
+  PATCH_HASH="none"
+fi
+MARKER="$PREFIX/.sherpa-musl-v${SHERPA_VERSION}-p${PATCH_HASH}"
 
 if [[ -f "$MARKER" ]]; then
   echo "==> Sherpa musl libs already built ($MARKER)"
@@ -47,6 +62,19 @@ if [[ ! -d "$SRC/.git" ]]; then
   rm -rf "$SRC"
   git clone --depth 1 --branch "v${SHERPA_VERSION}" \
     https://github.com/k2-fsa/sherpa-onnx.git "$SRC"
+fi
+
+# Restore the pristine tree, then apply every checked-in patch; a patch that does not apply fails the build.
+git -C "$SRC" checkout -- .
+for patch in "${PATCHES[@]}"; do
+  echo "==> Applying $(basename "$patch")"
+  git -C "$SRC" apply --check "$patch"
+  git -C "$SRC" apply "$patch"
+done
+LID_IMPL="$SRC/sherpa-onnx/csrc/spoken-language-identification-impl.cc"
+if ((${#PATCHES[@]})) && ! grep -q "SetIntraOpNumThreads" "$LID_IMPL"; then
+  echo "ERROR: LID probe thread patch missing from $LID_IMPL" >&2
+  exit 1
 fi
 
 BUILD="$PREFIX/build"

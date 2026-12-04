@@ -107,7 +107,7 @@ runs:
         TAR_OPTIONS: ${{ env.RAM_TARGET_TAR_OPTIONS }}
       with:
         path: target
-        key: cargo-tgt-v1-${{ inputs.profile }}-${{ inputs.target }}-${{ inputs.cache_prefix }}-${{ hashFiles('Cargo.lock', 'docker/ci/Dockerfile', 'docker/ci/Dockerfile.alpine', 'scripts/ci/install-alpine-native-toolchain.sh', 'scripts/ci/build-sherpa-onnx-musl-libs.sh') }}
+        key: cargo-tgt-v1-${{ inputs.profile }}-${{ inputs.target }}-${{ inputs.cache_prefix }}-${{ hashFiles('Cargo.lock', 'docker/ci/Dockerfile', 'docker/ci/Dockerfile.alpine', 'scripts/ci/install-alpine-native-toolchain.sh', 'scripts/ci/build-sherpa-onnx-musl-libs.sh', 'scripts/ci/patches/**') }}
 
     - name: Cache Cargo registry (Swatinem; targets disabled)
       if: steps.resolve.outputs.build_required == 'true'
@@ -225,7 +225,7 @@ runs:
         TAR_OPTIONS: ${{ env.RAM_TARGET_TAR_OPTIONS }}
       with:
         path: target
-        key: cargo-tgt-v1-${{ inputs.profile }}-${{ inputs.target }}-${{ inputs.cache_prefix }}-${{ hashFiles('Cargo.lock', 'docker/ci/Dockerfile', 'docker/ci/Dockerfile.alpine', 'scripts/ci/install-alpine-native-toolchain.sh', 'scripts/ci/build-sherpa-onnx-musl-libs.sh') }}
+        key: cargo-tgt-v1-${{ inputs.profile }}-${{ inputs.target }}-${{ inputs.cache_prefix }}-${{ hashFiles('Cargo.lock', 'docker/ci/Dockerfile', 'docker/ci/Dockerfile.alpine', 'scripts/ci/install-alpine-native-toolchain.sh', 'scripts/ci/build-sherpa-onnx-musl-libs.sh', 'scripts/ci/patches/**') }}
 
     - name: Stage artifact directory
       if: inputs.upload_artifact == 'true'

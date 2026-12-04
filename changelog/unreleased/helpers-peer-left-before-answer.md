@@ -1,0 +1,3 @@
+### Fixed
+
+- **helpers:** a client that left signaling before its transport connected (it received the offer and left before answering, or left while ICE was still checking) no longer keeps its session open forever. The transport disconnect grace closed a peer only when its connection was `disconnected`, `failed` or `closed`, so a peer stuck in `new` or `connecting` stayed in `VoiceAgentSessionHost`: the host kept counting it, its slot stayed allocated, and a `SessionPod` waiting for zero connections never tore the session down. When the grace (`transportDisconnectGraceMs`) expires, the host now also closes a peer whose client left signaling and whose transport never got established. A client still on signaling keeps today's behaviour.

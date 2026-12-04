@@ -1673,6 +1673,7 @@ export class VoiceAgentSessionHost {
       const pc = session.pc
       const iceState = pc.iceConnectionState
       const connState = pc.connectionState
+      const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
       if (
         iceState === 'disconnected' ||
         iceState === 'failed' ||
@@ -1681,8 +1682,18 @@ export class VoiceAgentSessionHost {
         connState === 'failed' ||
         connState === 'closed'
       ) {
-        const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
         this.log(`[${tag} ${peerId}] transport still down after ${graceMs}ms — closing peer`)
+        this.voidCloseClient(peerId, session)
+        return
+      }
+      // The client left signaling before its transport was established (no answer, or ICE still
+      // checking): no state change will ever arrive, so `new` / `connecting` would stay forever.
+      const established =
+        connState === 'connected' || iceState === 'connected' || iceState === 'completed'
+      if (session.signalingLeft && !established) {
+        this.log(
+          `[${tag} ${peerId}] transport never established (connection=${connState} ice=${iceState}) ${graceMs}ms after the client left signaling — closing peer`,
+        )
         this.voidCloseClient(peerId, session)
       }
     }, graceMs)

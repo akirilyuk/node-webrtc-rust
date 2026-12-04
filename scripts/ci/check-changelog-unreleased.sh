@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # PRs must not add lines under "## [Unreleased]" in CHANGELOG.md: add a fragment
 # changelog/unreleased/<slug>.md instead (see changelog/unreleased/README.md).
-# Release prep (the PR adds a new "## [X.Y.Z]" heading) is exempt. Every fragment is validated.
+# Release prep is exempt: the PR adds a "## [X.Y.Z]" heading for a version that is not a heading in the
+# base CHANGELOG.md (re-adding or editing an existing version heading does not exempt). Every fragment is validated.
 #
 # Usage: check-changelog-unreleased.sh [base-branch]   (default: $GITHUB_BASE_REF or main)
 #   Diffs origin/<base>...HEAD. CHANGELOG_BASE_REF overrides the whole ref (tests).
@@ -40,8 +41,18 @@ node scripts/changelog-assemble.mjs --check --root "$ROOT" || status=1
 # 2. CHANGELOG.md diff: no added lines inside [Unreleased] unless this is release prep.
 diff_out="$(git diff -U0 "$BASE_REF"...HEAD -- CHANGELOG.md)"
 if [[ -n "$diff_out" ]]; then
-  if grep -qE '^\+## \[[0-9]+\.[0-9]+\.[0-9]+' <<<"$diff_out"; then
-    echo "release prep: new version heading added, [Unreleased] edits allowed"
+  # Versions that are "## [X.Y.Z]" headings in the base file (missing base file = none).
+  base_versions="$(git show "$BASE_REF:CHANGELOG.md" 2>/dev/null | sed -nE 's/^## \[([0-9]+\.[0-9]+\.[0-9]+)\].*/\1/p' || true)"
+  new_version=""
+  while IFS= read -r v; do
+    [[ -z "$v" ]] && continue
+    if ! grep -qxF "$v" <<<"$base_versions"; then
+      new_version="$v"
+      break
+    fi
+  done < <(sed -nE 's/^\+## \[([0-9]+\.[0-9]+\.[0-9]+)\].*/\1/p' <<<"$diff_out")
+  if [[ -n "$new_version" ]]; then
+    echo "release prep: new version heading [$new_version] added, [Unreleased] edits allowed"
   else
     # Section of the head CHANGELOG.md that is [Unreleased].
     ustart="$(grep -nE '^## \[Unreleased\]' CHANGELOG.md | head -1 | cut -d: -f1 || true)"

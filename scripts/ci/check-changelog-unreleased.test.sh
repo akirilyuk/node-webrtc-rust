@@ -65,6 +65,19 @@ git commit -qam z
 run || { cat "$TMP/out"; fail "release prep failed"; }
 echo "ok"
 
+echo "==> editing an existing version heading does not exempt"
+reset
+python3 -I - <<'PY'
+p = "CHANGELOG.md"
+s = open(p).read().replace("## [1.0.0] - 2026-01-01", "## [1.0.0] - 2026-01-02", 1)
+s = s.replace("## [Unreleased]\n", "## [Unreleased]\n\n### Fixed\n\n- sneaky\n", 1)
+open(p, "w").write(s)
+PY
+git commit -qam edit-existing
+if run; then fail "existing version heading edit exempted the check"; fi
+grep -q 'changelog/unreleased' "$TMP/out" || fail "message missing fragment hint"
+echo "ok"
+
 echo "==> malformed fragments fail"
 reset
 printf 'just text\n' >changelog/unreleased/nohead.md
@@ -87,24 +100,24 @@ echo "ok"
 
 echo "==> Unreleased at EOF without trailing newline fails"
 reset
-printf '# Changelog\n\n## [Unreleased]\n' >CHANGELOG.md
+printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n' >CHANGELOG.md
 git commit -qam eof-base
 BASE="$(git rev-parse HEAD)"
 printf '\n- sneaky' >>CHANGELOG.md
 git commit -qam eof-head
 if run; then fail "bullet at EOF without newline passed"; fi
-grep -q 'CHANGELOG.md,line=5' "$TMP/out" || fail "wrong line for EOF bullet: $(cat "$TMP/out")"
+grep -q 'CHANGELOG.md,line=7' "$TMP/out" || fail "wrong line for EOF bullet: $(cat "$TMP/out")"
 echo "ok"
 
 echo "==> added line starting with ++ does not shift later line numbers"
 reset
-printf '# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n' >CHANGELOG.md
+printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n\n## [1.0.0] - 2026-01-01\n' >CHANGELOG.md
 git commit -qam pp-base
 BASE="$(git rev-parse HEAD)"
-printf '# Changelog\n\n## [Unreleased]\n++ x\n- sneaky\n\n## [1.0.0] - 2026-01-01\n' >CHANGELOG.md
+printf '# Changelog\n\n## [Unreleased]\n\n### Fixed\n++ x\n- sneaky\n\n## [1.0.0] - 2026-01-01\n' >CHANGELOG.md
 git commit -qam pp-head
 if run; then fail "++ line case passed"; fi
-grep -q 'CHANGELOG.md,line=5' "$TMP/out" || fail "wrong line number for '- sneaky': $(cat "$TMP/out")"
+grep -q 'CHANGELOG.md,line=7' "$TMP/out" || fail "wrong line number for '- sneaky': $(cat "$TMP/out")"
 echo "ok"
 
 echo "check-changelog-unreleased.test.sh: OK"

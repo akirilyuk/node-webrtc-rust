@@ -26,4 +26,4 @@ bullets already under `## [Unreleased]`) into a new `## [X.Y.Z] - <date>` sectio
 and deletes the fragment files. See [`scripts/RELEASE.md`](../../scripts/RELEASE.md).
 
 CI (`scripts/ci/check-changelog-unreleased.sh`) fails a PR that adds lines under `## [Unreleased]`
-(release prep, which adds a `## [X.Y.Z]` heading, is exempt) and validates every fragment.
+(release prep, which adds a `## [X.Y.Z]` heading for a version not already in the base `CHANGELOG.md`, is exempt) and validates every fragment.

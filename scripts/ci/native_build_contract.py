@@ -74,8 +74,14 @@ MUSL_ONLY_PATHS = (
     "docker/ci/Dockerfile.alpine",
     "scripts/ci/install-alpine-native-toolchain.sh",
     "scripts/ci/build-sherpa-onnx-musl-libs.sh",
-    "scripts/ci/patches/sherpa-onnx-1.13.2-lid-probe-threads.patch",
 )
+
+
+def sherpa_patch_paths(root: Path) -> list[str]:
+    """Every file under scripts/ci/patches/ (sorted), so a new patch changes the alpine image identity."""
+    d = root / "scripts/ci/patches"
+    return sorted(rel_posix(root, p) for p in d.glob("*") if p.is_file()) if d.is_dir() else []
+
 
 GNU_LINUX_PATHS = (
     "docker/ci/Dockerfile",
@@ -217,7 +223,7 @@ def _ci_image_content_ref(root: Path, repo: str, kind: str) -> str:
             "docker/ci/Dockerfile.alpine",
             "scripts/ci/install-alpine-native-toolchain.sh",
             "scripts/ci/build-sherpa-onnx-musl-libs.sh",
-            "scripts/ci/patches/sherpa-onnx-1.13.2-lid-probe-threads.patch",
+            *sherpa_patch_paths(root),
         )
     else:
         name = "ci-build"
@@ -546,6 +552,7 @@ def target_native_paths(target: str) -> list[str]:
     paths: list[str] = []
     if "linux" in target and "musl" in target:
         paths.extend(MUSL_ONLY_PATHS)
+        paths.extend(sherpa_patch_paths(repo_root()))
     elif "linux" in target:
         paths.extend(GNU_LINUX_PATHS)
     # darwin / windows: host action covered in RECIPE_PATHS; no musl/gnu docker inputs

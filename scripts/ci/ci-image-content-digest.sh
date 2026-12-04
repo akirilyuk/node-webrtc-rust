@@ -18,8 +18,8 @@ case "$KIND" in
       docker/ci/Dockerfile.alpine
       scripts/ci/install-alpine-native-toolchain.sh
       scripts/ci/build-sherpa-onnx-musl-libs.sh
-      scripts/ci/patches/sherpa-onnx-1.13.2-lid-probe-threads.patch
     )
+    while IFS= read -r f; do PATHS+=("$f"); done < <(find scripts/ci/patches -type f | LC_ALL=C sort)
     ;;
   *)
     echo "usage: $0 glibc|alpine" >&2

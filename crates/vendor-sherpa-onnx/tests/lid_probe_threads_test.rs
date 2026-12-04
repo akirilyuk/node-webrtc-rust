@@ -5,8 +5,10 @@
 //! (40 on a staging node), and on a 1-CPU pod those spinning workers starve the load. The musl
 //! build patches the probe (`scripts/ci/patches/sherpa-onnx-1.13.2-lid-probe-threads.patch`).
 //!
-//! Linux only (reads `/proc/self/task`), `#[ignore]` like the other LID model tests; set
-//! `SHERPA_LID_MODEL_PATH`. Fails against unpatched libs on a host with more than 8 physical cores.
+//! Runs only in the musl LID job (build.yml step (d)): the glibc build links upstream sherpa
+//! prebuilts, which this patch does not touch, so the test fails there by design (peak_extra=40).
+//! The runner image ships the musl libs only. Linux only (reads /proc/self/task), #[ignore] like
+//! the other LID model tests; set SHERPA_LID_MODEL_PATH.
 
 #![cfg(target_os = "linux")]
 

@@ -19,6 +19,11 @@ PATCH_DIR="${SHERPA_PATCH_DIR:-$(cd "$(dirname "$0")" && pwd)/patches}"
 shopt -s nullglob
 PATCHES=("$PATCH_DIR"/sherpa-onnx-"${SHERPA_VERSION}"-*.patch)
 shopt -u nullglob
+# Fail closed: 1.13.2 libs must never be built without the LID probe patch.
+if [[ "$SHERPA_VERSION" == "1.13.2" ]] && ((${#PATCHES[@]} == 0)); then
+  echo "ERROR: sherpa patch dir $PATCH_DIR has no patches; refusing to build unpatched 1.13.2 libs" >&2
+  exit 1
+fi
 # The marker carries a hash of the patch set, so libs cached without a patch are rebuilt.
 if ((${#PATCHES[@]})); then
   PATCH_HASH="$(cat "${PATCHES[@]}" | sha256sum | cut -c1-12)"

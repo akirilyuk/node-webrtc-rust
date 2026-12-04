@@ -59,7 +59,18 @@ export interface AutoNegotiateOptions {
    * When `false`, this peer creates the initial offer when a remote peer joins.
    */
   polite: boolean
+  /**
+   * Called when handling remote input fails: the peer connection refused an offer, answer or ICE
+   * candidate (for example malformed SDP from another room member), or creating the offer for a
+   * newly joined peer failed. Negotiation goes on with the next message.
+   *
+   * Default: one `console.warn` line with the context and the error name and message only.
+   */
+  onError?: (error: unknown, context: AutoNegotiateErrorContext) => void
 }
+
+/** Which remote input {@link AutoNegotiateOptions.onError} reports on. */
+export type AutoNegotiateErrorContext = 'peer-joined' | 'offer' | 'answer' | 'ice-candidate'
 
 /** Wire protocol messages exchanged over the signaling WebSocket. */
 export type SignalingMessage =

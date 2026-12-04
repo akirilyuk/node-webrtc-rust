@@ -9,6 +9,7 @@ import type { RTCDataChannel } from '../RTCDataChannel'
 import type { MessageEvent } from '../types'
 import type { VoiceAgent } from './VoiceAgent'
 import { isVoiceDebugEnabled, voiceDebugLog } from './debug'
+import { describeGuardError, guardCall } from './guard-call'
 import type { SpeechEvent, SpeechEventType, SttHoldMode, SttHoldOutcome } from './types'
 
 /** Data channel label used by `examples/voice-agent-browser` and recommended for apps. */
@@ -174,17 +175,22 @@ export function forwardVoiceAgentSpeechToDataChannel(
 ): () => void {
   let active = true
 
-  void (async () => {
-    for await (const event of agent.speechEvents()) {
-      if (!active) {
-        break
+  guardCall(
+    async () => {
+      for await (const event of agent.speechEvents()) {
+        if (!active) {
+          break
+        }
+        if (options?.filter && !options.filter(event)) {
+          continue
+        }
+        sendSpeechEventToChannel(channel, event)
       }
-      if (options?.filter && !options.filter(event)) {
-        continue
-      }
-      sendSpeechEventToChannel(channel, event)
-    }
-  })()
+    },
+    (error) => {
+      console.error(`[sdk] speech event forward failed: ${describeGuardError(error)}`)
+    },
+  )
 
   return () => {
     active = false
@@ -200,6 +206,18 @@ export function wireVoiceControlSpeakHandler(
   options?: WireVoiceAgentToDataChannelOptions,
 ): () => void {
   const previousOnMessage = channel.onmessage
+  // Peer messages reach application handlers and TTS; a throw or rejection there is logged once
+  // per channel (metadata only) instead of becoming an unhandled rejection.
+  let errorLogged = false
+  const call = (name: string, fn: () => unknown): void => {
+    guardCall(fn, (error) => {
+      if (errorLogged) return
+      errorLogged = true
+      console.error(
+        `[sdk] voice-control ${name} failed: ${describeGuardError(error)} (later errors on this channel are not logged)`,
+      )
+    })
+  }
   channel.onmessage = (event: MessageEvent) => {
     previousOnMessage?.(event)
     if (typeof event.data !== 'string') {
@@ -210,11 +228,13 @@ export function wireVoiceControlSpeakHandler(
             ? event.data
             : Buffer.from(event.data as Uint8Array)
       if (options?.onDataChannelBinary) {
-        void options.onDataChannelBinary(binary)
+        const onBinary = options.onDataChannelBinary
+        call('onDataChannelBinary', () => onBinary(binary))
         return
       }
       if (options?.onDataChannelMessage) {
-        void options.onDataChannelMessage(binary.toString('utf8'))
+        const onMessage = options.onDataChannelMessage
+        call('onDataChannelMessage', () => onMessage(binary.toString('utf8')))
       }
       return
     }
@@ -222,16 +242,19 @@ export function wireVoiceControlSpeakHandler(
     const message = parseVoiceControlClientMessage(event.data)
     if (!message) {
       if (options?.onDataChannelMessage) {
-        void options.onDataChannelMessage(event.data)
+        const onMessage = options.onDataChannelMessage
+        const data = event.data
+        call('onDataChannelMessage', () => onMessage(data))
       }
       return
     }
 
     if (options?.onSpeak) {
-      void options.onSpeak(message.text)
+      const onSpeak = options.onSpeak
+      call('onSpeak', () => onSpeak(message.text))
       return
     }
-    void agent.sendTextToTTS(message.text)
+    call('sendTextToTTS', () => agent.sendTextToTTS(message.text))
   }
 
   return () => {

@@ -7,7 +7,16 @@ import {
 } from '@node-webrtc-rust/sdk'
 
 import { debugFn } from './debug'
-import type { AutoNegotiateOptions } from './types'
+import type { AutoNegotiateErrorContext, AutoNegotiateOptions } from './types'
+
+const ERROR_TEXT_MAX = 200
+
+function defaultOnError(error: unknown, context: AutoNegotiateErrorContext): void {
+  const text =
+    error instanceof Error ? `${error.name}: ${error.message}` : `NonError: ${String(error)}`
+  const trimmed = text.length > ERROR_TEXT_MAX ? `${text.slice(0, ERROR_TEXT_MAX)}…` : text
+  console.warn(`[signaling] autoNegotiate ${context} failed: ${trimmed}`)
+}
 
 /**
  * Wires a {@link RTCPeerConnection} to a {@link SignalingClient} for automatic
@@ -22,6 +31,25 @@ import type { AutoNegotiateOptions } from './types'
  */
 export function autoNegotiate(options: AutoNegotiateOptions): () => void {
   const { pc, signaling, polite } = options
+  const onError = options.onError ?? defaultOnError
+  /** Attaches the rejection handler: remote input must never raise an unhandled rejection. */
+  const guard =
+    <A extends unknown[]>(context: AutoNegotiateErrorContext, fn: (...args: A) => Promise<void>) =>
+    (...args: A): void => {
+      let work: Promise<void>
+      try {
+        work = fn(...args)
+      } catch (error: unknown) {
+        work = Promise.reject(error)
+      }
+      work.catch((error: unknown) => {
+        try {
+          onError(error, context)
+        } catch (reportError: unknown) {
+          defaultOnError(reportError, context)
+        }
+      })
+    }
   debugFn('signaling::autoNegotiate', 'start', `polite=${polite}`)
   const knownPeers = new Set<string>()
   let makingOffer = false
@@ -86,18 +114,23 @@ export function autoNegotiate(options: AutoNegotiateOptions): () => void {
     }
   }
 
-  signaling.on('peer-joined', onPeerJoined)
-  signaling.on('offer', onOffer)
-  signaling.on('answer', onAnswer)
-  signaling.on('ice-candidate', onRemoteIce)
+  const peerJoinedListener = guard('peer-joined', onPeerJoined)
+  const offerListener = guard('offer', onOffer)
+  const answerListener = guard('answer', onAnswer)
+  const iceListener = guard('ice-candidate', onRemoteIce)
+
+  signaling.on('peer-joined', peerJoinedListener)
+  signaling.on('offer', offerListener)
+  signaling.on('answer', answerListener)
+  signaling.on('ice-candidate', iceListener)
 
   return () => {
     debugFn('signaling::autoNegotiate', 'teardown')
-    signaling.off('peer-joined', onPeerJoined)
-    signaling.off('offer', onOffer)
-    signaling.off('answer', onAnswer)
-    signaling.off('ice-candidate', onRemoteIce)
+    signaling.off('peer-joined', peerJoinedListener)
+    signaling.off('offer', offerListener)
+    signaling.off('answer', answerListener)
+    signaling.off('ice-candidate', iceListener)
   }
 }
 
-export type { AutoNegotiateOptions } from './types'
+export type { AutoNegotiateErrorContext, AutoNegotiateOptions } from './types'

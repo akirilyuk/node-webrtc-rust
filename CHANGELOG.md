@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **signaling:** A peer that rejoined a room with the same peer id before its old socket closed (a reconnect without a clean close, or a half-open connection after a network change) lost its new connection. The server closed the old socket, and that socket's `close` handler then removed the room entry by peer id, which by then held the new socket, and broadcast `peer-left`. Every later offer, answer and ICE candidate for that peer was dropped while its socket stayed open. The `close` handler now removes the entry and announces `peer-left` only when the entry still holds the closing socket. Reported by Arnaud Assad ([KwalitAI](https://www.kwalitai.com)).
+
 ## [0.23.3] - 2026-12-04
 
 ### Fixed

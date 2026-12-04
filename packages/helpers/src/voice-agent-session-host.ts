@@ -95,6 +95,25 @@ export const DEFAULT_TRANSPORT_REOFFER_AFTER_MS = 3_000
  */
 export const CONNECT_STALL_TIMEOUT_MS = 10_000
 
+/**
+ * Default for {@link VoiceAgentSessionHostOptions.answerTimeoutMs}: how long a peer may take to
+ * answer an offer (first offer, re-offer and replacement offer alike) before the host closes it.
+ * The bundled clients acquire the microphone before they join signaling, so no permission prompt
+ * sits between offer and answer; the slow part is a client that gathers every ICE candidate
+ * (TURN, cold DNS) before it answers.
+ */
+export const DEFAULT_ANSWER_TIMEOUT_MS = 30_000
+
+/**
+ * Default for {@link VoiceAgentSessionHostOptions.connectTimeoutMs}: how long a peer may take from
+ * its answer being applied until connectionState `connected` (ICE checks over TURN and the DTLS
+ * handshake) before the host closes it.
+ */
+export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000
+
+/** Phase a {@link VoiceAgentSessionHostOptions.answerTimeoutMs} / `connectTimeoutMs` bound expired in. */
+export type ConnectPhaseTimeout = 'answer-timeout' | 'connect-timeout'
+
 /** Fields passed to {@link VoiceAgentSessionHostOptions.onConnectStall}. */
 export interface ConnectStallFields {
   peerId: string
@@ -372,6 +391,14 @@ interface ClientSession {
   closingLocally?: boolean
   /** Set when the transport grace expired and the host closed the peer. */
   transportExpired?: boolean
+  /** True for a replacement session offered after transport loss (widens the connect bounds). */
+  reoffer?: boolean
+  /** Armed when the offer is sent; cleared when the answer is applied. See `answerTimeoutMs`. */
+  answerTimer?: ReturnType<typeof setTimeout>
+  /** Armed when the answer is applied; cleared on connectionState `connected`. See `connectTimeoutMs`. */
+  connectTimer?: ReturnType<typeof setTimeout>
+  /** Set when the answer or connect bound expired and the host closed the peer. */
+  connectPhaseExpired?: ConnectPhaseTimeout
   resolveMicTrack?: (track: RemoteAudioTrack) => void
   rejectMicTrack?: (error: Error) => void
   /** Held until PC connected + control DC open; consumed by {@link maybeStartAgentWhenTransportReady}. */
@@ -479,6 +506,24 @@ export interface VoiceAgentSessionHostOptions {
    * Lets the runner emit its own structured log or metric.
    */
   onConnectStall?: (fields: ConnectStallFields) => void
+  /**
+   * From the moment an offer is sent to a peer (first offer, re-offer and replacement offer) until
+   * its answer is applied. A peer that stays on signaling without answering is closed when this
+   * expires, with reason `answer-timeout` (see {@link PeerDisconnectReason}). Without it such a
+   * peer holds its session and its session-budget slot for as long as its signaling socket stays
+   * open. Default {@link DEFAULT_ANSWER_TIMEOUT_MS}; `0` disables.
+   */
+  answerTimeoutMs?: number
+  /**
+   * From the moment the peer's answer is applied until connectionState `connected` (ICE connected
+   * and DTLS done). A peer that answered but never connects is closed when this expires, with
+   * reason `connect-timeout`. It covers the whole connect phase; {@link connectStallTimeoutMs} is
+   * the tighter bound on its last part (ICE connected, DTLS still running), and whichever expires
+   * first closes the peer once. A replacement offered after transport loss gets
+   * `connectTimeoutMs + transportDisconnectGraceMs`, as the connect-stall bound does.
+   * Default {@link DEFAULT_CONNECT_TIMEOUT_MS}; `0` disables.
+   */
+  connectTimeoutMs?: number
 }
 
 /**
@@ -493,6 +538,8 @@ export class VoiceAgentSessionHost {
   private readonly transportDisconnectGraceMs: number
   private readonly transportReofferAfterMs: number
   private readonly connectStallTimeoutMs: number
+  private readonly answerTimeoutMs: number
+  private readonly connectTimeoutMs: number
   private clientMixer: ClientAudioMixer | undefined
   /** Last explicit {@link setSttEnabled} per client (default true when agent is started). */
   private readonly explicitSttEnabled = new Map<string, boolean>()
@@ -543,6 +590,8 @@ export class VoiceAgentSessionHost {
     this.transportReofferAfterMs =
       options.transportReofferAfterMs ?? DEFAULT_TRANSPORT_REOFFER_AFTER_MS
     this.connectStallTimeoutMs = options.connectStallTimeoutMs ?? CONNECT_STALL_TIMEOUT_MS
+    this.answerTimeoutMs = options.answerTimeoutMs ?? DEFAULT_ANSWER_TIMEOUT_MS
+    this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
     this.clientMixer =
       this.sessionMode === 'data-only'
         ? undefined
@@ -936,6 +985,7 @@ export class VoiceAgentSessionHost {
       offerSent: false,
       pendingAnswer: null,
       pendingIce: [],
+      reoffer: hooks.reoffer === true,
     }
     this.sessions.set(peerId, session)
     hooks.onRegistered({ pc, agent })
@@ -1006,6 +1056,9 @@ export class VoiceAgentSessionHost {
         pc.connectionState === 'closed'
       ) {
         this.clearConnectStallTimer(session)
+      }
+      if (pc.connectionState === 'connected' || pc.connectionState === 'closed') {
+        this.clearConnectPhaseTimers(session)
       }
       if (pc.connectionState === 'connected') {
         this.noteTransportRestored(peerId, session, 'ice-restart')
@@ -1141,6 +1194,7 @@ export class VoiceAgentSessionHost {
     const localInit = pc.localDescription!.toJSON()
     this.signaling.sendOffer(peerId, localInit)
     session.offerSent = true
+    this.armAnswerTimer(peerId, session)
     const sdpLen = typeof localInit.sdp === 'string' ? localInit.sdp.length : 0
     this.log(
       `[${tag} ${peerId}] offer sent sdp_len=${sdpLen} (${dataOnly ? '' : 'audio + '}${VOICE_CONTROL_CHANNEL_LABEL} DC${syncChannel ? ` + ${syncChannel.label}` : ''})`,
@@ -1534,6 +1588,7 @@ export class VoiceAgentSessionHost {
       session.pendingIce = []
       const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
       this.log(`[${tag} ${peerId}] answer applied, connectionState=${session.pc.connectionState}`)
+      this.noteAnswerApplied(peerId, session)
     } catch (error: unknown) {
       console.error(`Failed to apply answer from ${peerId}:`, error)
       this.voidCloseClient(peerId, session)
@@ -1566,6 +1621,76 @@ export class VoiceAgentSessionHost {
       }
       wired?.call(channel, event)
     }
+  }
+
+  private peerCloseReason(session: ClientSession): PeerDisconnectReason {
+    if (session.clientHangup) return 'hangup'
+    if (session.connectPhaseExpired) return session.connectPhaseExpired
+    return session.transportExpired ? 'transport' : 'other'
+  }
+
+  private clearConnectPhaseTimers(session: ClientSession): void {
+    if (session.answerTimer) {
+      clearTimeout(session.answerTimer)
+      session.answerTimer = undefined
+    }
+    if (session.connectTimer) {
+      clearTimeout(session.connectTimer)
+      session.connectTimer = undefined
+    }
+  }
+
+  /** Bounds offer → answer applied; see `answerTimeoutMs`. Re-armed for every offer sent. */
+  private armAnswerTimer(peerId: string, session: ClientSession): void {
+    if (session.answerTimer) {
+      clearTimeout(session.answerTimer)
+      session.answerTimer = undefined
+    }
+    const timeoutMs = this.answerTimeoutMs
+    if (!(timeoutMs > 0) || session.remoteDescriptionSet) return
+    session.answerTimer = setTimeout(() => {
+      session.answerTimer = undefined
+      if (session.remoteDescriptionSet) return
+      this.expireConnectPhase(peerId, session, 'answer-timeout', timeoutMs)
+    }, timeoutMs)
+  }
+
+  /** Answer applied: the answer bound is met and the connect bound starts; see `connectTimeoutMs`. */
+  private noteAnswerApplied(peerId: string, session: ClientSession): void {
+    if (session.answerTimer) {
+      clearTimeout(session.answerTimer)
+      session.answerTimer = undefined
+    }
+    const base = this.connectTimeoutMs
+    // A replacement offered after transport loss may have to wait out the rest of the outage.
+    const timeoutMs = session.reoffer && base > 0 ? base + this.transportDisconnectGraceMs : base
+    if (!(timeoutMs > 0) || session.connectTimer) return
+    if (session.pc.connectionState === 'connected') return
+    session.connectTimer = setTimeout(() => {
+      session.connectTimer = undefined
+      if (session.pc.connectionState === 'connected') return
+      this.expireConnectPhase(peerId, session, 'connect-timeout', timeoutMs)
+    }, timeoutMs)
+  }
+
+  /** The answer or connect bound expired: log the phase (metadata only) and close the peer. */
+  private expireConnectPhase(
+    peerId: string,
+    session: ClientSession,
+    phase: ConnectPhaseTimeout,
+    afterMs: number,
+  ): void {
+    if (this.hostClosing || this.sessions.get(peerId) !== session || session.closingLocally) return
+    const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
+    const pc = session.pc
+    const waitedFor = phase === 'answer-timeout' ? 'no answer' : 'not connected'
+    this.log(
+      `[${tag} ${peerId}] ${phase}: ${waitedFor} ${afterMs}ms after the ${phase === 'answer-timeout' ? 'offer' : 'answer'} (connection=${pc.connectionState} ice=${pc.iceConnectionState} signaling=${session.signalingLeft ? 'left' : 'joined'}${session.reoffer ? ' reoffer=true' : ''}) — closing peer`,
+    )
+    session.connectPhaseExpired = phase
+    // Same guarded close the transport grace ends in; it also stops the other close timers.
+    this.clearTransportDisconnectTimer(session)
+    this.voidCloseClient(peerId, session)
   }
 
   private clearConnectStallTimer(session: ClientSession): void {
@@ -1727,6 +1852,11 @@ export class VoiceAgentSessionHost {
 
   /** Close `peerId` only while `expected` is still its live session (a replaced peer's late events are ignored). */
   private voidCloseClient(peerId: string, expected: ClientSession): void {
+    // A close is decided: no other close timer of this session may fire a second one.
+    if (this.sessions.get(peerId) === expected) {
+      this.clearConnectPhaseTimers(expected)
+      this.clearConnectStallTimer(expected)
+    }
     void this.enqueuePeerOp(peerId, async () => {
       if (this.sessions.get(peerId) !== expected) {
         this.log(
@@ -1938,11 +2068,7 @@ export class VoiceAgentSessionHost {
         ),
         getInboundAudioStats: () => snapshot,
       }
-      const reason: PeerDisconnectReason = session.clientHangup
-        ? 'hangup'
-        : session.transportExpired
-          ? 'transport'
-          : 'other'
+      const reason = this.peerCloseReason(session)
       void Promise.resolve()
         .then(() => this.options.voiceHandler?.onPeerDisconnected?.(ctx, reason))
         .catch((error: unknown) => {
@@ -1956,8 +2082,9 @@ export class VoiceAgentSessionHost {
         session.syncChannel,
         session.pc,
       )
+      const reason = this.peerCloseReason(session)
       void Promise.resolve()
-        .then(() => this.options.voiceHandler?.onPeerSignalingLost?.(ctx))
+        .then(() => this.options.voiceHandler?.onPeerSignalingLost?.(ctx, reason))
         .catch((error: unknown) => {
           console.error(`[session ${peerId}] voiceHandler.onPeerSignalingLost failed:`, error)
         })
@@ -1966,6 +2093,7 @@ export class VoiceAgentSessionHost {
     this.clearMicTrackTimer(session)
     this.clearTransportDisconnectTimer(session)
     this.clearConnectStallTimer(session)
+    this.clearConnectPhaseTimers(session)
     session.resolveMicTrack = undefined
     session.rejectMicTrack = undefined
     delete session.inboundPromise

@@ -18,6 +18,7 @@ case "$KIND" in
       docker/ci/Dockerfile.alpine
       scripts/ci/install-alpine-native-toolchain.sh
       scripts/ci/build-sherpa-onnx-musl-libs.sh
+      scripts/ci/patches/sherpa-onnx-1.13.2-lid-probe-threads.patch
     )
     ;;
   *)

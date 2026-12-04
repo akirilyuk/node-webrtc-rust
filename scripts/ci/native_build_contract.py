@@ -74,6 +74,7 @@ MUSL_ONLY_PATHS = (
     "docker/ci/Dockerfile.alpine",
     "scripts/ci/install-alpine-native-toolchain.sh",
     "scripts/ci/build-sherpa-onnx-musl-libs.sh",
+    "scripts/ci/patches/sherpa-onnx-1.13.2-lid-probe-threads.patch",
 )
 
 GNU_LINUX_PATHS = (
@@ -216,6 +217,7 @@ def _ci_image_content_ref(root: Path, repo: str, kind: str) -> str:
             "docker/ci/Dockerfile.alpine",
             "scripts/ci/install-alpine-native-toolchain.sh",
             "scripts/ci/build-sherpa-onnx-musl-libs.sh",
+            "scripts/ci/patches/sherpa-onnx-1.13.2-lid-probe-threads.patch",
         )
     else:
         name = "ci-build"

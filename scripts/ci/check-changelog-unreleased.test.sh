@@ -11,6 +11,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 R="$TMP/repo"
 mkdir -p "$R/scripts/ci" "$R/changelog/unreleased"
 cp "$ROOT/scripts/ci/check-changelog-unreleased.sh" "$R/scripts/ci/"
+cp "$ROOT/scripts/changelog-assemble.mjs" "$R/scripts/"
 cd "$R"
 git init -q -b main
 git config user.email t@example.com
@@ -77,6 +78,33 @@ reset
 printf '### Misc\n\n- x\n' >changelog/unreleased/unk.md
 git add -A && git commit -qm m3
 if run; then fail "unknown heading passed"; fi
+reset
+printf '### Fixed\n\n- x\nwrapped unindented\n' >changelog/unreleased/wrap.md
+git add -A && git commit -qm m4
+if run; then fail "unindented continuation passed"; fi
+grep -q 'wrap.md' "$TMP/out" || fail "message does not name wrap.md"
+echo "ok"
+
+echo "==> Unreleased at EOF without trailing newline fails"
+reset
+printf '# Changelog\n\n## [Unreleased]\n' >CHANGELOG.md
+git commit -qam eof-base
+BASE="$(git rev-parse HEAD)"
+printf '\n- sneaky' >>CHANGELOG.md
+git commit -qam eof-head
+if run; then fail "bullet at EOF without newline passed"; fi
+grep -q 'CHANGELOG.md,line=5' "$TMP/out" || fail "wrong line for EOF bullet: $(cat "$TMP/out")"
+echo "ok"
+
+echo "==> added line starting with ++ does not shift later line numbers"
+reset
+printf '# Changelog\n\n## [Unreleased]\n\n## [1.0.0] - 2026-01-01\n' >CHANGELOG.md
+git commit -qam pp-base
+BASE="$(git rev-parse HEAD)"
+printf '# Changelog\n\n## [Unreleased]\n++ x\n- sneaky\n\n## [1.0.0] - 2026-01-01\n' >CHANGELOG.md
+git commit -qam pp-head
+if run; then fail "++ line case passed"; fi
+grep -q 'CHANGELOG.md,line=5' "$TMP/out" || fail "wrong line number for '- sneaky': $(cat "$TMP/out")"
 echo "ok"
 
 echo "check-changelog-unreleased.test.sh: OK"

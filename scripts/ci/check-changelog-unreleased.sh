@@ -34,6 +34,9 @@ for f in changelog/unreleased/*.md; do
   fi
 done
 
+# The assembler is the single validator: every fragment (and [Unreleased]) must parse.
+node scripts/changelog-assemble.mjs --check --root "$ROOT" || status=1
+
 # 2. CHANGELOG.md diff: no added lines inside [Unreleased] unless this is release prep.
 diff_out="$(git diff -U0 "$BASE_REF"...HEAD -- CHANGELOG.md)"
 if [[ -n "$diff_out" ]]; then
@@ -44,11 +47,11 @@ if [[ -n "$diff_out" ]]; then
     ustart="$(grep -nE '^## \[Unreleased\]' CHANGELOG.md | head -1 | cut -d: -f1 || true)"
     if [[ -n "$ustart" ]]; then
       uend="$(awk -v s="$ustart" 'NR>s && /^## \[/ {print NR; exit}' CHANGELOG.md)"
-      uend="${uend:-$(($(wc -l <CHANGELOG.md) + 1))}"
+      uend="${uend:-$(awk 'END{print NR+1}' CHANGELOG.md)}"
       # Added line numbers (new side) from the hunk headers and the + lines.
       added="$(awk '
-        /^@@/ { match($0, /\+[0-9]+/); n = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
-        /^\+\+\+/ { next }
+        /^@@/ { h = 1; match($0, /\+[0-9]+/); n = substr($0, RSTART + 1, RLENGTH - 1) + 0; next }
+        !h && /^(\+\+\+|---)/ { next }
         /^\+/ { print n; n++ }
       ' <<<"$diff_out")"
       while IFS= read -r ln; do

@@ -55,10 +55,11 @@ export function parseSections(text, label) {
 }
 
 function parseArgs(argv) {
-  const opts = { version: null, date: null, dryRun: false, root: null }
+  const opts = { version: null, date: null, dryRun: false, root: null, check: false }
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]
     if (a === '--dry-run') opts.dryRun = true
+    else if (a === '--check') opts.check = true
     else if (a === '--date') opts.date = argv[++i]
     else if (a === '--root') opts.root = argv[++i]
     else if (a.startsWith('--')) fail(`unknown option ${a}`)
@@ -68,10 +69,36 @@ function parseArgs(argv) {
   return opts
 }
 
+function listFragments(fragDir) {
+  return fs.existsSync(fragDir)
+    ? fs
+        .readdirSync(fragDir)
+        .filter((f) => f.endsWith('.md') && f !== 'README.md')
+        .sort()
+    : []
+}
+
+/** --check: parse [Unreleased] and every fragment; fail() on the first error, write nothing. */
+function checkOnly(lines, fragDir) {
+  const start = lines.findIndex((l) => /^## \[Unreleased\]/.test(l))
+  if (start >= 0) {
+    let end = lines.findIndex((l, i) => i > start && /^## \[/.test(l))
+    if (end < 0) end = lines.length
+    parseSections(lines.slice(start + 1, end).join('\n'), 'CHANGELOG.md [Unreleased]')
+  }
+  const files = listFragments(fragDir)
+  for (const f of files) {
+    parseSections(fs.readFileSync(path.join(fragDir, f), 'utf8'), `changelog/unreleased/${f}`)
+  }
+  console.log(`changelog-assemble: --check OK (${files.length} fragment(s))`)
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2))
-  if (!opts.version || !/^\d+\.\d+\.\d+$/.test(opts.version)) {
-    fail('usage: changelog-assemble.mjs <X.Y.Z> [--date YYYY-MM-DD] [--dry-run] [--root <dir>]')
+  if (!opts.check && (!opts.version || !/^\d+\.\d+\.\d+$/.test(opts.version))) {
+    fail(
+      'usage: changelog-assemble.mjs <X.Y.Z> [--date YYYY-MM-DD] [--dry-run] [--root <dir>] | --check [--root <dir>]',
+    )
   }
   const date = opts.date ?? new Date().toISOString().slice(0, 10)
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) fail(`bad --date ${date}`)
@@ -82,6 +109,10 @@ function main() {
   const fragDir = path.join(root, 'changelog', 'unreleased')
 
   const lines = fs.readFileSync(changelogPath, 'utf8').split('\n')
+  if (opts.check) {
+    checkOnly(lines, fragDir)
+    return
+  }
   const esc = opts.version.replace(/\./g, '\\.')
   if (lines.some((l) => new RegExp(`^## \\[${esc}\\]`).test(l))) {
     fail(`CHANGELOG.md already has a "## [${opts.version}]" section`)
@@ -97,12 +128,7 @@ function main() {
   }
   add(parseSections(lines.slice(start + 1, end).join('\n'), 'CHANGELOG.md [Unreleased]'))
 
-  const files = fs.existsSync(fragDir)
-    ? fs
-        .readdirSync(fragDir)
-        .filter((f) => f.endsWith('.md') && f !== 'README.md')
-        .sort()
-    : []
+  const files = listFragments(fragDir)
   for (const f of files) {
     add(parseSections(fs.readFileSync(path.join(fragDir, f), 'utf8'), `changelog/unreleased/${f}`))
   }

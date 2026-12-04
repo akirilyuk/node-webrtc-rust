@@ -79,4 +79,18 @@ grep -q 'c-bad.md' "$TMP/err" || fail "error does not name the file"
 [[ -e "$d/changelog/unreleased/a-add.md" ]] || fail "fragment deleted on error"
 echo "ok"
 
+echo "==> --check: valid root exits 0 and changes nothing"
+d="$(new_root chk)"
+cp "$d/CHANGELOG.md" "$TMP/before.md"
+node "$ASM" --check --root "$d" >/dev/null || fail "--check failed on a valid root"
+cmp -s "$TMP/before.md" "$d/CHANGELOG.md" || fail "--check changed CHANGELOG"
+[[ -e "$d/changelog/unreleased/a-add.md" ]] || fail "--check deleted a fragment"
+echo "ok"
+
+echo "==> --check: unindented continuation exits 1 naming the file"
+printf '### Fixed\n\n- x\nwrapped unindented\n' >"$d/changelog/unreleased/zz-wrap.md"
+if node "$ASM" --check --root "$d" 2>"$TMP/err"; then fail "--check accepted unindented continuation"; fi
+grep -q 'zz-wrap.md' "$TMP/err" || fail "--check error does not name the file"
+echo "ok"
+
 echo "changelog-assemble.test.sh: OK"

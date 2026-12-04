@@ -24,8 +24,8 @@ pub use finalize_flush::{
 };
 pub use lid::{preload_language_id, preload_language_id_async, SherpaLanguageId};
 pub use loader::{
-    create_offline_tts, lid_model_create_count, reset_create_counters, stt_recognizer_create_count,
-    tts_engine_create_count,
+    create_offline_tts, create_online_recognizer, lid_model_create_count, reset_create_counters,
+    stt_recognizer_create_count, tts_engine_create_count,
 };
 pub use pool::SherpaModelPool;
 #[doc(hidden)]

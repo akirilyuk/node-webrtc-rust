@@ -209,6 +209,10 @@ run_rust_ignored() {
     cargo test -p node-webrtc-rust-vendor-sherpa-onnx --test lid_allowed_set_test -- \
       --ignored --nocapture --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_SHERPA_RUST_IGNORED_TIMEOUT_SEC" \
+    "sherpa rust lid_probe_threads_test --ignored" -- \
+    cargo test -p node-webrtc-rust-vendor-sherpa-onnx --test lid_probe_threads_test -- \
+      --ignored --nocapture --test-threads=1
+  bash "$CI_STEP" --timeout "$DEFAULT_SHERPA_RUST_IGNORED_TIMEOUT_SEC" \
     "sherpa rust lid scorer fallback --ignored" -- \
     cargo test -p node-webrtc-rust-vendor-sherpa-onnx --lib lid::tests -- \
       --ignored --nocapture --test-threads=1

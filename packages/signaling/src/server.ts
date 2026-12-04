@@ -228,8 +228,11 @@ export class SignalingServer extends EventEmitter {
         logSignalingRoom('disconnect', { room: peer.room, peerId: peer.id })
       }
       const room = this.rooms.get(peer.room)
-      room?.delete(peer.id)
-      if (room && room.size === 0) {
+      // A rejoin with the same peerId replaces this socket's entry and closes this
+      // socket. Its close must not evict the replacement or announce peer-left.
+      if (room?.get(peer.id)?.socket !== socket) return
+      room.delete(peer.id)
+      if (room.size === 0) {
         this.rooms.delete(peer.room)
       }
       this.broadcast(peer.room, { type: 'peer-left', peerId: peer.id }, peer.id)

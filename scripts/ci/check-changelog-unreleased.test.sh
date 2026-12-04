@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Tests for scripts/ci/check-changelog-unreleased.sh in a temp git repo.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+
+fail() { echo "FAIL: $*" >&2; exit 1; }
+
+R="$TMP/repo"
+mkdir -p "$R/scripts/ci" "$R/changelog/unreleased"
+cp "$ROOT/scripts/ci/check-changelog-unreleased.sh" "$R/scripts/ci/"
+cd "$R"
+git init -q -b main
+git config user.email t@example.com
+git config user.name t
+git config commit.gpgsign false
+cat >CHANGELOG.md <<'MD'
+# Changelog
+
+## [Unreleased]
+
+## [1.0.0] - 2026-01-01
+
+### Added
+
+- first
+MD
+echo "# readme" >changelog/unreleased/README.md
+git add -A && git commit -q -m base
+BASE="$(git rev-parse HEAD)"
+
+run() { CHANGELOG_BASE_REF="$BASE" bash scripts/ci/check-changelog-unreleased.sh >"$TMP/out" 2>&1; }
+reset() { git checkout -q -f "$BASE" && git clean -qfd; }
+
+echo "==> a line added under [Unreleased] fails"
+reset
+python3 -I - <<'PY'
+p = "CHANGELOG.md"
+s = open(p).read().replace("## [Unreleased]\n", "## [Unreleased]\n\n### Fixed\n\n- sneaky\n", 1)
+open(p, "w").write(s)
+PY
+git commit -qam x
+if run; then fail "Unreleased edit passed"; fi
+grep -q 'changelog/unreleased' "$TMP/out" || fail "message missing fragment hint"
+echo "ok"
+
+echo "==> fragment-only passes"
+reset
+printf '### Security\n\n- fix\n' >changelog/unreleased/sec.md
+git add -A && git commit -qm y
+run || { cat "$TMP/out"; fail "fragment-only failed"; }
+echo "ok"
+
+echo "==> release prep (new version heading) passes"
+reset
+python3 -I - <<'PY'
+p = "CHANGELOG.md"
+s = open(p).read().replace("## [Unreleased]\n", "## [Unreleased]\n\n## [1.1.0] - 2026-02-02\n\n### Fixed\n\n- rel\n", 1)
+open(p, "w").write(s)
+PY
+git commit -qam z
+run || { cat "$TMP/out"; fail "release prep failed"; }
+echo "ok"
+
+echo "==> malformed fragments fail"
+reset
+printf 'just text\n' >changelog/unreleased/nohead.md
+git add -A && git commit -qm m1
+if run; then fail "headingless fragment passed"; fi
+reset
+printf '### Fixed\n\nno bullet\n' >changelog/unreleased/nobullet.md
+git add -A && git commit -qm m2
+if run; then fail "bulletless fragment passed"; fi
+reset
+printf '### Misc\n\n- x\n' >changelog/unreleased/unk.md
+git add -A && git commit -qm m3
+if run; then fail "unknown heading passed"; fi
+echo "ok"
+
+echo "check-changelog-unreleased.test.sh: OK"

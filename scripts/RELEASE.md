@@ -214,7 +214,7 @@ User-facing release notes live in **[`CHANGELOG.md`](../CHANGELOG.md)** at the r
 
 | When                   | Action                                                                                                                                                                   |
 | ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **During development** | Add bullets under `[Unreleased]` as PRs merge                                                                                                                            |
+| **During development** | Each PR adds one fragment `changelog/unreleased/<slug>.md` ([format](../changelog/unreleased/README.md)); do **not** edit `[Unreleased]` (CI fails the PR)               |
 | **Release prep PR**    | On branch `release-prep/X.Y.Z`: finalize `[X.Y.Z]`, `SKIP_LOCK_REFRESH=1` bump, PR → `main` (see [Package-lock.json after release](#package-lockjson-after-release))     |
 | **On tag push**        | CI publishes npm + GitHub Release; bot opens post-release package-lock PR → merge when green; release notes via [`changelog-release-body.sh`](changelog-release-body.sh) |
 
@@ -235,7 +235,7 @@ Use this for **all six platform binaries** and a consistent CI run before publis
 1. Feature work is already merged to **`main`** via normal PRs.
 2. Create branch **`release-prep/X.Y.Z`** from `main` (e.g. `release-prep/0.5.2`).
 3. On that branch:
-   - Finalize [`CHANGELOG.md`](../CHANGELOG.md): `[Unreleased]` → `[X.Y.Z] — YYYY-MM-DD`, new empty `[Unreleased]`.
+   - Finalize [`CHANGELOG.md`](../CHANGELOG.md): run `node scripts/changelog-assemble.mjs X.Y.Z` (add `--dry-run` to preview). It writes `## [X.Y.Z] - <date>` below an empty `[Unreleased]` from all fragments and deletes them; commit the result.
    - Bump **all** publishable package versions and internal pins to `X.Y.Z` with `SKIP_LOCK_REFRESH=1` (see [Package versions in git vs npm](#package-versions-in-git-vs-npm)). Do **not** commit a broken `package-lock.json` from a pre-publish refresh.
 4. Open PR **`release-prep/X.Y.Z` → `main`**, wait for Build & Test green, **merge**.
 5. Delete the prep branch locally and on origin (avoids confusion with the tag name).

@@ -1,0 +1,387 @@
+Cap ORT threads at the process CPU limit (upstream k2-fsa/sherpa-onnx#4394). spoken-language-identification-impl.cc is left to the lid-probe-threads patch (upstream #4386); drop both patches together once a sherpa release contains #4386 and #4394.
+diff --git a/sherpa-onnx/csrc/CMakeLists.txt b/sherpa-onnx/csrc/CMakeLists.txt
+index 475f46e2..50ef5133 100755
+--- a/sherpa-onnx/csrc/CMakeLists.txt
++++ b/sherpa-onnx/csrc/CMakeLists.txt
+@@ -16,6 +16,7 @@ set(sources
+   cat.cc
+   circular-buffer.cc
+   context-graph.cc
++  cpu-limit.cc
+   endpoint.cc
+   features.cc
+   file-utils.cc
+diff --git a/sherpa-onnx/csrc/cpu-limit.cc b/sherpa-onnx/csrc/cpu-limit.cc
+new file mode 100644
+index 00000000..2a53053e
+--- /dev/null
++++ b/sherpa-onnx/csrc/cpu-limit.cc
+@@ -0,0 +1,114 @@
++// sherpa-onnx/csrc/cpu-limit.cc
++//
++// Copyright (c)  2026  Xiaomi Corporation
++
++#include "sherpa-onnx/csrc/cpu-limit.h"
++
++#if defined(__linux__)
++#include <sched.h>
++#endif
++
++#include <algorithm>
++#include <cstdint>
++#include <fstream>
++#include <string>
++
++namespace sherpa_onnx {
++
++namespace {
++
++// Ceil(quota / period). Returns 0 if quota or period is not positive.
++int32_t QuotaToCpus(int64_t quota, int64_t period) {
++  if (quota <= 0 || period <= 0) {
++    return 0;
++  }
++  int64_t cpus = (quota + period - 1) / period;
++  return static_cast<int32_t>(std::max<int64_t>(cpus, 1));
++}
++
++// cgroup v2: "<quota> <period>" or "max <period>"
++int32_t ReadCgroupV2(const std::string &filename) {
++  std::ifstream is(filename);
++  if (!is) {
++    return 0;
++  }
++
++  std::string quota;
++  int64_t period = 0;
++  if (!(is >> quota >> period)) {
++    return 0;
++  }
++
++  if (quota == "max") {
++    return 0;
++  }
++
++  try {
++    return QuotaToCpus(std::stoll(quota), period);
++  } catch (...) {
++    return 0;
++  }
++}
++
++bool ReadInt64(const std::string &filename, int64_t *value) {
++  std::ifstream is(filename);
++  if (!is) {
++    return false;
++  }
++  return static_cast<bool>(is >> *value);
++}
++
++// cgroup v1: cpu.cfs_quota_us (-1 means no limit) and cpu.cfs_period_us
++int32_t ReadCgroupV1(const std::string &dir) {
++  int64_t quota = 0;
++  int64_t period = 0;
++  if (!ReadInt64(dir + "/cpu.cfs_quota_us", &quota) ||
++      !ReadInt64(dir + "/cpu.cfs_period_us", &period)) {
++    return 0;
++  }
++  return QuotaToCpus(quota, period);
++}
++
++int32_t MinLimit(int32_t a, int32_t b) {
++  if (a <= 0) return b;
++  if (b <= 0) return a;
++  return std::min(a, b);
++}
++
++int32_t GetAffinityCount() {
++#if defined(__linux__)
++  cpu_set_t set;
++  CPU_ZERO(&set);
++  if (sched_getaffinity(0, sizeof(set), &set) == 0) {
++    return CPU_COUNT(&set);
++  }
++#endif
++  return 0;
++}
++
++}  // namespace
++
++int32_t ReadCgroupCpuLimit(const std::string &cgroup_root) {
++  int32_t limit = ReadCgroupV2(cgroup_root + "/cpu.max");
++  limit = MinLimit(limit, ReadCgroupV1(cgroup_root + "/cpu"));
++  limit = MinLimit(limit, ReadCgroupV1(cgroup_root + "/cpu,cpuacct"));
++  return limit;
++}
++
++int32_t ComputeCpuLimit(int32_t affinity_count,
++                        const std::string &cgroup_root) {
++  int32_t limit = MinLimit(affinity_count, ReadCgroupCpuLimit(cgroup_root));
++  return limit > 0 ? std::max(limit, 1) : 0;
++}
++
++int32_t GetCpuLimit() {
++#if defined(__linux__)
++  static const int32_t limit =
++      ComputeCpuLimit(GetAffinityCount(), "/sys/fs/cgroup");
++  return limit;
++#else
++  return 0;
++#endif
++}
++
++}  // namespace sherpa_onnx
+diff --git a/sherpa-onnx/csrc/cpu-limit.h b/sherpa-onnx/csrc/cpu-limit.h
+new file mode 100644
+index 00000000..5cc51b7a
+--- /dev/null
++++ b/sherpa-onnx/csrc/cpu-limit.h
+@@ -0,0 +1,31 @@
++// sherpa-onnx/csrc/cpu-limit.h
++//
++// Copyright (c)  2026  Xiaomi Corporation
++#ifndef SHERPA_ONNX_CSRC_CPU_LIMIT_H_
++#define SHERPA_ONNX_CSRC_CPU_LIMIT_H_
++
++#include <cstdint>
++#include <string>
++
++namespace sherpa_onnx {
++
++// Returns the CPU limit found in the cgroup files under cgroup_root
++// (cgroup v2 cpu.max, cgroup v1 cpu.cfs_quota_us / cpu.cfs_period_us),
++// rounded up to a whole CPU. Returns 0 if there is no limit: the quota is
++// "max" or -1, or the files are missing or cannot be parsed.
++int32_t ReadCgroupCpuLimit(const std::string &cgroup_root);
++
++// Returns min(affinity_count, cgroup limit under cgroup_root), at least 1.
++// affinity_count <= 0 means unknown. Returns 0 if neither gives a limit.
++int32_t ComputeCpuLimit(int32_t affinity_count, const std::string &cgroup_root);
++
++// Returns the number of CPUs this process may use: the size of its CPU
++// affinity mask and the CPU quota of its cgroup (for example a container
++// limited to 1 CPU on a 40-core host), whichever is smaller.
++// Linux only. Returns 0 ("no limit known") on other platforms.
++// The result is computed once and cached.
++int32_t GetCpuLimit();
++
++}  // namespace sherpa_onnx
++
++#endif  // SHERPA_ONNX_CSRC_CPU_LIMIT_H_
+diff --git a/sherpa-onnx/csrc/offline-ctc-model.cc b/sherpa-onnx/csrc/offline-ctc-model.cc
+index a92150a6..c0d37d65 100644
+--- a/sherpa-onnx/csrc/offline-ctc-model.cc
++++ b/sherpa-onnx/csrc/offline-ctc-model.cc
+@@ -53,9 +53,7 @@ namespace sherpa_onnx {
+ 
+ static ModelType GetModelType(const std::string &model_path, bool debug) {
+   Ort::Env env = CreateOrtEnv();
+-  Ort::SessionOptions sess_opts;
+-  sess_opts.SetIntraOpNumThreads(1);
+-  sess_opts.SetInterOpNumThreads(1);
++  Ort::SessionOptions sess_opts = GetProbeSessionOptions();
+ 
+   auto sess = std::make_unique<Ort::Session>(
+       env, SHERPA_ONNX_TO_ORT_PATH(model_path), sess_opts);
+@@ -117,9 +115,7 @@ static ModelType GetModelType(const std::string &model_path, bool debug) {
+ static ModelType GetModelType(char *model_data, size_t model_data_length,
+                               bool debug) {
+   Ort::Env env = CreateOrtEnv();
+-  Ort::SessionOptions sess_opts;
+-  sess_opts.SetIntraOpNumThreads(1);
+-  sess_opts.SetInterOpNumThreads(1);
++  Ort::SessionOptions sess_opts = GetProbeSessionOptions();
+ 
+   auto sess = std::make_unique<Ort::Session>(env, model_data, model_data_length,
+                                              sess_opts);
+diff --git a/sherpa-onnx/csrc/offline-recognizer-impl.cc b/sherpa-onnx/csrc/offline-recognizer-impl.cc
+index 827729e9..e4ce9a9d 100644
+--- a/sherpa-onnx/csrc/offline-recognizer-impl.cc
++++ b/sherpa-onnx/csrc/offline-recognizer-impl.cc
+@@ -43,6 +43,7 @@
+ #include "sherpa-onnx/csrc/offline-recognizer-transducer-nemo-impl.h"
+ #include "sherpa-onnx/csrc/offline-recognizer-whisper-impl.h"
+ #include "sherpa-onnx/csrc/offline-recognizer-whisper-tpl-impl.h"
++#include "sherpa-onnx/csrc/session.h"
+ #include "sherpa-onnx/csrc/text-utils.h"
+ 
+ #if SHERPA_ONNX_ENABLE_RKNN
+@@ -296,9 +297,7 @@ std::unique_ptr<OfflineRecognizerImpl> OfflineRecognizerImpl::Create(
+ 
+   Ort::Env env = CreateOrtEnv();
+ 
+-  Ort::SessionOptions sess_opts;
+-  sess_opts.SetIntraOpNumThreads(1);
+-  sess_opts.SetInterOpNumThreads(1);
++  Ort::SessionOptions sess_opts = GetProbeSessionOptions();
+ 
+   std::string model_filename;
+   if (!config.model_config.transducer.encoder_filename.empty()) {
+@@ -645,9 +644,7 @@ std::unique_ptr<OfflineRecognizerImpl> OfflineRecognizerImpl::Create(
+ 
+   Ort::Env env = CreateOrtEnv();
+ 
+-  Ort::SessionOptions sess_opts;
+-  sess_opts.SetIntraOpNumThreads(1);
+-  sess_opts.SetInterOpNumThreads(1);
++  Ort::SessionOptions sess_opts = GetProbeSessionOptions();
+ 
+   std::string model_filename;
+   if (!config.model_config.transducer.encoder_filename.empty()) {
+diff --git a/sherpa-onnx/csrc/online-recognizer-impl.cc b/sherpa-onnx/csrc/online-recognizer-impl.cc
+index 7c67d39a..ea3c7708 100644
+--- a/sherpa-onnx/csrc/online-recognizer-impl.cc
++++ b/sherpa-onnx/csrc/online-recognizer-impl.cc
+@@ -74,9 +74,7 @@ std::unique_ptr<OnlineRecognizerImpl> OnlineRecognizerImpl::Create(
+   if (!config.model_config.transducer.encoder.empty()) {
+     Ort::Env env = CreateOrtEnv();
+ 
+-    Ort::SessionOptions sess_opts;
+-    sess_opts.SetIntraOpNumThreads(1);
+-    sess_opts.SetInterOpNumThreads(1);
++    Ort::SessionOptions sess_opts = GetProbeSessionOptions();
+ 
+     auto sess = std::make_unique<Ort::Session>(
+         env, SHERPA_ONNX_TO_ORT_PATH(config.model_config.transducer.decoder),
+@@ -140,9 +138,7 @@ std::unique_ptr<OnlineRecognizerImpl> OnlineRecognizerImpl::Create(
+   if (!config.model_config.transducer.encoder.empty()) {
+     Ort::Env env = CreateOrtEnv();
+ 
+-    Ort::SessionOptions sess_opts;
+-    sess_opts.SetIntraOpNumThreads(1);
+-    sess_opts.SetInterOpNumThreads(1);
++    Ort::SessionOptions sess_opts = GetProbeSessionOptions();
+ 
+     auto decoder_model = ReadFile(mgr, config.model_config.transducer.decoder);
+     auto sess = std::make_unique<Ort::Session>(env, decoder_model.data(),
+diff --git a/sherpa-onnx/csrc/online-transducer-model.cc b/sherpa-onnx/csrc/online-transducer-model.cc
+index e49f7118..9c9954fb 100644
+--- a/sherpa-onnx/csrc/online-transducer-model.cc
++++ b/sherpa-onnx/csrc/online-transducer-model.cc
+@@ -48,9 +48,7 @@ namespace sherpa_onnx {
+ 
+ static ModelType GetModelType(const std::string &model_path, bool debug) {
+   Ort::Env env = CreateOrtEnv();
+-  Ort::SessionOptions sess_opts;
+-  sess_opts.SetIntraOpNumThreads(1);
+-  sess_opts.SetInterOpNumThreads(1);
++  Ort::SessionOptions sess_opts = GetProbeSessionOptions();
+ 
+   auto sess = std::make_unique<Ort::Session>(
+       env, SHERPA_ONNX_TO_ORT_PATH(model_path), sess_opts);
+@@ -97,9 +95,7 @@ static ModelType GetModelType(const std::string &model_path, bool debug) {
+ static ModelType GetModelType(char *model_data, size_t model_data_length,
+                               bool debug) {
+   Ort::Env env = CreateOrtEnv();
+-  Ort::SessionOptions sess_opts;
+-  sess_opts.SetIntraOpNumThreads(1);
+-  sess_opts.SetInterOpNumThreads(1);
++  Ort::SessionOptions sess_opts = GetProbeSessionOptions();
+ 
+   auto sess = std::make_unique<Ort::Session>(env, model_data, model_data_length,
+                                              sess_opts);
+diff --git a/sherpa-onnx/csrc/session.cc b/sherpa-onnx/csrc/session.cc
+index 8206bb99..9017a26d 100755
+--- a/sherpa-onnx/csrc/session.cc
++++ b/sherpa-onnx/csrc/session.cc
+@@ -5,6 +5,7 @@
+ #include "sherpa-onnx/csrc/session.h"
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <fstream>
+ #include <sstream>
+ #include <string>
+@@ -12,6 +13,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "sherpa-onnx/csrc/cpu-limit.h"
+ #include "sherpa-onnx/csrc/macros.h"
+ #include "sherpa-onnx/csrc/provider.h"
+ #include "sherpa-onnx/csrc/text-utils.h"
+@@ -131,6 +133,29 @@ static void SplitProviderAndConfig(
+   }
+ }
+ 
++int32_t CapNumThreads(int32_t num_threads) {
++  int32_t cpu_limit = GetCpuLimit();
++  if (cpu_limit <= 0 || num_threads <= cpu_limit) {
++    return num_threads;
++  }
++
++  static std::atomic<bool> logged{false};
++  if (!logged.exchange(true)) {
++    SHERPA_ONNX_LOGE(
++        "num_threads %d is larger than the %d CPU(s) this process may use "
++        "(CPU affinity / cgroup quota). Use %d instead.",
++        num_threads, cpu_limit, cpu_limit);
++  }
++  return cpu_limit;
++}
++
++Ort::SessionOptions GetProbeSessionOptions() {
++  Ort::SessionOptions sess_opts;
++  sess_opts.SetIntraOpNumThreads(1);
++  sess_opts.SetInterOpNumThreads(1);
++  return sess_opts;
++}
++
+ Ort::SessionOptions GetSessionOptionsImpl(
+     int32_t num_threads, const std::string &provider_str,
+     const ProviderConfig *provider_config /*= nullptr*/) {
+@@ -141,6 +166,8 @@ Ort::SessionOptions GetSessionOptionsImpl(
+ 
+   Provider p = StringToProvider(new_provider_str);
+ 
++  num_threads = CapNumThreads(num_threads);
++
+   Ort::SessionOptions sess_opts;
+   sess_opts.SetIntraOpNumThreads(num_threads);
+ 
+diff --git a/sherpa-onnx/csrc/session.h b/sherpa-onnx/csrc/session.h
+index 131023e8..ea9891bc 100644
+--- a/sherpa-onnx/csrc/session.h
++++ b/sherpa-onnx/csrc/session.h
+@@ -14,6 +14,15 @@
+ 
+ namespace sherpa_onnx {
+ 
++// Caps num_threads at the number of CPUs this process may use
++// (see GetCpuLimit()). Logs once when it lowers the value.
++int32_t CapNumThreads(int32_t num_threads);
++
++// Session options for a throwaway session that only reads model metadata,
++// e.g., to detect the model type. Uses 1 intra-op and 1 inter-op thread so
++// the probe does not start a thread pool sized from the host's cores.
++Ort::SessionOptions GetProbeSessionOptions();
++
+ Ort::SessionOptions GetSessionOptionsImpl(
+     int32_t num_threads, const std::string &provider_str,
+     const ProviderConfig *provider_config = nullptr);
+diff --git a/sherpa-onnx/csrc/speaker-embedding-extractor-impl.cc b/sherpa-onnx/csrc/speaker-embedding-extractor-impl.cc
+index 1353a51c..5c12dcbf 100644
+--- a/sherpa-onnx/csrc/speaker-embedding-extractor-impl.cc
++++ b/sherpa-onnx/csrc/speaker-embedding-extractor-impl.cc
+@@ -38,9 +38,7 @@ enum class ModelType : std::uint8_t {
+ 
+ static ModelType GetModelType(const std::string &model_path, bool debug) {
+   Ort::Env env = CreateOrtEnv();
+-  Ort::SessionOptions sess_opts;
+-  sess_opts.SetIntraOpNumThreads(1);
+-  sess_opts.SetInterOpNumThreads(1);
++  Ort::SessionOptions sess_opts = GetProbeSessionOptions();
+ 
+   auto sess = std::make_unique<Ort::Session>(
+       env, SHERPA_ONNX_TO_ORT_PATH(model_path), sess_opts);
+@@ -90,9 +88,7 @@ static ModelType GetModelType(const std::string &model_path, bool debug) {
+ static ModelType GetModelType(char *model_data, size_t model_data_length,
+                               bool debug) {
+   Ort::Env env = CreateOrtEnv();
+-  Ort::SessionOptions sess_opts;
+-  sess_opts.SetIntraOpNumThreads(1);
+-  sess_opts.SetInterOpNumThreads(1);
++  Ort::SessionOptions sess_opts = GetProbeSessionOptions();
+ 
+   auto sess = std::make_unique<Ort::Session>(env, model_data, model_data_length,
+                                              sess_opts);

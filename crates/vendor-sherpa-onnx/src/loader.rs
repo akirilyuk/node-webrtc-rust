@@ -21,15 +21,91 @@ use crate::native_calls::NativeCallGuard;
 use crate::tts_model_paths::{resolve_tts_model_paths, TtsModelFamily};
 
 pub(crate) fn stt_num_threads() -> i32 {
-    parse_thread_env("SHERPA_STT_NUM_THREADS").unwrap_or(1)
+    clamp_to_cpu_limit(parse_thread_env("SHERPA_STT_NUM_THREADS").unwrap_or(1))
 }
 
 pub(crate) fn lid_num_threads() -> i32 {
-    parse_thread_env("SHERPA_LID_NUM_THREADS").unwrap_or(1)
+    clamp_to_cpu_limit(parse_thread_env("SHERPA_LID_NUM_THREADS").unwrap_or(1))
 }
 
 fn tts_num_threads() -> i32 {
-    parse_thread_env("SHERPA_TTS_NUM_THREADS").unwrap_or(2)
+    clamp_to_cpu_limit(parse_thread_env("SHERPA_TTS_NUM_THREADS").unwrap_or(2))
+}
+
+/// Caps a `SHERPA_*_NUM_THREADS` value or default at [`cpu_limit`].
+pub(crate) fn clamp_to_cpu_limit(threads: i32) -> i32 {
+    match cpu_limit() {
+        Some(cpus) => threads.min(cpus.min(i32::MAX as usize) as i32).max(1),
+        None => threads,
+    }
+}
+
+/// CPUs this process may use, computed once and logged once (`cpus=<n>`): the smaller of the CPU
+/// affinity count and the cgroup CPU quota (same algorithm as the sherpa-onnx cgroup-threads patch).
+/// `None` means no limit is known (non-Linux).
+pub(crate) fn cpu_limit() -> Option<usize> {
+    static LIMIT: OnceLock<Option<usize>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let limit = if cfg!(target_os = "linux") {
+            // On Linux std reports the affinity mask size (and also applies the cgroup quota).
+            let affinity = std::thread::available_parallelism().ok().map(|n| n.get());
+            compute_cpu_limit(affinity, std::path::Path::new("/sys/fs/cgroup"))
+        } else {
+            None
+        };
+        match limit {
+            Some(cpus) => {
+                eprintln!("[sherpa] cpus={cpus} (affinity/cgroup cap for SHERPA_*_NUM_THREADS)")
+            }
+            None => eprintln!("[sherpa] cpus=unlimited (no affinity/cgroup cap found)"),
+        }
+        limit
+    })
+}
+
+/// min(affinity, ceil(cgroup v2 `cpu.max` quota/period), ceil(cgroup v1 quota/period)), at least 1.
+/// "max", -1, missing or unparsable files mean no cap. `None` when neither source gives a limit.
+pub(crate) fn compute_cpu_limit(
+    affinity: Option<usize>,
+    cgroup_root: &std::path::Path,
+) -> Option<usize> {
+    fn quota_to_cpus(quota: i64, period: i64) -> Option<usize> {
+        (quota > 0 && period > 0).then(|| (((quota + period - 1) / period) as usize).max(1))
+    }
+    fn read(path: std::path::PathBuf) -> Option<String> {
+        std::fs::read_to_string(path).ok()
+    }
+    let v2 = read(cgroup_root.join("cpu.max")).and_then(|s| {
+        let mut it = s.split_whitespace();
+        let quota = it.next()?;
+        let period = it.next()?.parse::<i64>().ok()?;
+        if quota == "max" {
+            return None;
+        }
+        quota_to_cpus(quota.parse().ok()?, period)
+    });
+    let v1 = |dir: &str| {
+        let d = cgroup_root.join(dir);
+        let quota = read(d.join("cpu.cfs_quota_us"))?
+            .trim()
+            .parse::<i64>()
+            .ok()?;
+        let period = read(d.join("cpu.cfs_period_us"))?
+            .trim()
+            .parse::<i64>()
+            .ok()?;
+        quota_to_cpus(quota, period)
+    };
+    [
+        affinity.filter(|&n| n > 0),
+        v2,
+        v1("cpu"),
+        v1("cpu,cpuacct"),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .map(|n| n.max(1))
 }
 
 pub(crate) fn parse_thread_env(name: &str) -> Option<i32> {
@@ -254,7 +330,7 @@ pub fn reset_create_counters() {
 
 #[cfg(test)]
 mod thread_env_tests {
-    use super::{lid_num_threads, parse_thread_env, stt_num_threads};
+    use super::{compute_cpu_limit, lid_num_threads, parse_thread_env, stt_num_threads};
 
     struct EnvGuard {
         key: &'static str,
@@ -300,5 +376,54 @@ mod thread_env_tests {
             assert_eq!(parse_thread_env("SHERPA_LID_NUM_THREADS"), Some(3));
             assert_eq!(parse_thread_env("SHERPA_STT_NUM_THREADS"), Some(2));
         }
+    }
+
+    #[test]
+    fn compute_cpu_limit_reads_cgroup_quota_and_affinity() {
+        let dir = std::env::temp_dir().join(format!("nwr-cpu-limit-{}", std::process::id()));
+        let case = |name: &str, files: &[(&str, &str)]| {
+            let root = dir.join(name);
+            let _ = std::fs::remove_dir_all(&root);
+            for (rel, content) in files {
+                let p = root.join(rel);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, content).unwrap();
+            }
+            root
+        };
+        let one = case("one", &[("cpu.max", "100000 100000\n")]);
+        assert_eq!(compute_cpu_limit(Some(40), &one), Some(1));
+        let frac = case("frac", &[("cpu.max", "150000 100000\n")]);
+        assert_eq!(compute_cpu_limit(None, &frac), Some(2));
+        let max = case("max", &[("cpu.max", "max 100000\n")]);
+        assert_eq!(compute_cpu_limit(None, &max), None);
+        assert_eq!(compute_cpu_limit(Some(40), &max), Some(40));
+        let missing = dir.join("missing");
+        assert_eq!(compute_cpu_limit(None, &missing), None);
+        assert_eq!(compute_cpu_limit(Some(8), &missing), Some(8));
+        let v1 = case(
+            "v1",
+            &[
+                ("cpu/cpu.cfs_quota_us", "200000\n"),
+                ("cpu/cpu.cfs_period_us", "100000\n"),
+            ],
+        );
+        assert_eq!(compute_cpu_limit(None, &v1), Some(2));
+        let v1_unlimited = case(
+            "v1u",
+            &[
+                ("cpu,cpuacct/cpu.cfs_quota_us", "-1\n"),
+                ("cpu,cpuacct/cpu.cfs_period_us", "100000\n"),
+            ],
+        );
+        assert_eq!(compute_cpu_limit(None, &v1_unlimited), None);
+        let four = case("four", &[("cpu.max", "400000 100000\n")]);
+        assert_eq!(
+            compute_cpu_limit(Some(2), &four),
+            Some(2),
+            "affinity smaller than the quota wins"
+        );
+        assert_eq!(compute_cpu_limit(Some(8), &four), Some(4));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -78,9 +78,10 @@ MUSL_ONLY_PATHS = (
 
 
 def sherpa_patch_paths(root: Path) -> list[str]:
-    """Every file under scripts/ci/patches/ (sorted), so a new patch changes the alpine image identity."""
+    """Every file under scripts/ci/patches/, recursively (sorted), so a new patch changes the alpine
+    image identity. Recursive like the digest's `find`."""
     d = root / "scripts/ci/patches"
-    return sorted(rel_posix(root, p) for p in d.glob("*") if p.is_file()) if d.is_dir() else []
+    return sorted(rel_posix(root, p) for p in d.rglob("*") if p.is_file()) if d.is_dir() else []
 
 
 GNU_LINUX_PATHS = (

@@ -23,6 +23,7 @@ import {
   type VoiceAgentSessionHostOptions,
 } from './voice-agent-session-host.js'
 import type { VoiceSessionHandler } from './voice-session-handler.js'
+import { describeError, guard } from './guard-call.js'
 
 export interface IceServerConfig {
   urls: string | string[]
@@ -93,7 +94,11 @@ export async function startMultiClientVoiceServer(
   const sessionBudget = options.sessionBudget ?? getProcessVoiceSessionBudget()
 
   const httpServer = createServer((req, res) => {
-    void handleHttp(req, res, sessionBudget, options.serveHttp)
+    guard(handleHttp(req, res, sessionBudget, options.serveHttp), (error) => {
+      console.error(`[voice-server] HTTP handler failed: ${describeError(error)}`)
+      if (!res.headersSent) res.writeHead(500)
+      res.end()
+    })
   })
 
   const signalingServer = new SignalingServer({ server: httpServer, path: signalingPath })

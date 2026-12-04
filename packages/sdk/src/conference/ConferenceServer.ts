@@ -176,8 +176,19 @@ export class ConferenceServer extends EventEmitter {
     } satisfies MixingEnabledChangedEvent)
   }
 
-  /** @internal Forwards native room errors to listeners. */
+  /**
+   * @internal Forwards native room errors to listeners. Room errors can follow peer input, and
+   * this runs in a native callback: with no `'error'` listener it logs one metadata-only line
+   * instead of throwing.
+   */
   emitError(event: JsRoomErrorEvent): void {
+    if (this.listenerCount('error') === 0) {
+      const message = event.message.length > 200 ? `${event.message.slice(0, 200)}…` : event.message
+      console.error(
+        `[sdk] conference room error roomId=${event.roomId} code=${event.code}: ${message}`,
+      )
+      return
+    }
     this.emit('error', {
       roomId: event.roomId,
       message: event.message,

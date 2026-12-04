@@ -69,6 +69,7 @@ import type {
   DataChannelKind,
   PeerDisconnectReason,
 } from './voice-session-handler.js'
+import { describeError, guard, guardCall, GUARD_PEER_ID_MAX, truncate } from './guard-call.js'
 
 /**
  * How long a peer whose ICE transport is disconnected/failed is kept (agent, data channels,
@@ -372,6 +373,10 @@ interface ClientSession {
   offerSent: boolean
   pendingAnswer: RTCSessionDescriptionInit | null
   pendingIce: RTCIceCandidateInit[]
+  /** Remote ICE candidates this peer connection refused (see `onRemoteIceRejected`). */
+  iceRejectCount?: number
+  /** Set once an application handler error was logged for this peer. */
+  handlerErrorLogged?: boolean
   /** Cleared in {@link VoiceAgentSessionHost.closeClient}. */
   micTrackTimer?: ReturnType<typeof setTimeout>
   transportDisconnectTimer?: ReturnType<typeof setTimeout>
@@ -625,11 +630,19 @@ export class VoiceAgentSessionHost {
     })
 
     this.signaling.on('answer', ({ peerId, sdp }) => {
-      void this.onAnswerReceived(peerId, sdp)
+      guard(this.onAnswerReceived(peerId, sdp), (error) => {
+        console.error(
+          `[voice ${truncate(peerId, GUARD_PEER_ID_MAX)}] answer handling failed: ${describeError(error)}`,
+        )
+      })
     })
 
     this.signaling.on('ice-candidate', ({ peerId, candidate }) => {
-      void this.addRemoteIce(peerId, candidate)
+      guard(this.addRemoteIce(peerId, candidate), (error) => {
+        console.error(
+          `[voice ${truncate(peerId, GUARD_PEER_ID_MAX)}] remote ICE handling failed: ${describeError(error)}`,
+        )
+      })
     })
 
     this.signaling.on('peer-left', (peerId) => {
@@ -1124,11 +1137,16 @@ export class VoiceAgentSessionHost {
                 : Buffer.isBuffer(event.data)
                   ? event.data
                   : Buffer.from(event.data as Uint8Array)
-            void onDataChannelBinary(ctx, binary, 'control')
+            this.callAppHandler(peerId, session, 'onDataChannelBinary', () =>
+              onDataChannelBinary(ctx, binary, 'control'),
+            )
             return
           }
           if (onDataChannelMessage) {
-            void onDataChannelMessage(ctx, event.data)
+            const text = event.data
+            this.callAppHandler(peerId, session, 'onDataChannelMessage', () =>
+              onDataChannelMessage(ctx, text),
+            )
           }
         }
         session.unwireControl = () => {
@@ -1146,17 +1164,23 @@ export class VoiceAgentSessionHost {
       session.unwireControl = wireVoiceAgentToDataChannel(agent, controlChannel, {
         onSpeak: onSpeakRequest
           ? (text) => {
-              void onSpeakRequest(ctx, text)
+              this.callAppHandler(peerId, session, 'onSpeakRequest', () =>
+                onSpeakRequest(ctx, text),
+              )
             }
           : undefined,
         onDataChannelMessage: onDataChannelMessage
           ? (payload) => {
-              void onDataChannelMessage(ctx, payload)
+              this.callAppHandler(peerId, session, 'onDataChannelMessage', () =>
+                onDataChannelMessage(ctx, payload),
+              )
             }
           : undefined,
         onDataChannelBinary: onDataChannelBinary
           ? (data) => {
-              void onDataChannelBinary(ctx, data, 'control')
+              this.callAppHandler(peerId, session, 'onDataChannelBinary', () =>
+                onDataChannelBinary(ctx, data, 'control'),
+              )
             }
           : undefined,
       })
@@ -1470,7 +1494,9 @@ export class VoiceAgentSessionHost {
           : Buffer.isBuffer(event.data)
             ? event.data
             : Buffer.from(event.data as Uint8Array)
-      void onDataChannelBinary(ctx, binary, 'sync')
+      this.callAppHandler(peerId, session, 'onDataChannelBinary', () =>
+        onDataChannelBinary(ctx, binary, 'sync'),
+      )
     }
     return () => {
       syncChannel.onmessage = previousOnMessage
@@ -1498,7 +1524,7 @@ export class VoiceAgentSessionHost {
       : undefined
     let active = true
 
-    void (async () => {
+    const forward = async (): Promise<void> => {
       for await (const event of agent.speechEvents()) {
         if (!active) break
         if (event.type === SPEECH_EVENT_TYPE.bargeIn && session.bargeFlushesTts) {
@@ -1511,7 +1537,12 @@ export class VoiceAgentSessionHost {
           })
         }
       }
-    })()
+    }
+    guard(forward(), (error) => {
+      console.error(
+        `[voice ${truncate(peerId, GUARD_PEER_ID_MAX)}] speech event forward failed: ${describeError(error)}`,
+      )
+    })
 
     return () => {
       active = false
@@ -1583,7 +1614,8 @@ export class VoiceAgentSessionHost {
       session.remoteDescriptionSet = true
       this.clientMixer?.setListenerReceivesStereo(peerId, opusStereoPreference(sdp.sdp))
       for (const candidate of session.pendingIce) {
-        await session.pc.addIceCandidate(new RTCIceCandidate(candidate))
+        if (session.closingLocally || this.sessions.get(peerId) !== session) return
+        await this.addIceToPc(peerId, session, candidate)
       }
       session.pendingIce = []
       const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
@@ -1599,10 +1631,85 @@ export class VoiceAgentSessionHost {
     const session = this.sessions.get(peerId)
     if (!session || !candidate.candidate) return
     if (!session.remoteDescriptionSet) {
+      if (session.pendingIce.length >= VoiceAgentSessionHost.PENDING_ICE_MAX) {
+        // Dropped like a refused candidate: same log policy, and the 8th closes the peer.
+        this.onRemoteIceRejected(
+          peerId,
+          session,
+          candidate,
+          new Error(`pre-answer candidate queue full (${VoiceAgentSessionHost.PENDING_ICE_MAX})`),
+        )
+        return
+      }
       session.pendingIce.push(candidate)
       return
     }
-    await session.pc.addIceCandidate(new RTCIceCandidate(candidate))
+    await this.addIceToPc(peerId, session, candidate)
+  }
+
+  /**
+   * Candidates queued per peer before its answer is applied. Real clients send a handful (one per
+   * local interface and server); far beyond that is a flood, and the overflow is refused.
+   */
+  private static readonly PENDING_ICE_MAX = 64
+  /** Remote ICE refusals logged per peer before the rest are only counted. */
+  private static readonly REMOTE_ICE_REJECT_LOG_LIMIT = 3
+  /** Remote ICE refusals after which the peer is closed, so a flood cannot spin. */
+  private static readonly REMOTE_ICE_REJECT_CLOSE_AFTER = 8
+
+  /** Adds one remote candidate; a refusal is counted and logged per peer, never thrown. */
+  private async addIceToPc(
+    peerId: string,
+    session: ClientSession,
+    candidate: RTCIceCandidateInit,
+  ): Promise<void> {
+    try {
+      await session.pc.addIceCandidate(new RTCIceCandidate(candidate))
+    } catch (error: unknown) {
+      this.onRemoteIceRejected(peerId, session, candidate, error)
+    }
+  }
+
+  /** Metadata-only log (first 64 chars of the candidate), rate-limited; closes the peer at the limit. */
+  private onRemoteIceRejected(
+    peerId: string,
+    session: ClientSession,
+    candidate: RTCIceCandidateInit,
+    error: unknown,
+  ): void {
+    const count = (session.iceRejectCount ?? 0) + 1
+    session.iceRejectCount = count
+    const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
+    const id = truncate(peerId, GUARD_PEER_ID_MAX)
+    if (count <= VoiceAgentSessionHost.REMOTE_ICE_REJECT_LOG_LIMIT) {
+      const text = typeof candidate.candidate === 'string' ? candidate.candidate : ''
+      this.log(
+        `[${tag} ${id}] remote ICE candidate rejected (n=${count}): ${describeError(error)} candidate_prefix=${JSON.stringify(text.slice(0, 64))}`,
+      )
+    }
+    if (count === VoiceAgentSessionHost.REMOTE_ICE_REJECT_CLOSE_AFTER) {
+      this.log(`[${tag} ${id}] ${count} remote ICE candidates rejected — closing peer`)
+      this.voidCloseClient(peerId, session)
+    }
+  }
+
+  /**
+   * Runs an application handler on peer input. A throw or rejection is logged once per peer
+   * (metadata only) and the peer stays connected: an application bug is not the peer's fault.
+   */
+  private callAppHandler(
+    peerId: string,
+    session: ClientSession,
+    name: string,
+    fn: () => unknown,
+  ): void {
+    guardCall(fn, (error) => {
+      if (session.handlerErrorLogged) return
+      session.handlerErrorLogged = true
+      console.error(
+        `[session ${truncate(peerId, GUARD_PEER_ID_MAX)}] voiceHandler.${name} failed: ${describeError(error)} (later handler errors for this peer are not logged)`,
+      )
+    })
   }
 
   /** Wraps the control channel `onmessage` so a `client_hangup` message closes the peer at once. */
@@ -2044,6 +2151,12 @@ export class VoiceAgentSessionHost {
     }
     const budgetLease = session.budgetLease
     session.closingLocally = true
+    const iceRejects = session.iceRejectCount ?? 0
+    if (iceRejects > VoiceAgentSessionHost.REMOTE_ICE_REJECT_LOG_LIMIT) {
+      this.log(
+        `[${this.sessionMode === 'data-only' ? 'data' : 'voice'} ${truncate(peerId, GUARD_PEER_ID_MAX)}] ${iceRejects} remote ICE candidates rejected in total (first ${VoiceAgentSessionHost.REMOTE_ICE_REJECT_LOG_LIMIT} logged)`,
+      )
+    }
 
     // Remove from the live map before teardown so reconnect can replace;
     // peer stays counted via closingPeers until this flight finishes.

@@ -20,6 +20,7 @@ import type { IceCandidateEvent, OfferEvent, AnswerEvent } from '@node-webrtc-ru
 import type { ConferenceRoom } from './ConferenceRoom'
 import type { ConferenceServer } from './ConferenceServer'
 import { debugEvent, debugFn } from '../debug'
+import { describeGuardError } from '../voice/guard-call'
 import type { ConferenceSignalingResponse, SignalingBridgeConfig } from './types'
 
 const MODULE = 'conference::signaling-bridge'
@@ -78,6 +79,30 @@ async function forwardResponses(
 }
 
 /**
+ * Reports a failure while relaying a peer's signaling message. Emits `'error'` on the server when
+ * someone listens; otherwise logs one metadata-only line (never SDP or candidate text). Never
+ * throws: an `'error'` emit with no listener would throw inside the rejection handler and leave
+ * an unhandled rejection that stops the process.
+ */
+function reportBridgeError(server: ConferenceServer, roomId: string, error: unknown): void {
+  const message = error instanceof Error ? error.message : String(error)
+  try {
+    if (server.listenerCount('error') > 0) {
+      server.emit('error', { roomId, message })
+      return
+    }
+  } catch (listenerError: unknown) {
+    console.error(
+      `[sdk] conference error listener failed: ${describeGuardError(listenerError)} roomId=${roomId}`,
+    )
+    return
+  }
+  console.error(
+    `[sdk] conference signaling relay failed: ${describeGuardError(error)} roomId=${roomId}`,
+  )
+}
+
+/**
  * Attaches signaling relay handlers for one conference room.
  *
  * @param server - Parent conference server owning the room map.
@@ -121,10 +146,7 @@ export async function attachSignalingBridge(
       )
       await forwardResponses(room, client, peerId, responses)
     })().catch((error: unknown) => {
-      server.emit('error', {
-        roomId,
-        message: error instanceof Error ? error.message : String(error),
-      })
+      reportBridgeError(server, roomId, error)
     })
   }
 
@@ -142,10 +164,7 @@ export async function attachSignalingBridge(
         }),
       )
     })().catch((error: unknown) => {
-      server.emit('error', {
-        roomId,
-        message: error instanceof Error ? error.message : String(error),
-      })
+      reportBridgeError(server, roomId, error)
     })
   }
 
@@ -165,10 +184,7 @@ export async function attachSignalingBridge(
       )
       await forwardResponses(room, client, peerId, responses)
     })().catch((error: unknown) => {
-      server.emit('error', {
-        roomId,
-        message: error instanceof Error ? error.message : String(error),
-      })
+      reportBridgeError(server, roomId, error)
     })
   }
 
@@ -187,10 +203,7 @@ export async function attachSignalingBridge(
         }),
       )
     })().catch((error: unknown) => {
-      server.emit('error', {
-        roomId,
-        message: error instanceof Error ? error.message : String(error),
-      })
+      reportBridgeError(server, roomId, error)
     })
   }
 
@@ -211,10 +224,7 @@ export async function attachSignalingBridge(
         }),
       )
     })().catch((error: unknown) => {
-      server.emit('error', {
-        roomId,
-        message: error instanceof Error ? error.message : String(error),
-      })
+      reportBridgeError(server, roomId, error)
     })
   }
 

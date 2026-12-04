@@ -22,6 +22,7 @@ export type {
 export type {
   SignalingServerOptions,
   SignalingClientOptions,
+  AutoNegotiateErrorContext,
   AutoNegotiateOptions,
   SignalingMessage,
   OfferEvent,

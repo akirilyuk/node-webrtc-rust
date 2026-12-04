@@ -10,7 +10,7 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Security
 
-- **signaling:** `SignalingServer` and `SignalingClient` validate each message's shape before use and ignore malformed ones; rejected messages are logged once per source IP per 10 minutes. A non-object message or a join without a string `peerId` no longer throws out of the ws listener and exits the process; any other handler error closes only that socket (code 1011). Reported by @arhuman (KwalitAI).
+- **signaling:** `SignalingServer` and `SignalingClient` validate each message's shape before use and ignore malformed ones; rejected messages are logged once per source IP per 10 minutes. A non-object message or a join without a string `peerId` no longer throws out of the ws listener and exits the process; any other handler error closes only that socket (code 1011). Messages are capped at 256 KiB (`maxPayloadBytes`) and each connection at a burst of 200 messages refilled at 50/s (`rateLimit`); a connection over either limit is closed. A WebSocket protocol error from one client (invalid UTF-8, oversized frame) closes only that connection instead of exiting the process. Reported by @arhuman (KwalitAI).
 
 ## [0.23.3] - 2026-12-04
 

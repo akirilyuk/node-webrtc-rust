@@ -25,6 +25,17 @@ export interface SignalingServerOptions {
    * Default 2000.
    */
   closeTimeoutMs?: number
+  /**
+   * Largest accepted WebSocket message in bytes. A larger message closes that connection with
+   * code 1009. Default 262144 (256 KiB). Applies in every mode (own server, attached server).
+   */
+  maxPayloadBytes?: number
+  /**
+   * Per-connection token bucket counted on every received message before parsing: `burst`
+   * messages at once, refilled at `perSecond`. An empty bucket closes that connection with
+   * code 1008 (`rate limit`). Default `{ burst: 200, perSecond: 50 }`; `false` disables it.
+   */
+  rateLimit?: { burst: number; perSecond: number } | false
 }
 
 /** Options for {@link SignalingClient}. */

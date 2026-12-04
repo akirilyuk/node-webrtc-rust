@@ -6,11 +6,19 @@ import { WebSocket, WebSocketServer } from 'ws'
 import { debugEvent, debugFn } from './debug'
 import { validateSignalingMessage } from './parse-message'
 import {
+  MessageRateLimiter,
+  SIGNALING_RATE_BURST,
+  SIGNALING_RATE_PER_SEC,
+} from './message-rate-limiter'
+import {
   REJECT_LOG_LIMIT_REACHED_LINE,
   REJECT_LOG_WINDOW_MS,
   RejectLogLimiter,
 } from './reject-log-limiter'
 import type { SignalingMessage, SignalingServerOptions } from './types'
+
+/** Default cap for one WebSocket message (256 KiB). */
+export const SIGNALING_MAX_PAYLOAD_BYTES = 256 * 1024
 
 interface Peer {
   id: string
@@ -23,6 +31,10 @@ interface Peer {
  *
  * Peers join a named room, receive `peer-joined` notifications, and exchange
  * targeted `offer`, `answer`, and `ice-candidate` messages.
+ *
+ * Every message is shape-validated and malformed ones are ignored. Each message is capped at
+ * `maxPayloadBytes` (default 256 KiB; larger closes the connection with 1009) and each connection
+ * is limited by a token bucket, `rateLimit` (default burst 200, 50/s; over it closes with 1008).
  */
 export class SignalingServer extends EventEmitter {
   private readonly wss: WebSocketServer
@@ -34,6 +46,7 @@ export class SignalingServer extends EventEmitter {
   private readonly closeTimeoutMs: number
   private pingTimer: NodeJS.Timeout | null = null
   private readonly rejectLog = new RejectLogLimiter()
+  private readonly rateLimit: { burst: number; perSecond: number } | false
 
   /** @param options - Optional HTTP server attachment or WebSocket path. */
   constructor(options: SignalingServerOptions = {}) {
@@ -41,9 +54,14 @@ export class SignalingServer extends EventEmitter {
     this.attachedServer = options.server
     this.pingIntervalMs = options.pingIntervalMs ?? 5_000
     this.closeTimeoutMs = Math.max(0, options.closeTimeoutMs ?? 2_000)
+    this.rateLimit =
+      options.rateLimit === false
+        ? false
+        : (options.rateLimit ?? { burst: SIGNALING_RATE_BURST, perSecond: SIGNALING_RATE_PER_SEC })
+    const maxPayload = options.maxPayloadBytes ?? SIGNALING_MAX_PAYLOAD_BYTES
     this.wss = options.server
-      ? new WebSocketServer({ server: options.server, path: options.path })
-      : new WebSocketServer({ noServer: true })
+      ? new WebSocketServer({ server: options.server, path: options.path, maxPayload })
+      : new WebSocketServer({ noServer: true, maxPayload })
   }
 
   /** Port the HTTP server is listening on after {@link listen}. */
@@ -165,6 +183,19 @@ export class SignalingServer extends EventEmitter {
   private handleConnection(socket: WebSocket, req?: IncomingMessage): void {
     // Never X-Forwarded-For: it is client-controlled and would let a flood pick its own key.
     const sourceIp = req?.socket?.remoteAddress ?? 'unknown'
+
+    // ws emits 'error' for protocol violations (oversize message, bad frame). Without a listener
+    // it is thrown as an uncaught exception and exits the process; ws closes the socket itself.
+    socket.on('error', (error) => {
+      debugEvent('signaling::SignalingServer', 'socket-error', error.message)
+      this.logLimited(
+        sourceIp,
+        (suppressed) =>
+          `[signaling] socket error from ${sourceIp}: ${error.message}${suppressedNote(suppressed)}`,
+        undefined,
+        'warn',
+      )
+    })
     debugEvent('signaling::SignalingServer', 'connection')
     let peer: Peer | null = null
 
@@ -174,7 +205,30 @@ export class SignalingServer extends EventEmitter {
       trackedSocket.isAlive = true
     })
 
+    const bucket = this.rateLimit
+      ? new MessageRateLimiter(this.rateLimit.burst, this.rateLimit.perSecond)
+      : null
+    let rateLimited = false
+
     socket.on('message', (raw) => {
+      if (rateLimited) return
+      // Counted before parsing: valid and malformed messages cost the same.
+      if (bucket && !bucket.take()) {
+        rateLimited = true
+        this.logLimited(
+          sourceIp,
+          (suppressed) =>
+            `[signaling] message rate limit exceeded from ${sourceIp}; closing socket${suppressedNote(suppressed)}`,
+          undefined,
+          'warn',
+        )
+        try {
+          socket.close(1008, 'rate limit')
+        } catch {
+          socket.terminate()
+        }
+        return
+      }
       try {
         this.handleMessage(socket, sourceIp, raw.toString(), (next) => {
           peer = next

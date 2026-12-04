@@ -8,10 +8,6 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Fixed
-
-- **signaling:** A peer that rejoined a room with the same peer id before its old socket closed (a reconnect without a clean close, or a half-open connection after a network change) lost its new connection. The server closed the old socket, and that socket's `close` handler then removed the room entry by peer id, which by then held the new socket, and broadcast `peer-left`. Every later offer, answer and ICE candidate for that peer was dropped while its socket stayed open. The `close` handler now removes the entry and announces `peer-left` only when the entry still holds the closing socket. Reported by Arnaud Assad ([KwalitAI](https://www.kwalitai.com)).
-
 ## [0.23.4] - 2026-12-04
 
 ### Added
@@ -23,6 +19,8 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **core (sherpa):** sherpa thread pools are now capped at the number of CPUs the process may use (CPU affinity and cgroup quota). Models loaded in a small container no longer start host-sized ONNX Runtime thread pools.
 
 - **helpers:** a client that left signaling before its transport connected (it received the offer and left before answering, or left while ICE was still checking) no longer keeps its session open forever. The transport disconnect grace closed a peer only when its connection was `disconnected`, `failed` or `closed`, so a peer stuck in `new` or `connecting` stayed in `VoiceAgentSessionHost`: the host kept counting it, its slot stayed allocated, and a `SessionPod` waiting for zero connections never tore the session down. When the grace (`transportDisconnectGraceMs`) expires, the host now also closes a peer whose client left signaling and whose transport never got established. A client still on signaling keeps today's behaviour.
+
+- **signaling:** A peer that rejoined a room with the same peer id before its old socket closed (a reconnect without a clean close, or a half-open connection after a network change) lost its new connection. The server closed the old socket, and that socket's `close` handler then removed the room entry by peer id, which by then held the new socket, and broadcast `peer-left`. Every later offer, answer and ICE candidate for that peer was dropped while its socket stayed open. The `close` handler now removes the entry and announces `peer-left` only when the entry still holds the closing socket. Reported by Arnaud Assad ([KwalitAI](https://www.kwalitai.com)).
 
 ### Security
 

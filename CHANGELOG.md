@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.23.3] - 2026-12-04
+
+### Fixed
+
+- **core (sherpa):** the spoken-language-identification probe limits its ONNX Runtime session to 1 thread. Loading the LID model no longer starts a host-sized ONNX Runtime thread pool, so it no longer starves 1-CPU containers on the first offer.
+
 ## [0.23.2] - 2026-12-01
 
 ### Added

@@ -10,7 +10,7 @@ import { SignalingClient, SignalingServer } from '@node-webrtc-rust/signaling'
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import type { ConferenceRoom } from '../src/conference/ConferenceRoom'
-import type { ConferenceServer } from '../src/conference/ConferenceServer'
+import { ConferenceServer } from '../src/conference/ConferenceServer'
 import { attachSignalingBridge, detachSignalingBridge } from '../src/conference/signaling-bridge'
 
 const unhandled: unknown[] = []
@@ -39,7 +39,10 @@ async function waitFor(predicate: () => boolean, ms = 3000): Promise<void> {
   for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve))
 }
 
-async function relayFailure(withListener: boolean): Promise<{
+async function relayFailure(
+  withListener: boolean,
+  listener?: (event: unknown) => void,
+): Promise<{
   roomCalls: number
   errors: unknown[]
 }> {
@@ -48,7 +51,8 @@ async function relayFailure(withListener: boolean): Promise<{
   const url = `ws://127.0.0.1:${signaling.port}`
   const server = new EventEmitter()
   const errors: unknown[] = []
-  if (withListener) server.on('error', (event: unknown) => errors.push(event))
+  if (listener) server.on('error', listener)
+  else if (withListener) server.on('error', (event: unknown) => errors.push(event))
   const handleSignalingMessage = vi.fn((json: string) => {
     const type = (JSON.parse(json) as { type: string }).type
     return type === 'join' ? Promise.resolve('[]') : Promise.reject(new Error('bad sdp'))
@@ -109,5 +113,39 @@ describe('conference signaling bridge: relay failures', () => {
       { roomId: 'room-1', message: 'bad sdp' },
     ])
     expect(console.error).not.toHaveBeenCalled()
+  })
+
+  test('a throwing error listener is logged, not unhandled', async () => {
+    const { roomCalls } = await relayFailure(true, () => {
+      throw new Error('listener bug')
+    })
+
+    // join succeeds; the offer and the candidate each fail once → two reports.
+    expect(roomCalls).toBe(3)
+    expect(unhandled).toEqual([])
+    const lines = vi.mocked(console.error).mock.calls.map((c) => String(c[0]))
+    expect(lines).toEqual([
+      '[sdk] conference error listener failed: Error: listener bug roomId=room-1',
+      '[sdk] conference error listener failed: Error: listener bug roomId=room-1',
+    ])
+  })
+
+  test('emitError with no error listener logs one metadata-only line and does not throw', () => {
+    const s = new EventEmitter()
+    expect(() =>
+      ConferenceServer.prototype.emitError.call(
+        s as unknown as ConferenceServer,
+        {
+          roomId: 'room-1',
+          message: 'x'.repeat(300),
+          code: 'E1',
+        } as never,
+      ),
+    ).not.toThrow()
+
+    const lines = vi.mocked(console.error).mock.calls.map((c) => String(c[0]))
+    expect(lines).toEqual([
+      `[sdk] conference room error roomId=room-1 code=E1: ${'x'.repeat(200)}…`,
+    ])
   })
 })

@@ -356,8 +356,7 @@ const pc1 = new RTCPeerConnection({
 })
 const sig1 = new SignalingClient({ url: 'ws://localhost:8080', room: 'demo' })
 autoNegotiate({ pc: pc1, signaling: sig1, polite: false })
-// Optional: onError(error, context) receives offers, answers and candidates the peer
-// connection refused (default: one console.warn line, no SDP or candidate text).
+// Optional: onError(error, context) reports a refused offer, answer or candidate, or a failed offer to a joining peer (context: 'peer-joined' | 'offer' | 'answer' | 'ice-candidate'; default: one console.warn line, no SDP or candidate text).
 await sig1.connect()
 
 const dc = pc1.createDataChannel('chat')

@@ -21,6 +21,7 @@ import { RemoteAudioTrack } from '../RemoteAudioTrack'
 import type { AudioMixGraph } from '../mix/AudioMixGraph'
 import { debugEvent, debugFn } from '../debug'
 import { isVoiceDebugEnabled, voiceDebugLog } from './debug'
+import { describeGuardError } from './guard-call'
 import type {
   BeginSttHoldOptions,
   ReleaseSttHoldOptions,
@@ -889,7 +890,11 @@ export class VoiceAgent {
             voiceDebugLog(MODULE, 'inbound RTP stream ended (receiver stopped)')
             if (this.running && !awaitingNextRtpBurst) {
               awaitingNextRtpBurst = true
-              await this.injectInboundSilenceTail()
+              try {
+                await this.injectInboundSilenceTail()
+              } catch (tailError: unknown) {
+                console.error(`[sdk] inbound silence tail failed: ${describeGuardError(tailError)}`)
+              }
             }
             // Keep looping — server echo TTS on later turns resumes RTP on the same track.
             await new Promise((resolve) => setTimeout(resolve, 50))
@@ -902,5 +907,9 @@ export class VoiceAgent {
         }
       }
     })()
+    // Nothing awaits the loop: report any other failure instead of an unhandled rejection.
+    this.inboundLoop.catch((error: unknown) => {
+      console.error(`[sdk] inbound loop failed: ${describeGuardError(error)}`)
+    })
   }
 }

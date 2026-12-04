@@ -6,7 +6,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 
 import type { RTCDataChannel } from '../src/RTCDataChannel'
-import type { SpeechEvent, VoiceAgent } from '../src/voice'
+import { VoiceAgent, type SpeechEvent } from '../src/voice'
 import {
   forwardVoiceAgentSpeechToDataChannel,
   wireVoiceAgentToDataChannel,
@@ -101,5 +101,32 @@ describe('voice-control bridge: peer messages never raise an unhandled rejection
     expect(unhandled).toEqual([])
     const lines = vi.mocked(console.error).mock.calls.map((c) => String(c[0]))
     expect(lines).toEqual(['[sdk] speech event forward failed: Error: stream broke'])
+  })
+
+  test('inbound stream end with a failing silence tail is logged, not unhandled', async () => {
+    vi.useFakeTimers()
+    try {
+      const a = Object.create(VoiceAgent.prototype) as Record<string, unknown> & {
+        startInboundLoop(): void
+      }
+      a.running = true
+      a.inboundTrack = {
+        readSample: vi.fn().mockRejectedValue(new Error('DataChannel is not opened')),
+      }
+      a.native = { processInboundPcm: vi.fn().mockRejectedValue(new Error('agent stopped')) }
+
+      a.startInboundLoop()
+      for (let i = 0; i < 10; i++) await Promise.resolve()
+      a.running = false
+      await vi.runAllTimersAsync()
+      for (let i = 0; i < 10; i++) await Promise.resolve()
+    } finally {
+      vi.useRealTimers()
+    }
+    await flush()
+
+    expect(unhandled).toEqual([])
+    const lines = vi.mocked(console.error).mock.calls.map((c) => String(c[0]))
+    expect(lines).toEqual(['[sdk] inbound silence tail failed: Error: agent stopped'])
   })
 })

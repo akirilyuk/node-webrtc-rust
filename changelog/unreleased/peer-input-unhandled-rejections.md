@@ -7,7 +7,14 @@
   a candidate refused while the queue is flushed after the answer no longer drops the answer.
   Application handler errors (`onDataChannelMessage`, `onDataChannelBinary`, `onSpeakRequest`) are
   logged once per peer and the peer stays connected. A rejecting `serveHttp` in
-  `startMultiClientVoiceServer` now answers 500.
+  `startMultiClientVoiceServer` now answers 500. Candidates a peer sends before its answer are
+  queued up to 64; the overflow counts as refused, so a flood closes the peer instead of growing
+  memory.
+- **sdk:** The conference signaling bridge no longer turns a refused offer or candidate into an
+  unhandled rejection when the `ConferenceServer` has no `'error'` listener: it logs one line
+  (no SDP or candidate text) instead. Native room errors with no `'error'` listener are logged the
+  same way instead of throwing. A failing silence tail after the remote ends its audio stream no
+  longer stops the process.
 
 ### Added
 

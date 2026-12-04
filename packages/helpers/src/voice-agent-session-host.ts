@@ -1560,6 +1560,7 @@ export class VoiceAgentSessionHost {
       session.remoteDescriptionSet = true
       this.clientMixer?.setListenerReceivesStereo(peerId, opusStereoPreference(sdp.sdp))
       for (const candidate of session.pendingIce) {
+        if (session.closingLocally || this.sessions.get(peerId) !== session) return
         await this.addIceToPc(peerId, session, candidate)
       }
       session.pendingIce = []
@@ -1575,12 +1576,27 @@ export class VoiceAgentSessionHost {
     const session = this.sessions.get(peerId)
     if (!session || !candidate.candidate) return
     if (!session.remoteDescriptionSet) {
+      if (session.pendingIce.length >= VoiceAgentSessionHost.PENDING_ICE_MAX) {
+        // Dropped like a refused candidate: same log policy, and the 8th closes the peer.
+        this.onRemoteIceRejected(
+          peerId,
+          session,
+          candidate,
+          new Error(`pre-answer candidate queue full (${VoiceAgentSessionHost.PENDING_ICE_MAX})`),
+        )
+        return
+      }
       session.pendingIce.push(candidate)
       return
     }
     await this.addIceToPc(peerId, session, candidate)
   }
 
+  /**
+   * Candidates queued per peer before its answer is applied. Real clients send a handful (one per
+   * local interface and server); far beyond that is a flood, and the overflow is refused.
+   */
+  private static readonly PENDING_ICE_MAX = 64
   /** Remote ICE refusals logged per peer before the rest are only counted. */
   private static readonly REMOTE_ICE_REJECT_LOG_LIMIT = 3
   /** Remote ICE refusals after which the peer is closed, so a flood cannot spin. */

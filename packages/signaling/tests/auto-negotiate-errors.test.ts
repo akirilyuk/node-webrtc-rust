@@ -112,4 +112,44 @@ describe('autoNegotiate peer input errors', () => {
     )
     expect(lines.join('\n')).not.toContain('candidate:x')
   })
+
+  it('teardown removes only its own listeners', () => {
+    const signaling = fakeSignaling()
+    const other = (): void => undefined
+    signaling.on('offer', other)
+    const stop = autoNegotiate({
+      pc: rejectingPc() as never,
+      signaling: signaling as never,
+      polite: true,
+    })
+    stop()
+
+    expect(signaling.listenerCount('peer-joined')).toBe(0)
+    expect(signaling.listenerCount('answer')).toBe(0)
+    expect(signaling.listenerCount('ice-candidate')).toBe(0)
+    expect(signaling.listeners('offer')).toEqual([other])
+  })
+
+  it('an onError that throws falls back to one console.warn', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined)
+    const signaling = fakeSignaling()
+    const stop = autoNegotiate({
+      pc: rejectingPc() as never,
+      signaling: signaling as never,
+      polite: true,
+      onError: () => {
+        throw new Error('reporter')
+      },
+    })
+
+    signaling.emit('ice-candidate', CANDIDATE)
+    await flush()
+    stop()
+
+    expect(unhandled).toEqual([])
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(String(warn.mock.calls[0]?.[0])).toBe(
+      '[signaling] autoNegotiate ice-candidate failed: Error: reporter',
+    )
+  })
 })

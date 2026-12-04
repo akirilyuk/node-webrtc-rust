@@ -113,6 +113,11 @@ function emit(handlers: Map<string, Handler>, event: string, payload: unknown): 
 }
 
 const BAD_CANDIDATE = { candidate: 'candidate:x', sdpMid: '0', sdpMLineIndex: 0 }
+const GOOD_CANDIDATE = {
+  candidate: 'candidate:1 1 udp 1 127.0.0.1 9 typ host',
+  sdpMid: '0',
+  sdpMLineIndex: 0,
+}
 
 describe('peer input never raises an unhandled rejection', () => {
   beforeEach(() => {
@@ -179,6 +184,9 @@ describe('peer input never raises an unhandled rejection', () => {
     expect(logs.some((l) => l.includes('8 remote ICE candidates rejected — closing peer'))).toBe(
       true,
     )
+    expect(
+      logs.some((l) => l.includes('8 remote ICE candidates rejected in total (first 3 logged)')),
+    ).toBe(true)
   })
 
   it('a candidate that fails while flushing the queue after the answer does not drop the answer', async () => {
@@ -186,20 +194,82 @@ describe('peer input never raises an unhandled rejection', () => {
     const logs: string[] = []
     const host = createHost(handlers, logs)
     const session = createSession({
-      addIceCandidate: vi.fn().mockRejectedValue(new Error('invalid candidate')),
+      addIceCandidate: vi
+        .fn()
+        .mockRejectedValueOnce(new Error('invalid candidate'))
+        .mockResolvedValue(undefined),
     })
     session.remoteDescriptionSet = false
     host.sessions.set('client-1', session)
 
     emit(handlers, 'ice-candidate', { peerId: 'client-1', candidate: BAD_CANDIDATE })
+    emit(handlers, 'ice-candidate', { peerId: 'client-1', candidate: GOOD_CANDIDATE })
     emit(handlers, 'answer', { peerId: 'client-1', sdp: { type: 'answer', sdp: 'v=0\r\n' } })
     await flush()
 
     expect(unhandled).toEqual([])
+    expect(session.pc.addIceCandidate).toHaveBeenCalledTimes(2)
+    expect(session.pc.addIceCandidate.mock.calls[1]?.[0]).toMatchObject(GOOD_CANDIDATE)
     expect(session.remoteDescriptionSet).toBe(true)
     expect(session.pendingIce).toEqual([])
     expect(host.sessions.get('client-1')).toBe(session)
     expect(logs.some((l) => l.includes('remote ICE candidate rejected'))).toBe(true)
+  })
+
+  it('64 candidates queued before the answer are all flushed in order', async () => {
+    const handlers = new Map<string, Handler>()
+    const logs: string[] = []
+    const host = createHost(handlers, logs)
+    const session = createSession()
+    session.remoteDescriptionSet = false
+    host.sessions.set('client-1', session)
+
+    for (let i = 0; i < 64; i++) {
+      emit(handlers, 'ice-candidate', {
+        peerId: 'client-1',
+        candidate: {
+          candidate: `candidate:${i} 1 udp 1 127.0.0.1 9 typ host`,
+          sdpMid: '0',
+          sdpMLineIndex: 0,
+        },
+      })
+    }
+    emit(handlers, 'answer', { peerId: 'client-1', sdp: { type: 'answer', sdp: 'v=0\r\n' } })
+    await flush()
+
+    expect(unhandled).toEqual([])
+    const added = session.pc.addIceCandidate.mock.calls.map(
+      (c) => (c[0] as { candidate: string }).candidate,
+    )
+    expect(added).toEqual(
+      Array.from({ length: 64 }, (_, i) => `candidate:${i} 1 udp 1 127.0.0.1 9 typ host`),
+    )
+    expect(logs.some((l) => l.includes('remote ICE candidate rejected'))).toBe(false)
+    expect(host.sessions.get('client-1')).toBe(session)
+  })
+
+  it('candidates beyond 64 before the answer are refused; the 8th refusal closes the peer', async () => {
+    const handlers = new Map<string, Handler>()
+    const logs: string[] = []
+    const host = createHost(handlers, logs)
+    const session = createSession()
+    session.remoteDescriptionSet = false
+    host.sessions.set('client-1', session)
+
+    for (let i = 0; i < 71; i++) {
+      emit(handlers, 'ice-candidate', { peerId: 'client-1', candidate: GOOD_CANDIDATE })
+    }
+    await flush()
+    expect(session.pendingIce).toHaveLength(64)
+    expect(host.sessions.get('client-1')).toBe(session)
+    expect(logs.filter((l) => l.includes('pre-answer candidate queue full (64)'))).toHaveLength(3)
+
+    emit(handlers, 'ice-candidate', { peerId: 'client-1', candidate: GOOD_CANDIDATE })
+    await flush()
+    expect(unhandled).toEqual([])
+    expect(host.sessions.has('client-1')).toBe(false)
+    expect(session.pc.close).toHaveBeenCalledTimes(1)
+    expect(session.pc.addIceCandidate).not.toHaveBeenCalled()
   })
 
   it('a rejected answer closes the peer without an unhandled rejection', async () => {

@@ -153,7 +153,10 @@ fn speaker_load_within_thread_budget() {
         model_path: Some(env("SHERPA_SPEAKER_MODEL")),
         ..SpeakerGateConfig::default()
     };
-    // The speaker extractor has no env; it is created with 1 thread.
+    // The speaker extractor has no env; it is created with 1 thread. `SherpaSpeakerEmbedder::new`
+    // also starts its own persistent worker thread (`speaker.rs` `spawn_worker`), so the load adds
+    // that thread plus the sampler: peak_extra 2 with budget 1 is in bounds, and an ORT pool
+    // thread on top of it fails.
     assert_load_within_budget("speaker", "SHERPA_SPEAKER_NUM_THREADS", 1, || {
         SherpaSpeakerEmbedder::new(&config).expect("load speaker model")
     });

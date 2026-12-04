@@ -352,7 +352,7 @@ jobs:
             --ignored --nocapture --test-threads=1
 
       # Every model type the runner ships (LID, STT, TTS, speaker) loads within its thread budget:
-      # once on this many-core host (a host-sized pool fails), once pinned to one CPU with taskset
+      # once on this many-core host (a host-sized pool fails), once pinned to one allowed CPU with taskset
       # (budget 1; runs the loader's and the sherpa patch's CPU-cap path). The container cannot set
       # its own cgroup cpu quota, but sched_setaffinity needs no privilege, and both caps read it.
       - name: (e) every sherpa model type loads within its thread budget, release
@@ -363,7 +363,10 @@ jobs:
           cargo test -p node-webrtc-rust-vendor-sherpa-onnx --release --test sherpa_thread_budget_test -- \
             --ignored --nocapture --test-threads=1 2>&1 | tee /tmp/thread-budget-host.log
           rc_host=${PIPESTATUS[0]}
-          taskset -c 0 cargo test -p node-webrtc-rust-vendor-sherpa-onnx --release --test sherpa_thread_budget_test -- \
+          # Pin to the first CPU this container may use (CPU 0 is not always in its cpuset).
+          cpu=$(awk '/Cpus_allowed_list/{print $2}' /proc/self/status | cut -d, -f1 | cut -d- -f1)
+          echo "pinning to cpu $cpu"
+          taskset -c "$cpu" cargo test -p node-webrtc-rust-vendor-sherpa-onnx --release --test sherpa_thread_budget_test -- \
             --ignored --nocapture --test-threads=1 2>&1 | tee /tmp/thread-budget-1cpu.log
           rc_one=${PIPESTATUS[0]}
           echo "--- summary"; grep -h "thread budget:\|\[sherpa\] cpus=\|num_threads .* is larger" /tmp/thread-budget-*.log || true

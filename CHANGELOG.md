@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **signaling:** `SignalingServer` validates every message's shape before use and ignores malformed ones; a non-object message or a join without a string `peerId` no longer throws out of the ws listener and exits the process. Reported by @arhuman (KwalitAI).
+
 ## [0.23.3] - 2026-12-04
 
 ### Fixed

@@ -4,6 +4,7 @@ import { createServer, type Server as HttpServer } from 'http'
 import { WebSocket, WebSocketServer } from 'ws'
 
 import { debugEvent, debugFn } from './debug'
+import { parseSignalingMessage } from './parse-message'
 import type { SignalingMessage, SignalingServerOptions } from './types'
 
 interface Peer {
@@ -166,58 +167,18 @@ export class SignalingServer extends EventEmitter {
     })
 
     socket.on('message', (raw) => {
-      let message: SignalingMessage
       try {
-        message = JSON.parse(raw.toString()) as SignalingMessage
-      } catch {
-        return
-      }
-
-      debugEvent('signaling::SignalingServer', 'message', `type=${message.type}`)
-
-      switch (message.type) {
-        case 'join': {
-          peer = { id: message.peerId, room: message.room, socket }
-          let room = this.rooms.get(message.room)
-          if (!room) {
-            room = new Map()
-            this.rooms.set(message.room, room)
-          }
-          const peersBeforeJoin = room.size
-          const existing = room.get(message.peerId)
-          if (existing && existing.socket !== socket) {
-            // Replace stale socket (tab refresh / reconnect with same peerId).
-            existing.socket.close()
-            room.delete(message.peerId)
-          }
-          let peerJoinedNotifies = 0
-          for (const other of room.values()) {
-            if (other.id !== message.peerId) {
-              send(other.socket, { type: 'peer-joined', peerId: message.peerId })
-              send(socket, { type: 'peer-joined', peerId: other.id })
-              peerJoinedNotifies += 2
-            }
-          }
-          room.set(message.peerId, peer)
-          if (message.peerId.startsWith('client-')) {
-            logSignalingRoom('join', {
-              room: message.room,
-              peerId: message.peerId,
-              peersBeforeJoin,
-              peersAfterJoin: room.size,
-              peerJoinedNotifies,
-              replacedStaleSocket: existing != null && existing.socket !== socket,
-            })
-          }
-          break
+        this.handleMessage(socket, raw.toString(), (next) => {
+          peer = next
+        })
+      } catch (error) {
+        // Never let a handler error escape the ws listener: it would exit the process.
+        console.error('[signaling] message handler failed; closing socket', error)
+        try {
+          socket.close(1011, 'internal error')
+        } catch {
+          socket.terminate()
         }
-        case 'offer':
-        case 'answer':
-        case 'ice-candidate':
-          this.forward(message.room, message.targetPeerId, message)
-          break
-        default:
-          break
       }
     })
 
@@ -234,6 +195,62 @@ export class SignalingServer extends EventEmitter {
       }
       this.broadcast(peer.room, { type: 'peer-left', peerId: peer.id }, peer.id)
     })
+  }
+
+  private handleMessage(socket: WebSocket, raw: string, setPeer: (peer: Peer) => void): void {
+    const message = parseSignalingMessage(raw)
+    if (!message) {
+      debugEvent('signaling::SignalingServer', 'message', 'ignored malformed message')
+      return
+    }
+
+    debugEvent('signaling::SignalingServer', 'message', `type=${message.type}`)
+
+    switch (message.type) {
+      case 'join': {
+        const peer: Peer = { id: message.peerId, room: message.room, socket }
+        setPeer(peer)
+        let room = this.rooms.get(message.room)
+        if (!room) {
+          room = new Map()
+          this.rooms.set(message.room, room)
+        }
+        const peersBeforeJoin = room.size
+        const existing = room.get(message.peerId)
+        if (existing && existing.socket !== socket) {
+          // Replace stale socket (tab refresh / reconnect with same peerId).
+          existing.socket.close()
+          room.delete(message.peerId)
+        }
+        let peerJoinedNotifies = 0
+        for (const other of room.values()) {
+          if (other.id !== message.peerId) {
+            send(other.socket, { type: 'peer-joined', peerId: message.peerId })
+            send(socket, { type: 'peer-joined', peerId: other.id })
+            peerJoinedNotifies += 2
+          }
+        }
+        room.set(message.peerId, peer)
+        if (message.peerId.startsWith('client-')) {
+          logSignalingRoom('join', {
+            room: message.room,
+            peerId: message.peerId,
+            peersBeforeJoin,
+            peersAfterJoin: room.size,
+            peerJoinedNotifies,
+            replacedStaleSocket: existing != null && existing.socket !== socket,
+          })
+        }
+        break
+      }
+      case 'offer':
+      case 'answer':
+      case 'ice-candidate':
+        this.forward(message.room, message.targetPeerId, message)
+        break
+      default:
+        break
+    }
   }
 
   private startPingTimer(): void {

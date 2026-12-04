@@ -4,6 +4,7 @@ import WebSocket from 'ws'
 
 import { createConnectionError, dispatchConnectionError } from '@node-webrtc-rust/sdk'
 import { debugEvent, debugFn } from './debug'
+import { parseSignalingMessage } from './parse-message'
 import { assertSdpHasIceCredentials } from './sdp-ice-guard'
 import type {
   AnswerEvent,
@@ -170,10 +171,8 @@ export class SignalingClient extends EventEmitter {
   }
 
   private handleMessage(raw: string): void {
-    let message: SignalingMessage
-    try {
-      message = JSON.parse(raw) as SignalingMessage
-    } catch {
+    const message = parseSignalingMessage(raw)
+    if (!message) {
       return
     }
 

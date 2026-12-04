@@ -76,6 +76,12 @@ export type AudioClipPlayDeps = {
 export class AudioClipController {
   private readonly plays = new Map<string, ActivePlay>()
   private readonly directOverlays = new Map<string, DirectOverlayPeer>()
+  /**
+   * Listeners that had no route (implicit hear-everyone) when a targeted play pinned them to an
+   * explicit one. When that route empties again it is cleared, not left as an empty
+   * (hear-nobody) allow-list. Listeners that were already explicit are never added.
+   */
+  private readonly implicitRouteListeners = new Set<string>()
   private tickInterval?: ReturnType<typeof setInterval>
   private readonly silence = Buffer.alloc(PCM_FULL_FRAME_BYTES)
   private readonly options: AudioClipControllerOptions
@@ -169,6 +175,7 @@ export class AudioClipController {
 
   onPeerDisconnected(peerId: string, deps: Pick<AudioClipPlayDeps, 'listRegisteredPeers'>): void {
     this.stopDirectOverlay(peerId)
+    this.implicitRouteListeners.delete(peerId)
     for (const play of [...this.plays.values()]) {
       if (!play.targetPeerIds.has(peerId)) continue
       play.targetPeerIds.delete(peerId)
@@ -284,10 +291,17 @@ export class AudioClipController {
     for (const listenerId of this.listRegisteredPeers()) {
       const current = graph.listenerSources(listenerId)
       if (current == null || !current.includes(mixInputId)) continue
-      graph.setListenerSources(
-        listenerId,
-        current.filter((source) => source !== mixInputId),
-      )
+      const next = current.filter((source) => source !== mixInputId)
+      if (
+        next.length === 0 &&
+        this.implicitRouteListeners.has(listenerId) &&
+        graph.clearListenerRoutes
+      ) {
+        graph.clearListenerRoutes(listenerId)
+        this.implicitRouteListeners.delete(listenerId)
+      } else {
+        graph.setListenerSources(listenerId, next)
+      }
     }
   }
 
@@ -361,6 +375,10 @@ export class AudioClipController {
         hadExplicit: current != null,
         previousSources: current != null ? [...current] : null,
       })
+      // The flag reflects the route as it was at this pin: an explicit route (a group placed
+      // the listener while an earlier play was active) must never be reopened later.
+      if (current == null) this.implicitRouteListeners.add(listenerId)
+      else this.implicitRouteListeners.delete(listenerId)
       graph.setListenerSources(listenerId, nextSources)
     }
   }

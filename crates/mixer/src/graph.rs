@@ -87,7 +87,11 @@ pub struct MixGraph {
     mixing_enabled: bool,
     global_mute: HashSet<ParticipantId>,
     listener_mute: HashMap<(ParticipantId, ParticipantId), bool>,
-    /// When set for a listener, only these participants are mixed (allow-list).
+    /// When an entry exists for a listener, only these participants are mixed (allow-list).
+    /// An empty set means the listener hears nobody. Only a listener with no entry at all
+    /// (never grouped, never routed, or cleared with [`MixGraph::clear_listener_routes`])
+    /// hears every participant. Group operations therefore never delete an entry for a
+    /// listener that is or was in a group; they leave it empty.
     listener_routes: HashMap<ParticipantId, HashSet<ParticipantId>>,
     poses: HashMap<ParticipantId, ClientPose>,
     positional_enabled: bool,
@@ -149,13 +153,13 @@ impl MixGraph {
         self.tts_poses.remove(participant_id);
         self.listener_mute
             .retain(|(listener, target), _| listener != participant_id && target != participant_id);
-        self.listener_routes.retain(|listener, sources| {
+        // The removed participant's own entry goes with it. Other listeners keep their
+        // entry even when it becomes empty: an empty allow-list means "hears nobody", and
+        // dropping it would turn an isolated listener into one that hears everyone.
+        self.listener_routes.remove(participant_id);
+        for sources in self.listener_routes.values_mut() {
             sources.remove(participant_id);
-            if sources.is_empty() {
-                return false;
-            }
-            listener != participant_id
-        });
+        }
 
         if let Some(group_id) = self.member_group.remove(participant_id) {
             if let Some(members) = self.groups.get_mut(&group_id) {
@@ -216,17 +220,14 @@ impl MixGraph {
     /// Restricts `listener` to hear only `sources` (allow-list routing matrix).
     ///
     /// When unset, the listener hears all active participants except self (subject to mutes).
-    /// Pass an empty slice to clear explicit routing for `listener`.
+    /// An empty slice is an explicit allow-list with no sources: the listener hears nobody
+    /// (fail closed). To go back to hear-everyone, call [`Self::clear_listener_routes`].
     pub fn set_listener_sources(
         &mut self,
         listener: impl Into<ParticipantId>,
         sources: &[ParticipantId],
     ) {
         let listener = listener.into();
-        if sources.is_empty() {
-            self.listener_routes.remove(&listener);
-            return;
-        }
         self.listener_routes
             .insert(listener, sources.iter().cloned().collect());
     }
@@ -237,6 +238,9 @@ impl MixGraph {
     }
 
     /// Clears explicit routing for `listener` (revert to hear-all-except-self).
+    ///
+    /// This is the only way to return to hear-everyone; it also opens a grouped listener to
+    /// every participant on the graph, so call it only when that is intended.
     pub fn clear_listener_routes(&mut self, listener: &str) {
         self.listener_routes.remove(listener);
     }
@@ -350,6 +354,17 @@ impl MixGraph {
             }
         }
 
+        // Members of the previous definition that are not in the new one leave the group and
+        // hear nobody (an empty route, never a missing one).
+        if let Some(previous) = self.groups.get(&group_id).cloned() {
+            for id in previous.difference(&member_set) {
+                if self.member_group.get(id) == Some(&group_id) {
+                    self.member_group.remove(id);
+                    self.listener_routes.insert(id.clone(), HashSet::new());
+                }
+            }
+        }
+
         self.groups.insert(group_id.clone(), member_set);
         self.rebuild_group_routes(&group_id);
     }
@@ -395,7 +410,9 @@ impl MixGraph {
         if let Some(members) = self.groups.get_mut(&group_id) {
             members.remove(participant_id);
         }
-        self.listener_routes.remove(participant_id);
+        // Ungrouped: an empty allow-list, not a missing one (missing means hear everyone).
+        self.listener_routes
+            .insert(participant_id.to_string(), HashSet::new());
         self.rebuild_group_routes(&group_id);
     }
 
@@ -407,16 +424,11 @@ impl MixGraph {
         for listener in &members {
             let sources: Vec<ParticipantId> =
                 members.iter().filter(|m| *m != listener).cloned().collect();
-            if sources.is_empty() {
-                self.listener_routes.remove(listener);
-            } else {
-                self.set_listener_sources(listener.clone(), &sources);
-            }
+            // A member alone in its group keeps an empty route (hears nobody).
+            self.set_listener_sources(listener.clone(), &sources);
         }
-
-        // Participants removed from the group but not in any group hear nobody.
-        self.listener_routes
-            .retain(|listener, _| self.member_group.contains_key(listener));
+        // Participants removed from the group keep the empty route their removal wrote;
+        // this never deletes an entry, so no one falls back to hear-everyone.
     }
 
     /// Queues a PCM frame for a participant (arrival time = now).
@@ -857,6 +869,70 @@ mod tests {
             graph.render_output("bob", ready()).pcm[1],
         ]);
         assert_eq!(bob_all, 4_000);
+    }
+
+    fn lone_tone(graph: &mut MixGraph, id: &str, amp: i16) {
+        graph.add_input(id);
+        graph.push_frame_at(id, tone_frame(1, amp), t0());
+    }
+
+    fn sample_of(graph: &mut MixGraph, listener: &str) -> i16 {
+        let f = graph.render_output(listener, ready());
+        i16::from_le_bytes([f.pcm[0], f.pcm[1]])
+    }
+
+    fn two_groups() -> MixGraph {
+        let mut graph = MixGraph::new();
+        for (id, amp) in [("A", 1_000), ("B", 2_000), ("C", 3_000), ("D", 4_000)] {
+            lone_tone(&mut graph, id, amp);
+        }
+        graph.set_group_members("red", &["A".into(), "B".into()]);
+        graph.set_group_members("blue", &["C".into(), "D".into()]);
+        graph
+    }
+
+    #[test]
+    fn remove_input_keeps_empty_route_so_last_listener_hears_nobody() {
+        let mut graph = two_groups();
+        assert_eq!(sample_of(&mut graph, "A"), 2_000);
+        graph.remove_input("B");
+        assert_eq!(graph.listener_sources("A"), Some(&HashSet::new()));
+        assert_eq!(sample_of(&mut graph, "A"), 0);
+        assert!(graph.listener_sources("B").is_none());
+    }
+
+    #[test]
+    fn remove_from_group_leaves_leaver_and_lone_member_hearing_nobody() {
+        let mut graph = two_groups();
+        graph.remove_from_group("C");
+        assert_eq!(graph.listener_sources("C"), Some(&HashSet::new()));
+        assert_eq!(sample_of(&mut graph, "C"), 0);
+        assert_eq!(sample_of(&mut graph, "D"), 0);
+        // The other group is untouched.
+        assert_eq!(sample_of(&mut graph, "A"), 2_000);
+    }
+
+    #[test]
+    fn set_group_members_reassignment_drops_removed_member_to_silence() {
+        let mut graph = two_groups();
+        graph.set_group_members("red", &["A".into()]);
+        assert_eq!(sample_of(&mut graph, "B"), 0);
+        assert_eq!(sample_of(&mut graph, "A"), 0);
+        assert_eq!(graph.listener_sources("B"), Some(&HashSet::new()));
+    }
+
+    #[test]
+    fn never_grouped_listener_hears_everyone_and_clear_routes_reopens() {
+        let mut graph = MixGraph::new();
+        for (id, amp) in [("A", 1_000), ("B", 2_000), ("C", 3_000)] {
+            lone_tone(&mut graph, id, amp);
+        }
+        assert_eq!(sample_of(&mut graph, "A"), 5_000);
+        graph.set_listener_sources("A", &[]);
+        assert_eq!(sample_of(&mut graph, "A"), 0);
+        graph.clear_listener_routes("A");
+        assert!(graph.listener_sources("A").is_none());
+        assert_eq!(sample_of(&mut graph, "A"), 5_000);
     }
 
     #[test]

@@ -523,6 +523,69 @@ describe('VoiceAgentSessionHost playAudio', () => {
     expect(graph.removeInput).toHaveBeenCalledWith(`play:${playId}`)
   })
 
+  it('single-peer targeted play restores implicit route on stop', async () => {
+    const graph = createMockMixGraph()
+    const host = createHost('voice+data', graph)
+    host.sessions.set('client-a', {
+      agent: { stop: vi.fn(async () => undefined) },
+      agentStarted: true,
+    })
+    host.getClientMixer()?.registerPeer('client-a')
+    const { playId } = await host.playAudio({
+      source: { bytes: Buffer.from('wav') },
+      peerIds: ['client-a'],
+    })
+    expect(graph.listenerRoutes.get('client-a')).toContain(`play:${playId}`)
+    expect(host.stopAudioPlay(playId)).toBe(true)
+    expect(graph.clearListenerRoutes).toHaveBeenCalledWith('client-a')
+    expect(graph.listenerRoutes.has('client-a')).toBe(false)
+  })
+
+  it('explicit empty route stays empty after targeted play stops', async () => {
+    const graph = createMockMixGraph()
+    const host = createHost('voice+data', graph)
+    host.sessions.set('client-a', {
+      agent: { stop: vi.fn(async () => undefined) },
+      agentStarted: true,
+    })
+    host.getClientMixer()?.registerPeer('client-a')
+    graph.setListenerSources('client-a', [])
+    const { playId } = await host.playAudio({
+      source: { bytes: Buffer.from('wav') },
+      peerIds: ['client-a'],
+    })
+    expect(host.stopAudioPlay(playId)).toBe(true)
+    expect(graph.clearListenerRoutes).not.toHaveBeenCalled()
+    expect(graph.listenerRoutes.get('client-a')).toEqual([])
+  })
+
+  it('route made explicit during a play is not reopened by a later play', async () => {
+    let playSeq = 0
+    playerMocks.playClipBytes.mockImplementation(() => `stale-${++playSeq}`)
+    const graph = createMockMixGraph()
+    const host = createHost('voice+data', graph)
+    host.sessions.set('client-a', {
+      agent: { stop: vi.fn(async () => undefined) },
+      agentStarted: true,
+    })
+    host.getClientMixer()?.registerPeer('client-a')
+    // First play pins the implicit route; the app then isolates the listener (hear nobody).
+    const first = await host.playAudio({
+      source: { bytes: Buffer.from('wav-1') },
+      peerIds: ['client-a'],
+    })
+    graph.setListenerSources('client-a', [])
+    expect(host.stopAudioPlay(first.playId)).toBe(true)
+    // A later play on the now-explicit empty route must leave it empty when it ends.
+    const second = await host.playAudio({
+      source: { bytes: Buffer.from('wav-2') },
+      peerIds: ['client-a'],
+    })
+    expect(host.stopAudioPlay(second.playId)).toBe(true)
+    expect(graph.clearListenerRoutes).not.toHaveBeenCalled()
+    expect(graph.listenerRoutes.get('client-a')).toEqual([])
+  })
+
   it('overlapping G then per-peer H plays route clip to every listener while G is active', async () => {
     let playSeq = 0
     playerMocks.playClipBytes.mockImplementation(() => `play-${++playSeq}`)

@@ -127,6 +127,29 @@ describe('SignalingServer malformed messages', () => {
     expect(crashes).toEqual([])
   })
 
+  test('logs a rejected message once per source IP', async () => {
+    // Own server: the shared one has already logged (and so suppressed) 127.0.0.1.
+    const own = new SignalingServer({ port: 0 })
+    await own.listen(0, '127.0.0.1')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const ws = new WebSocket(`ws://127.0.0.1:${own.port}`)
+      await new Promise<void>((resolve, reject) => {
+        ws.once('open', () => resolve())
+        ws.once('error', reject)
+      })
+      for (const payload of ['null', '42', '[]', '{}', 'not json']) {
+        ws.send(payload)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      ws.close()
+      expect(warn).toHaveBeenCalledTimes(1)
+    } finally {
+      warn.mockRestore()
+      await own.close()
+    }
+  })
+
   test('handler throw closes only that socket', async () => {
     const url = `ws://127.0.0.1:${server.port}`
     const c = new SignalingClient({ url, room: 'r2', peerId: 'c' })

@@ -1,10 +1,15 @@
 import { EventEmitter } from 'events'
-import { createServer, type Server as HttpServer } from 'http'
+import { createServer, type IncomingMessage, type Server as HttpServer } from 'http'
 
 import { WebSocket, WebSocketServer } from 'ws'
 
 import { debugEvent, debugFn } from './debug'
 import { validateSignalingMessage } from './parse-message'
+import {
+  REJECT_LOG_LIMIT_REACHED_LINE,
+  REJECT_LOG_WINDOW_MS,
+  RejectLogLimiter,
+} from './reject-log-limiter'
 import type { SignalingMessage, SignalingServerOptions } from './types'
 
 interface Peer {
@@ -28,6 +33,7 @@ export class SignalingServer extends EventEmitter {
   private readonly pingIntervalMs: number
   private readonly closeTimeoutMs: number
   private pingTimer: NodeJS.Timeout | null = null
+  private readonly rejectLog = new RejectLogLimiter()
 
   /** @param options - Optional HTTP server attachment or WebSocket path. */
   constructor(options: SignalingServerOptions = {}) {
@@ -62,7 +68,7 @@ export class SignalingServer extends EventEmitter {
       const httpServer = this.attachedServer
       this.httpServer = httpServer
       return new Promise((resolve, reject) => {
-        this.wss.on('connection', (socket) => this.handleConnection(socket))
+        this.wss.on('connection', (socket, req) => this.handleConnection(socket, req))
         this.startPingTimer()
 
         const onListening = () => {
@@ -95,7 +101,7 @@ export class SignalingServer extends EventEmitter {
       const onListening = () => {
         const address = this.httpServer?.address()
         this.listeningPort = typeof address === 'object' && address ? address.port : port
-        this.wss.on('connection', (socket) => this.handleConnection(socket))
+        this.wss.on('connection', (socket, req) => this.handleConnection(socket, req))
         this.startPingTimer()
         resolve()
       }
@@ -156,7 +162,9 @@ export class SignalingServer extends EventEmitter {
     })
   }
 
-  private handleConnection(socket: WebSocket): void {
+  private handleConnection(socket: WebSocket, req?: IncomingMessage): void {
+    // Never X-Forwarded-For: it is client-controlled and would let a flood pick its own key.
+    const sourceIp = req?.socket?.remoteAddress ?? 'unknown'
     debugEvent('signaling::SignalingServer', 'connection')
     let peer: Peer | null = null
 
@@ -168,12 +176,18 @@ export class SignalingServer extends EventEmitter {
 
     socket.on('message', (raw) => {
       try {
-        this.handleMessage(socket, raw.toString(), (next) => {
+        this.handleMessage(socket, sourceIp, raw.toString(), (next) => {
           peer = next
         })
       } catch (error) {
         // Never let a handler error escape the ws listener: it would exit the process.
-        console.error('[signaling] message handler failed; closing socket', error)
+        this.logLimited(
+          sourceIp,
+          (suppressed) =>
+            `[signaling] message handler failed from ${sourceIp}; closing socket${suppressedNote(suppressed)}`,
+          error,
+          'error',
+        )
         try {
           socket.close(1011, 'internal error')
         } catch {
@@ -197,7 +211,12 @@ export class SignalingServer extends EventEmitter {
     })
   }
 
-  private handleMessage(socket: WebSocket, raw: string, setPeer: (peer: Peer) => void): void {
+  private handleMessage(
+    socket: WebSocket,
+    sourceIp: string,
+    raw: string,
+    setPeer: (peer: Peer) => void,
+  ): void {
     const result = validateSignalingMessage(raw)
     if (!('message' in result)) {
       debugEvent(
@@ -205,7 +224,14 @@ export class SignalingServer extends EventEmitter {
         'message',
         `ignored malformed message: ${result.reason}`,
       )
-      console.warn(`[signaling] ignored malformed message: ${result.reason}`)
+      this.logLimited(
+        sourceIp,
+        (suppressed) =>
+          `[signaling] ignored malformed message from ${sourceIp}: ${result.reason} ` +
+          `(further rejects from this IP are suppressed for ${REJECT_LOG_WINDOW_MS / 60_000} min)${suppressedNote(suppressed)}`,
+        undefined,
+        'warn',
+      )
       return
     }
     const message = result.message
@@ -259,6 +285,24 @@ export class SignalingServer extends EventEmitter {
     }
   }
 
+  private logLimited(
+    key: string,
+    line: (suppressed: number) => string,
+    error: unknown,
+    level: 'warn' | 'error',
+  ): void {
+    const decision = this.rejectLog.check(key)
+    if (decision.action === 'skip') return
+    const log = level === 'warn' ? console.warn : console.error
+    if (decision.action === 'global') {
+      log(REJECT_LOG_LIMIT_REACHED_LINE)
+    } else if (error === undefined) {
+      log(line(decision.suppressed))
+    } else {
+      log(line(decision.suppressed), error)
+    }
+  }
+
   private startPingTimer(): void {
     if (this.pingIntervalMs <= 0 || this.pingTimer) return
     this.pingTimer = setInterval(() => {
@@ -302,6 +346,10 @@ export class SignalingServer extends EventEmitter {
       }
     }
   }
+}
+
+function suppressedNote(suppressed: number): string {
+  return suppressed > 0 ? ` suppressed=${suppressed}` : ''
 }
 
 function send(socket: WebSocket, message: SignalingMessage): void {

@@ -112,6 +112,7 @@ Local check (hermetic, builds its own temp git repos): `bash scripts/ci/compute-
 - **When:** `run_quality` (every diff, including docs-only PRs, which run quality only) — otherwise the job succeeds immediately after a skip notice (no checkout or setup-node).
 - **When running:** [`run-pr-quality.sh`](run-pr-quality.sh) on the ARC `nwr-small` runner.
 - **Runner:** `nwr-small` in the `ci-build:latest` container + `actions/setup-node@v4` (node 20)
+- **Changelog gate:** before the script, a step runs [`check-changelog-unreleased.sh`](check-changelog-unreleased.sh): a PR may not add lines under `## [Unreleased]` in `CHANGELOG.md` (add `changelog/unreleased/<slug>.md` instead; release prep that adds a `## [X.Y.Z]` heading for a version not already a heading in the base file is exempt) and every fragment must have a valid heading and bullet. The checkout uses `fetch-depth: 0` for the base diff.
 - **Script:** [`run-pr-quality.sh`](run-pr-quality.sh) → [`validate-package-lock-optional-bindings.sh`](validate-package-lock-optional-bindings.sh), `npm ci`, `fix-rollup-native.sh`, typecheck ([`tsconfig.typecheck.json`](tsconfig.typecheck.json)), `eslint`, helpers vitest, [`run-sherpa-example-ci.sh typecheck`](run-sherpa-example-ci.sh)
 - Runs [`build-ts-workspace.sh`](build-ts-workspace.sh) inside [`run-helpers-unit-tests.sh`](run-helpers-unit-tests.sh) when sdk/signaling/helpers `dist/` is missing (fresh CI checkout). Job 4 still builds once for Test cache.
 

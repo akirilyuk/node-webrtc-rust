@@ -1,0 +1,3 @@
+### Security
+
+- **mixer:** isolated mix groups fail closed. A member left alone in a group, a member whose last allowed source left, and a client removed from its group (`removeInput`, `removeFromGroup`, or a `setGroupMembers` that drops it) now keep an empty route (hear nobody) instead of losing it and hearing every participant on the graph. `setListenerSources(listener, [])` now means "hear nobody"; `clearListenerRoutes(listener)` is the explicit way back to hear-everyone. A targeted `playAudio` clip that ends restores the listener's previous hear-everyone route. Reported by @arhuman (KwalitAI).

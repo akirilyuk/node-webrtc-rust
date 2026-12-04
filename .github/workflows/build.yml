@@ -267,6 +267,10 @@ jobs:
           # lid_shared_model_test also overlaps an STT load with the LID load.
           SHERPA_EXPORT_SKIP_VALIDATE=1 source scripts/export-sherpa-local-models.sh
           echo "SHERPA_STT_MODEL_PATH=$SHERPA_STT_MODEL_PATH" >> "$GITHUB_ENV"
+          # sherpa_thread_budget_test loads every model type the runner ships.
+          echo "SHERPA_TTS_MODEL_PATH=$SHERPA_TTS_MODEL_PATH" >> "$GITHUB_ENV"
+          (cd examples/voice-agent-local-sherpa && node scripts/download-speaker.mjs)
+          echo "SHERPA_SPEAKER_MODEL=$GITHUB_WORKSPACE/examples/voice-agent-local-sherpa/.models/speaker/nemo_en_titanet_small.onnx" >> "$GITHUB_ENV"
 
       - name: Install gdb (native stack on a crash)
         run: apk add --no-cache gdb binutils >/dev/null && gdb --version | head -1
@@ -346,6 +350,28 @@ jobs:
         run: |
           cargo test -p node-webrtc-rust-vendor-sherpa-onnx --release --test lid_probe_threads_test -- \
             --ignored --nocapture --test-threads=1
+
+      # Every model type the runner ships (LID, STT, TTS, speaker) loads within its thread budget:
+      # once on this many-core host (a host-sized pool fails), once pinned to one allowed CPU with taskset
+      # (budget 1; runs the loader's and the sherpa patch's CPU-cap path). The container cannot set
+      # its own cgroup cpu quota, but sched_setaffinity needs no privilege, and both caps read it.
+      - name: (e) every sherpa model type loads within its thread budget, release
+        if: always()
+        run: |
+          command -v taskset >/dev/null || apk add --no-cache util-linux-misc >/dev/null
+          nproc
+          cargo test -p node-webrtc-rust-vendor-sherpa-onnx --release --test sherpa_thread_budget_test -- \
+            --ignored --nocapture --test-threads=1 2>&1 | tee /tmp/thread-budget-host.log
+          rc_host=${PIPESTATUS[0]}
+          # Pin to the first CPU this container may use (CPU 0 is not always in its cpuset).
+          cpu=$(awk '/Cpus_allowed_list/{print $2}' /proc/self/status | cut -d, -f1 | cut -d- -f1)
+          echo "pinning to cpu $cpu"
+          taskset -c "$cpu" cargo test -p node-webrtc-rust-vendor-sherpa-onnx --release --test sherpa_thread_budget_test -- \
+            --ignored --nocapture --test-threads=1 2>&1 | tee /tmp/thread-budget-1cpu.log
+          rc_one=${PIPESTATUS[0]}
+          echo "--- summary"; grep -h "thread budget:\|\[sherpa\] cpus=\|num_threads .* is larger" /tmp/thread-budget-*.log || true
+          echo "host rc=$rc_host taskset rc=$rc_one"
+          [ "$rc_host" -eq 0 ] && [ "$rc_one" -eq 0 ]
 
   integration-test:
     name: Integration tests

@@ -71,7 +71,7 @@ impl SherpaSpeakerEmbedder {
         }
         let extractor = SpeakerEmbeddingExtractor::create(&SpeakerEmbeddingExtractorConfig {
             model: Some(model),
-            num_threads: 1,
+            num_threads: crate::loader::clamp_to_cpu_limit(1),
             debug: false,
             provider: Some("cpu".into()),
         })

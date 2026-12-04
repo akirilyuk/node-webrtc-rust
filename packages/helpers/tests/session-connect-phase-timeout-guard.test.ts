@@ -21,8 +21,29 @@ const SESSION_LITERAL = /const session: ClientSession = \{([\s\S]*?)\n {4}\}/
 const STATE_HANDLER = 'pc.onconnectionstatechange = () => {'
 const CLEAR_PHASE = 'this.clearConnectPhaseTimers(session)'
 
+/**
+ * Drops comments so a commented-out call does not count. Keeps every newline (block comments
+ * become the same number of newlines) so line numbers in problem messages match the real file.
+ */
+function stripComments(src: string): string {
+  return src
+    .replace(/\/\*[\s\S]*?\*\//g, (block) => block.replace(/[^\n]/g, ''))
+    .replace(/(^|[^:'"`])\/\/.*$/gm, '$1')
+}
+
+/** Index just past the `}` that closes the `{` at `open`, or -1 when unbalanced. */
+function closingBrace(src: string, open: number): number {
+  let depth = 0
+  for (let i = open; i < src.length; i++) {
+    if (src[i] === '{') depth++
+    else if (src[i] === '}' && --depth === 0) return i + 1
+  }
+  return -1
+}
+
 /** Missing call sites, one message per problem; empty when the source is pinned. */
-function connectPhaseCallSiteProblems(source: string): string[] {
+function connectPhaseCallSiteProblems(rawSource: string): string[] {
+  const source = stripComments(rawSource)
   const problems: string[] = []
   const lines = source.split('\n')
 
@@ -32,8 +53,7 @@ function connectPhaseCallSiteProblems(source: string): string[] {
     problems.push(`(a) no \`${SEND_OFFER}\` found in voice-agent-session-host.ts`)
   }
   for (const i of offerLines) {
-    const next = lines.slice(i + 1, i + 4).join('\n')
-    if (!next.includes(ARM_ANSWER)) {
+    if (!lines.slice(i + 1, i + 4).some((l) => l.trim() === ARM_ANSWER)) {
       problems.push(
         `(a) \`${SEND_OFFER}\` at line ${i + 1} is not followed within 3 lines by \`${ARM_ANSWER}\``,
       )
@@ -53,10 +73,13 @@ function connectPhaseCallSiteProblems(source: string): string[] {
   if (start < 0) {
     problems.push(`(c) \`${STATE_HANDLER}\` not found`)
   } else {
-    const body = source.slice(start)
+    const end = closingBrace(source, start + STATE_HANDLER.length - 1)
+    const body = end < 0 ? '' : source.slice(start, end)
     const firstElseIf = body.indexOf('} else if')
     const head = firstElseIf < 0 ? body : body.slice(0, firstElseIf)
-    if (!head.includes(CLEAR_PHASE)) {
+    if (end < 0) {
+      problems.push(`(c) \`${STATE_HANDLER}\` block has no closing brace`)
+    } else if (!head.includes(CLEAR_PHASE)) {
       problems.push(
         `(c) \`${STATE_HANDLER}\` does not call \`${CLEAR_PHASE}\` before its first \`else if\``,
       )
@@ -76,11 +99,20 @@ describe('answer / connect bound call sites stay wired', () => {
     ['(a)', (s: string) => s.replace(new RegExp(`\\n\\s*${escape(ARM_ANSWER)}`, 'g'), '')],
     ['(b)', (s: string) => s.replace(REOFFER_PROP, 'reoffer: false')],
     ['(c)', (s: string) => s.replace(new RegExp(`\\n\\s*${escape(CLEAR_PHASE)}`, 'g'), '')],
+    ['(a) commented', (s: string) => s.replace(ARM_ANSWER, '// ' + ARM_ANSWER)],
+    ['(b) commented', (s: string) => s.replace(REOFFER_PROP, '// reoffer: hooks.reoffer === true')],
+    [
+      '(c) commented',
+      (s: string) => {
+        const at = s.indexOf(CLEAR_PHASE, s.indexOf(STATE_HANDLER))
+        return s.slice(0, at) + '// ' + s.slice(at)
+      },
+    ],
   ])('%s is reported when its call site is removed', (id, mutate) => {
     const mutated = mutate(source)
     expect(mutated).not.toBe(source)
     const problems = connectPhaseCallSiteProblems(mutated)
-    expect(problems.some((p) => p.startsWith(id))).toBe(true)
+    expect(problems.some((p) => p.startsWith(id.slice(0, 3)))).toBe(true)
   })
 })
 

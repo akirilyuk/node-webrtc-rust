@@ -120,6 +120,10 @@ export interface SessionPodOptions {
   connectStallTimeoutMs?: VoiceAgentSessionHostOptions['connectStallTimeoutMs']
   /** Passed to each room's {@link VoiceAgentSessionHost}; called when the connect-stall watchdog fires. */
   onConnectStall?: VoiceAgentSessionHostOptions['onConnectStall']
+  /** Passed to each room's {@link VoiceAgentSessionHost}: offer → answer bound (`answer-timeout`). */
+  answerTimeoutMs?: VoiceAgentSessionHostOptions['answerTimeoutMs']
+  /** Passed to each room's {@link VoiceAgentSessionHost}: answer → connected bound (`connect-timeout`). */
+  connectTimeoutMs?: VoiceAgentSessionHostOptions['connectTimeoutMs']
   log?: (message: string) => void
 }
 
@@ -403,6 +407,8 @@ export class SessionPod {
       transportReofferAfterMs: this.options.transportReofferAfterMs,
       connectStallTimeoutMs: this.options.connectStallTimeoutMs,
       onConnectStall: this.options.onConnectStall,
+      answerTimeoutMs: this.options.answerTimeoutMs,
+      connectTimeoutMs: this.options.connectTimeoutMs,
       resolveParticipantId: (clientId) => this.resolveParticipantId(clientId),
       log: this.options.log,
     })
@@ -584,9 +590,9 @@ export class SessionPod {
         this.maybeScheduleIdleTeardownAfterLastPeer(sessionId, reason === 'hangup' ? 0 : undefined)
         return handler?.onPeerDisconnected?.(ctx, reason)
       },
-      onPeerSignalingLost: (ctx) => {
+      onPeerSignalingLost: (ctx, reason) => {
         this.maybeScheduleIdleTeardownAfterLastPeer(sessionId, this.neverConnectedRejoinGraceMs)
-        return handler?.onPeerSignalingLost?.(ctx)
+        return handler?.onPeerSignalingLost?.(ctx, reason)
       },
     }
   }

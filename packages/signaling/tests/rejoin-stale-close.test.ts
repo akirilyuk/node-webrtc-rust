@@ -59,7 +59,7 @@ describe('SignalingServer rejoin with the same peerId', () => {
           room: 'r',
           peerId: 'b',
           targetPeerId: 'a',
-          sdp: 'v=0',
+          sdp: { type: 'offer', sdp: 'v=0' },
         }),
       )
       await waitFor(() => a2.messages.some((m) => m.type === 'offer'))

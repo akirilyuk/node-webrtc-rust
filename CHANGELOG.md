@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Security
+
+- **mixer:** isolated mix groups fail closed. A member left alone in a group, a member whose last allowed source left, and a client removed from its group (`removeInput`, `removeFromGroup`, or a `setGroupMembers` that drops it) now keep an empty route (hear nobody) instead of losing it and hearing every participant on the graph. `setListenerSources(listener, [])` now means "hear nobody"; `clearListenerRoutes(listener)` is the explicit way back to hear-everyone. Reported by @arhuman (KwalitAI).
+
 ## [0.23.3] - 2026-12-04
 
 ### Fixed

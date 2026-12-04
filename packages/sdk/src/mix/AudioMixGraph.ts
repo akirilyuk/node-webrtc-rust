@@ -97,6 +97,10 @@ export class AudioMixGraph {
     return this.native.isListenerMuted(listener, target)
   }
 
+  /**
+   * Restricts `listener` to hear only `sources`. An empty array means the listener hears
+   * nobody (fail closed); use `clearListenerRoutes` to return to hear-everyone.
+   */
   setListenerSources(listener: string, sources: string[]): void {
     this.native.setListenerSources(listener, sources)
   }

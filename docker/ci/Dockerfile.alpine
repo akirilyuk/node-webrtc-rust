@@ -1,7 +1,14 @@
 # Alpine CI image — native x86_64-unknown-linux-musl builds (no Zig cross from glibc).
 # Build from repo root: docker build -f docker/ci/Dockerfile.alpine .
 
-FROM node:24-alpine
+# The Alpine release is pinned: the Sherpa libs built below link that release's system libraries
+# (abseil, onnxruntime), and every consumer image copies them and must run on the same release.
+# Moving to 3.25 is one batch: change this tag and the label, rebuild, then bump every consumer
+# pinned to 3.24 in the same change set. Guarded by scripts/ci/docker-alpine-base-pinned.test.sh.
+FROM node:24-alpine3.24
+
+LABEL org.opencontainers.image.base.name="docker.io/library/node:24-alpine3.24" \
+      io.node-webrtc-rust.alpine-release="3.24"
 
 COPY scripts/ci/install-alpine-native-toolchain.sh /usr/local/bin/install-alpine-native-toolchain.sh
 # node:24-alpine has no bash; the installer script uses a bash shebang.

@@ -136,10 +136,7 @@ async fn tts_progressive_emits_chunks_and_honors_cancel() {
     let tts = ClusterSherpaTts::new(&tts_cfg(&url)).unwrap();
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, _rx) = mpsc::unbounded_channel();
-    let sink = TtsProgressiveSink {
-        tx,
-        cancel: Arc::clone(&cancel),
-    };
+    let sink = TtsProgressiveSink::new(tx, Arc::clone(&cancel));
     cancel.store(true, Ordering::SeqCst);
     let chunks = tts
         .synthesize_progressive("hello", Some(sink))

@@ -95,10 +95,7 @@ fn longest_silence_ms(pcm: &[u8]) -> usize {
 
 async fn measure(tts: &dyn TtsProvider, text: &str) -> Measurement {
     let (tx, mut rx) = mpsc::unbounded_channel::<TtsAudioChunk>();
-    let sink = TtsProgressiveSink {
-        tx,
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
+    let sink = TtsProgressiveSink::new(tx, Arc::new(AtomicBool::new(false)));
     let start = Instant::now();
     let synth = async {
         tts.synthesize_progressive(text, Some(sink))

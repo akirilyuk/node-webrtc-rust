@@ -246,10 +246,7 @@ fn sink_rig() -> SinkRig {
     let (tx, rx) = mpsc::unbounded_channel();
     let cancel = Arc::new(AtomicBool::new(false));
     SinkRig {
-        sink: TtsProgressiveSink {
-            tx,
-            cancel: cancel.clone(),
-        },
+        sink: TtsProgressiveSink::new(tx, cancel.clone()),
         rx,
         cancel,
     }

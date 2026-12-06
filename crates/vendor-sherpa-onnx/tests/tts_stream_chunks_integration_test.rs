@@ -61,10 +61,7 @@ async fn measure_progressive_first_chunk_ms(
 ) -> (u128, u128, usize) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    let sink = TtsProgressiveSink {
-        tx,
-        cancel: Arc::clone(&cancel),
-    };
+    let sink = TtsProgressiveSink::new(tx, Arc::clone(&cancel));
 
     let progressive_count = Arc::new(AtomicUsize::new(0));
     let count_w = Arc::clone(&progressive_count);
@@ -221,10 +218,7 @@ async fn progressive_pcm_matches_final_oneshot() {
     let phrase = long_phrase();
     let (tx, mut rx) = mpsc::unbounded_channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    let sink = TtsProgressiveSink {
-        tx,
-        cancel: Arc::clone(&cancel),
-    };
+    let sink = TtsProgressiveSink::new(tx, Arc::clone(&cancel));
 
     let recv = tokio::spawn(async move {
         let mut bytes = Vec::new();

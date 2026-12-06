@@ -70,10 +70,7 @@ fn provider(model_path: &str, project: &str) -> Arc<dyn TtsProvider> {
 /// A sink whose receiver records the arrival time of every chunk.
 fn recording_sink() -> (TtsProgressiveSink, tokio::task::JoinHandle<Vec<Instant>>) {
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let sink = TtsProgressiveSink {
-        tx,
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
+    let sink = TtsProgressiveSink::new(tx, Arc::new(AtomicBool::new(false)));
     let recv = tokio::spawn(async move {
         let mut arrivals = Vec::new();
         while rx.recv().await.is_some() {

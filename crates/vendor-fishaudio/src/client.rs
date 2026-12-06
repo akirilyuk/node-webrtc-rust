@@ -643,10 +643,7 @@ mod tests {
     fn stream_state_sends_each_chunk_once_and_stops_when_cancelled() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let sink = TtsProgressiveSink {
-            tx,
-            cancel: cancel.clone(),
-        };
+        let sink = TtsProgressiveSink::new(tx, cancel.clone());
         let mut state = StreamState::new().unwrap();
         assert!(state.push(&[0_u8; 480], Some(&sink)));
         assert!(state.push(&[0_u8; 3], Some(&sink)));

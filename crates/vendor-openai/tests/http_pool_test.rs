@@ -199,10 +199,10 @@ async fn openai_chunked_synthesis_has_no_discontinuity_at_chunk_boundaries() {
     .await;
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TtsAudioChunk>();
-    let sink = TtsProgressiveSink {
+    let sink = TtsProgressiveSink::new(
         tx,
-        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    };
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
     let chunks = tts(&mock.base_url())
         .synthesize_progressive("hello", Some(sink))
         .await

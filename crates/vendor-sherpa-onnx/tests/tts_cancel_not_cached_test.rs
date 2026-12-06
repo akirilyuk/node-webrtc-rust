@@ -70,10 +70,7 @@ async fn cancelled_synthesis_is_not_cached() {
     let tts = cached_tts(&model_path, "p1-b2");
     let (tx, mut rx) = mpsc::unbounded_channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    let sink = TtsProgressiveSink {
-        tx,
-        cancel: Arc::clone(&cancel),
-    };
+    let sink = TtsProgressiveSink::new(tx, Arc::clone(&cancel));
     let cancel_w = Arc::clone(&cancel);
     let recv = tokio::spawn(async move {
         while let Some(chunk) = rx.recv().await {

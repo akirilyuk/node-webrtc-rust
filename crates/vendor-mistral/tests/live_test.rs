@@ -61,10 +61,7 @@ struct SinkStats {
 /// Sink plus a task that timestamps the first chunk and counts what arrives.
 fn sink() -> (TtsProgressiveSink, JoinHandle<SinkStats>) {
     let (tx, mut rx) = mpsc::unbounded_channel::<TtsAudioChunk>();
-    let sink = TtsProgressiveSink {
-        tx,
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
+    let sink = TtsProgressiveSink::new(tx, Arc::new(AtomicBool::new(false)));
     let task = tokio::spawn(async move {
         let mut stats = SinkStats {
             chunks: 0,

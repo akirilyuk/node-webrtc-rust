@@ -73,10 +73,7 @@ fn sink_pair() -> (
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
-        TtsProgressiveSink {
-            tx,
-            cancel: Arc::new(AtomicBool::new(false)),
-        },
+        TtsProgressiveSink::new(tx, Arc::new(AtomicBool::new(false))),
         rx,
     )
 }

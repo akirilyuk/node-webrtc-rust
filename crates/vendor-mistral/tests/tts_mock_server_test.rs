@@ -262,10 +262,7 @@ fn provider(endpoint: &str) -> MistralTts {
 fn sink() -> (TtsProgressiveSink, mpsc::UnboundedReceiver<TtsAudioChunk>) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
-        TtsProgressiveSink {
-            tx,
-            cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        },
+        TtsProgressiveSink::new(tx, Arc::new(std::sync::atomic::AtomicBool::new(false))),
         rx,
     )
 }

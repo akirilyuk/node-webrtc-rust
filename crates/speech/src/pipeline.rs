@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::mpsc::{Sender, UnboundedSender};
 
 use crate::config::{
     LanguageIdConfig, SpeakerGateConfig, SttConfig, TtsConfig, VoiceSessionContext,
@@ -19,25 +20,73 @@ pub struct TtsAudioChunk {
     pub duration_ms: u32,
 }
 
+/// Sender half of a [`TtsProgressiveSink`].
+#[derive(Clone)]
+enum SinkSender {
+    Unbounded(UnboundedSender<TtsAudioChunk>),
+    Bounded(Sender<TtsAudioChunk>),
+}
+
 /// Progressive PCM sink for vendors that can emit audio during generation.
 ///
 /// `cancel` is set by barge-in / flush so native generators can stop early.
+///
+/// A bounded sink (see [`TtsProgressiveSink::bounded`]) never blocks the generator: when the
+/// channel is full it sets `overflowed` and `cancel` and the send returns `false`.
 #[derive(Clone)]
 pub struct TtsProgressiveSink {
-    pub tx: UnboundedSender<TtsAudioChunk>,
+    tx: SinkSender,
     pub cancel: Arc<AtomicBool>,
+    overflowed: Arc<AtomicBool>,
 }
 
 impl TtsProgressiveSink {
+    /// Unbounded sink (never overflows).
+    pub fn new(tx: UnboundedSender<TtsAudioChunk>, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            tx: SinkSender::Unbounded(tx),
+            cancel,
+            overflowed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Bounded sink: a full channel stops synthesis (`overflowed()` and cancel set).
+    pub fn bounded(tx: Sender<TtsAudioChunk>, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            tx: SinkSender::Bounded(tx),
+            cancel,
+            overflowed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     pub fn is_cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// True when a bounded sink was full and stopped synthesis.
+    pub fn overflowed(&self) -> bool {
+        self.overflowed.load(Ordering::SeqCst)
     }
 
     pub fn send(&self, chunk: TtsAudioChunk) -> bool {
         if self.is_cancelled() {
             return false;
         }
-        self.tx.send(chunk).is_ok()
+        match &self.tx {
+            SinkSender::Unbounded(tx) => tx.send(chunk).is_ok(),
+            SinkSender::Bounded(tx) => match tx.try_send(chunk) {
+                Ok(()) => true,
+                Err(TrySendError::Full(_)) => {
+                    self.overflowed.store(true, Ordering::SeqCst);
+                    self.cancel.store(true, Ordering::SeqCst);
+                    false
+                }
+                Err(TrySendError::Closed(_)) => {
+                    self.cancel.store(true, Ordering::SeqCst);
+                    false
+                }
+            },
+        }
     }
 }
 

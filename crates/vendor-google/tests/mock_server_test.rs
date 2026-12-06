@@ -87,10 +87,7 @@ async fn rest_audio_is_cut_into_chunks_sent_to_the_sink_once() {
     ))
     .await;
     let (tx, mut rx) = mpsc::unbounded_channel();
-    let sink = TtsProgressiveSink {
-        tx,
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
+    let sink = TtsProgressiveSink::new(tx, Arc::new(AtomicBool::new(false)));
     let chunks = tts(&mock.base_url())
         .synthesize_progressive("hello", Some(sink))
         .await

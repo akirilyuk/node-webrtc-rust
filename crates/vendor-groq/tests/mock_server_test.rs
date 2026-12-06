@@ -70,10 +70,7 @@ struct Rig {
 fn rig() -> Rig {
     let (tx, rx) = mpsc::unbounded_channel();
     Rig {
-        sink: TtsProgressiveSink {
-            tx,
-            cancel: Arc::new(AtomicBool::new(false)),
-        },
+        sink: TtsProgressiveSink::new(tx, Arc::new(AtomicBool::new(false))),
         rx,
     }
 }

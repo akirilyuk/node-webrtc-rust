@@ -368,14 +368,7 @@ fn sink() -> (
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
     let cancel = Arc::new(AtomicBool::new(false));
-    (
-        TtsProgressiveSink {
-            tx,
-            cancel: cancel.clone(),
-        },
-        rx,
-        cancel,
-    )
+    (TtsProgressiveSink::new(tx, cancel.clone()), rx, cancel)
 }
 
 async fn within<T>(fut: impl Future<Output = T>) -> T {

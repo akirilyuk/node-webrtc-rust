@@ -163,10 +163,7 @@ async fn synth_round(providers: &[Arc<dyn TtsProvider>], text: &'static str) -> 
         let barrier = Arc::clone(&barrier);
         handles.push(tokio::spawn(async move {
             let (tx, mut rx) = mpsc::unbounded_channel();
-            let sink = TtsProgressiveSink {
-                tx,
-                cancel: Arc::new(AtomicBool::new(false)),
-            };
+            let sink = TtsProgressiveSink::new(tx, Arc::new(AtomicBool::new(false)));
             barrier.wait().await;
             let started = Instant::now();
             let synth = tts.synthesize_progressive(text, Some(sink));

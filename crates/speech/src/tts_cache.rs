@@ -632,14 +632,7 @@ mod tests {
     ) {
         let (tx, rx) = mpsc::unbounded_channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        (
-            TtsProgressiveSink {
-                tx,
-                cancel: Arc::clone(&cancel),
-            },
-            rx,
-            cancel,
-        )
+        (TtsProgressiveSink::new(tx, Arc::clone(&cancel)), rx, cancel)
     }
 
     fn total(chunks: &[TtsAudioChunk]) -> Vec<u8> {

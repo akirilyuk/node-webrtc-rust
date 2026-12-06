@@ -99,10 +99,7 @@ pub async fn measure_tts_traced(
     trace: bool,
 ) -> SpeechResult<TtsSample> {
     let (tx, mut rx) = mpsc::unbounded_channel::<TtsAudioChunk>();
-    let sink = TtsProgressiveSink {
-        tx,
-        cancel: Arc::new(AtomicBool::new(false)),
-    };
+    let sink = TtsProgressiveSink::new(tx, Arc::new(AtomicBool::new(false)));
     let prebuffer_ms = provider.playout_prebuffer_ms();
     let started = Instant::now();
     let receiver = tokio::spawn(async move {

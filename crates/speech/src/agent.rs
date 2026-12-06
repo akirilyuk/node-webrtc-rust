@@ -2883,10 +2883,7 @@ impl VoiceAgent {
         .await;
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let sink = TtsProgressiveSink {
-            tx,
-            cancel: Arc::clone(generate_cancel),
-        };
+        let sink = TtsProgressiveSink::new(tx, Arc::clone(generate_cancel));
 
         tts_buffer.set_producing(true).await;
         tts_drain_wake.notify_one();

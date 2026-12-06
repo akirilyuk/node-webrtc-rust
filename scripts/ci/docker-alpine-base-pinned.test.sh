@@ -9,8 +9,8 @@ cd "$ROOT"
 
 check_dir() {
   local dir="$1" bad
-  bad="$(grep -rniE '^[[:space:]]*FROM[[:space:]]+(--[^[:space:]]+[[:space:]]+)*node:[^[:space:]]*alpine' "$dir" \
-    | grep -vE 'node:[0-9]+(\.[0-9]+)*-alpine[0-9]+\.[0-9]+([[:space:]@]|$)' || true)"
+  bad="$(grep -rniE '^[[:space:]]*FROM[[:space:]]+(--[^[:space:]]+[[:space:]]+)*([^[:space:]]*/)?node:[^[:space:]]*alpine' "$dir" \
+    | grep -viE ':[[:space:]]*FROM[[:space:]]+(--[^[:space:]]+[[:space:]]+)*([^[:space:]]*/)?node:[0-9]+(\.[0-9]+)*-alpine[0-9]+\.[0-9]+(@sha256:[0-9a-f]{64})?([[:space:]]|$)' || true)"
   if [ -n "$bad" ]; then
     echo "FAIL: FROM node:*-alpine without an alpineX.Y suffix:" >&2
     echo "$bad" >&2
@@ -21,10 +21,20 @@ check_dir() {
 # The guard itself: a floating tag fails, a pinned one passes.
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
-printf 'FROM node:24-alpine\n' >"$tmp/Dockerfile"
-if check_dir "$tmp" 2>/dev/null; then echo "FAIL: floating node:24-alpine was not flagged" >&2; exit 1; fi
-printf 'FROM node:24-alpine3.24 AS x\n' >"$tmp/Dockerfile"
-check_dir "$tmp"
+expect_fail() {
+  printf '%s\n' "$1" >"$tmp/Dockerfile"
+  if check_dir "$tmp" 2>/dev/null; then echo "FAIL: not flagged: $1" >&2; exit 1; fi
+}
+expect_pass() {
+  printf '%s\n' "$1" >"$tmp/Dockerfile"
+  check_dir "$tmp" || { echo "FAIL: wrongly flagged: $1" >&2; exit 1; }
+}
+expect_fail 'FROM node:24-alpine'
+expect_fail 'FROM docker.io/library/node:24-alpine'
+expect_fail 'FROM node:24-alpine AS x # node:24-alpine3.24'
+expect_fail 'FROM --platform=$BUILDPLATFORM node:24-alpine'
+expect_pass 'FROM node:24-alpine3.24 AS x'
+expect_pass 'FROM --platform=linux/amd64 docker.io/library/node:24-alpine3.24 AS b'
 
 check_dir docker
 

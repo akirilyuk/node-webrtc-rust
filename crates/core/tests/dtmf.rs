@@ -301,10 +301,9 @@ async fn send_dtmf_produces_rfc4733_packets_in_the_audio_sequence_space() {
             );
         }
     }
-    // Every packet on the SSRC carries the same SDES MID extension (id and value).
     let mid_of = |p: &Received| p.mid.clone();
     let audio_mid = mid_of(audio_pkts[0]);
-    // Parity: default peers negotiate no MID (both absent); when negotiated, same value.
+    // Guard: nwr registers no SDES MID today (both None). If MID registration is added, audio packets gain it via TrackLocalStaticRTP and this fails until DTMF copies it too.
     for e in &events {
         assert_eq!(
             mid_of(e),
@@ -617,6 +616,29 @@ async fn cancelled_send_dtmf_resumes_audio() {
             && p.at < cancelled_at + Duration::from_millis(200)
     });
     assert!(resumed, "audio did not resume after the cancelled send");
+    // The media clock moved past what the cancelled event used: no stall or backwards jump.
+    {
+        let got = received.lock().unwrap();
+        let last_event = got
+            .iter()
+            .rposition(|p| p.payload_type == TE_PT)
+            .expect("event packets were sent");
+        let duration = u32::from(u16::from_be_bytes([
+            got[last_event].payload[2],
+            got[last_event].payload[3],
+        ]));
+        let first_audio = got[last_event + 1..]
+            .iter()
+            .find(|p| p.payload_type == PCMU_PT)
+            .expect("audio after the cancelled event");
+        let delta = first_audio
+            .timestamp
+            .wrapping_sub(got[last_event].timestamp);
+        assert!(
+            delta >= duration && delta < u32::MAX / 2,
+            "first audio ts is {delta} after the event start, event duration {duration}"
+        );
+    }
     // The gate is free again: a new send is not blocked.
     let again = timeout(
         Duration::from_secs(3),

@@ -4,7 +4,7 @@
 //! codec, shared by audio and RFC 4733 telephone-event packets (one writer per track).
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -53,8 +53,6 @@ struct DtmfBinding {
     payload_type: u8,
     ssrc: u32,
     writer: Arc<dyn TrackLocalWriter + Send + Sync>,
-    /// SDES MID header extension (id, value) the audio packets of this SSRC carry.
-    mid_extension: Option<(u8, Bytes)>,
     /// True while the sender is paused (the track's own `paused` flag, read through a closure).
     is_paused: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -109,6 +107,10 @@ pub struct PcmAudioTrackLocal {
     /// Set for the whole of a `send_dtmf` call: audio frames are dropped (not queued) so the
     /// writer never bursts after the event.
     dtmf_active: AtomicBool,
+    /// Media-clock samples (8 kHz) the DTMF send has used on the wire and the audio
+    /// timestamps have not yet moved past. Applied under the tx lock before the next event
+    /// and the next audio frame, so a cancelled send never stalls the timestamps.
+    dtmf_pending_samples: AtomicU32,
     /// One DTMF request at a time.
     dtmf_gate: Mutex<()>,
 }
@@ -152,6 +154,7 @@ impl PcmAudioTrackLocal {
             })),
             encoder: PcmEncoder::new()?,
             dtmf_active: AtomicBool::new(false),
+            dtmf_pending_samples: AtomicU32::new(0),
             dtmf_gate: Mutex::new(()),
         })
     }
@@ -237,9 +240,13 @@ impl PcmAudioTrackLocal {
         }
         let codec = bound.codec;
         let samples = (duration.as_secs_f64() * bound.clock_rate) as u32;
+        let pending = self.dtmf_pending_samples.swap(0, Ordering::SeqCst);
         let Some(packetizer) = tx.packetizer(codec) else {
             return Ok(());
         };
+        if pending > 0 {
+            packetizer.skip_samples(pending);
+        }
         let packets = packetizer
             .packetize(&payload, samples)
             .map_err(|e| CoreError::Track(e.to_string()))?;
@@ -288,16 +295,17 @@ impl PcmAudioTrackLocal {
             match *step {
                 DtmfStep::Pause => {
                     tokio::time::sleep(DTMF_COMMA_PAUSE).await;
-                    self.skip_samples(
+                    self.dtmf_pending_samples.fetch_add(
                         DTMF_COMMA_PAUSE.as_millis() as u32 * (TELEPHONE_EVENT_CLOCK_RATE / 1000),
-                    )
-                    .await;
+                        Ordering::SeqCst,
+                    );
                 }
                 DtmfStep::Digit(event) => {
                     self.send_event(event, options.duration_ms).await?;
                     if i != last && options.gap_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(u64::from(options.gap_ms))).await;
-                        self.skip_samples(gap_units).await;
+                        self.dtmf_pending_samples
+                            .fetch_add(gap_units, Ordering::SeqCst);
                     }
                 }
             }
@@ -305,19 +313,10 @@ impl PcmAudioTrackLocal {
         Ok(())
     }
 
-    async fn skip_samples(&self, samples: u32) {
-        let mut tx = self.tx.lock().await;
-        let Some(codec) = tx.bound.as_ref().map(|b| b.codec) else {
-            return;
-        };
-        if let Some(p) = tx.packetizer(codec) {
-            p.skip_samples(samples);
-        }
-    }
-
     /// One tone: a packet every 20 ms with the duration so far, the last one repeated
     /// [`DTMF_END_PACKETS`] times with the end bit. All packets carry the event's start
-    /// timestamp; the media clock then moves past the whole tone.
+    /// timestamp; the media clock moves by one packet interval per packet sent
+    /// (`dtmf_pending_samples`), also when the send is cancelled part-way.
     async fn send_event(&self, event: u8, duration_ms: u32) -> Result<(), CoreError> {
         let packets = duration_ms.div_ceil(20);
         let mut ticker = tokio::time::interval_at(
@@ -342,8 +341,6 @@ impl PcmAudioTrackLocal {
                 }
             }
         }
-        let total = packets + DTMF_END_PACKETS as u32 - 1;
-        self.skip_samples(total * DTMF_SAMPLES_PER_PACKET).await;
         Ok(())
     }
 
@@ -364,11 +361,18 @@ impl PcmAudioTrackLocal {
                 return Err(CoreError::Track("sender paused during DTMF".to_owned()));
             }
             let (pt, ssrc, writer) = (dtmf.payload_type, dtmf.ssrc, Arc::clone(&dtmf.writer));
-            let mid_extension = dtmf.mid_extension.clone();
             let codec = bound.codec;
             let Some(packetizer) = tx.packetizer(codec) else {
                 return Err(CoreError::Track("no packetizer for DTMF".to_owned()));
             };
+            if marker {
+                // First packet of a tone: move the clock past earlier tones, gaps and any
+                // cancelled send before stamping it.
+                let pending = self.dtmf_pending_samples.swap(0, Ordering::SeqCst);
+                if pending > 0 {
+                    packetizer.skip_samples(pending);
+                }
+            }
             // Zero samples: takes the next sequence number and the current timestamp, which
             // is the same for every packet of the event (the clock moves after it).
             let mut packet: Packet = packetizer
@@ -379,18 +383,14 @@ impl PcmAudioTrackLocal {
             packet.header.payload_type = pt;
             packet.header.ssrc = ssrc;
             packet.header.marker = marker;
-            if let Some((id, value)) = mid_extension {
-                packet
-                    .header
-                    .set_extension(id, value)
-                    .map_err(|e| CoreError::Track(e.to_string()))?;
-            }
             (packet, writer)
         };
         writer
             .write_rtp(&packet)
             .await
             .map_err(|e| CoreError::Track(e.to_string()))?;
+        self.dtmf_pending_samples
+            .fetch_add(DTMF_SAMPLES_PER_PACKET, Ordering::SeqCst);
         Ok(())
     }
 
@@ -492,14 +492,7 @@ impl TrackLocal for PcmAudioTrackLocal {
             AudioCodec::Pcmu | AudioCodec::Pcma => {
                 telephone_event_payload_type(context).map(|payload_type| {
                     let paused = context.paused();
-                    let mid_extension = context
-                        .header_extensions()
-                        .iter()
-                        .find(|e| e.uri == webrtc::sdp::extmap::SDES_MID_URI)
-                        .zip(context.mid())
-                        .map(|(e, mid)| (e.id as u8, Bytes::copy_from_slice(mid.as_bytes())));
                     DtmfBinding {
-                        mid_extension,
                         payload_type,
                         ssrc: context.ssrc(),
                         writer: context.write_stream(),

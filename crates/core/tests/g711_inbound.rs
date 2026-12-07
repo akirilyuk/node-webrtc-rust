@@ -31,7 +31,8 @@ use webrtc::rtp_transceiver::rtp_codec::{
 use webrtc::track::track_local::track_local_static_rtp::TrackLocalStaticRTP;
 use webrtc::track::track_local::{TrackLocal, TrackLocalWriter};
 
-// More than the 40 loud frames asserted: packets sent before the track surfaces are lost.
+// More than the 40 loud frames asserted: the sender's first writes happen before ICE/DTLS
+// connects and are lost.
 const PACKETS: usize = 80;
 
 fn enable_loopback_candidates() {
@@ -267,6 +268,8 @@ async fn tone_case(codec: &Codec, law: G711Law) {
         (freq - 1000.0).abs() <= 50.0,
         "dominant frequency {freq} Hz"
     );
+    // `TrackLocalStaticRTP` overwrites the payload type, so foreign-PT handling is covered by
+    // the unit tests in `inbound_audio/stage.rs`; here nothing may be counted foreign.
     assert_eq!(track.inbound_stats().foreign_payload_type, 0);
     writer.abort();
     local.close().await.unwrap();

@@ -707,8 +707,8 @@ impl PeerConnection {
     /// Registers a handler for incoming remote tracks.
     pub fn on_track(&self, handler: impl Fn(RemoteTrack) + Send + Sync + 'static) {
         let registry = Arc::clone(&self.inbound_stage_stats);
-        self.inner.on_track(Box::new(move |track, _, _| {
-            let remote = RemoteTrack::from_inner(track);
+        self.inner.on_track(Box::new(move |track, receiver, _| {
+            let remote = RemoteTrack::from_inner(track, Some(receiver));
             register_inbound_stage(&registry, &remote);
             debug_evt!("core::peer_connection", "track", "id={}", remote.id());
             handler(remote);
@@ -817,8 +817,8 @@ impl PeerConnection {
 
         let track_tx = senders.tracks;
         let registry = Arc::clone(&self.inbound_stage_stats);
-        self.inner.on_track(Box::new(move |track, _, _| {
-            let remote = RemoteTrack::from_inner(track);
+        self.inner.on_track(Box::new(move |track, receiver, _| {
+            let remote = RemoteTrack::from_inner(track, Some(receiver));
             register_inbound_stage(&registry, &remote);
             debug_evt!("core::peer_connection", "track", "id={}", remote.id());
             let _ = track_tx.send(remote);

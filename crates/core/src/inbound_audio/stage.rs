@@ -6,7 +6,7 @@
 //! timeout) and forwards packets over an unbounded channel; `read_sample` waits on the
 //! channel with a deadline from the reorder buffer.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use node_webrtc_rust_mixer::{AudioCodec, Frame, PayloadDecoder};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use webrtc::rtp_transceiver::rtp_receiver::RTCRtpReceiver;
 use webrtc::track::track_remote::TrackRemote;
 
 use super::conceal::conceal_lost;
@@ -59,9 +60,8 @@ struct StageState {
     rx: Option<UnboundedReceiver<RtpMsg>>,
     buffer: InboundReorderBuffer,
     decoder: PayloadDecoder,
-    /// RTP payload type of the negotiated media codec; `None` until the first packet when the
-    /// track did not report a codec.
-    media_payload_type: Option<u8>,
+    /// Payload type to codec; resolved once on the first read.
+    payload_types: Option<PayloadTypeMap>,
     pending: VecDeque<StageOut>,
     ended: Option<String>,
     /// Disabled (raw) path only: test impairment, applied in arrival order with no reorder
@@ -74,6 +74,7 @@ struct StageState {
 
 pub struct InboundStage {
     track: Arc<TrackRemote>,
+    receiver: Option<Arc<RTCRtpReceiver>>,
     track_id: String,
     stats: Arc<InboundAudioStageStats>,
     enabled: AtomicBool,
@@ -83,54 +84,60 @@ pub struct InboundStage {
     state: tokio::sync::Mutex<StageState>,
 }
 
-/// Picks the decoder and media payload type from the track's negotiated codec. An empty MIME
-/// (codec not known yet) defers the choice to the first packet; an unknown MIME falls back to
-/// Opus.
-fn decoder_for_track(track: &TrackRemote, track_id: &str) -> (PayloadDecoder, Option<u8>) {
-    let params = track.codec();
-    let mime = params.capability.mime_type;
-    if mime.is_empty() {
-        return (opus_decoder(), None);
-    }
-    let codec = AudioCodec::from_mime(&mime).unwrap_or_else(|| {
-        log::warn!("inbound track {track_id}: unsupported codec {mime}, decoding as Opus");
-        AudioCodec::Opus
-    });
-    (
-        PayloadDecoder::new(codec).expect("payload decoder init"),
-        Some(params.payload_type),
-    )
-}
+/// RTP payload type to codec, from the negotiated receiver codecs.
+type PayloadTypeMap = HashMap<u8, AudioCodec>;
 
 fn opus_decoder() -> PayloadDecoder {
     PayloadDecoder::new(AudioCodec::Opus).expect("Opus decoder init")
 }
 
-/// Returns true when `packet` carries the track's media codec. The first packet fixes the
-/// codec when the track did not report one (PT 0 PCMU, 8 PCMA, else Opus). Other payload
-/// types (telephone-event) are counted and dropped.
+/// Builds the payload-type map from the receiver's negotiated codecs. Without a receiver or
+/// when it reports no decodable codec, falls back to the static G.711 types (0 PCMU, 8 PCMA)
+/// plus the track's own codec when that is Opus.
+async fn resolve_payload_types(
+    track: &TrackRemote,
+    receiver: Option<&RTCRtpReceiver>,
+) -> PayloadTypeMap {
+    let mut map = PayloadTypeMap::new();
+    if let Some(receiver) = receiver {
+        for c in receiver.get_parameters().await.codecs {
+            if let Some(codec) = AudioCodec::from_mime(&c.capability.mime_type) {
+                map.insert(c.payload_type, codec);
+            }
+        }
+    }
+    if map.is_empty() {
+        map.insert(0, AudioCodec::Pcmu);
+        map.insert(8, AudioCodec::Pcma);
+        let c = track.codec();
+        if AudioCodec::from_mime(&c.capability.mime_type) == Some(AudioCodec::Opus) {
+            map.insert(c.payload_type, AudioCodec::Opus);
+        }
+    }
+    map
+}
+
+/// Returns true when `packet` carries a codec in `map`, switching the decoder when the codec
+/// differs from the current one (a mid-call PCMU/PCMA switch keeps audio). Other payload
+/// types (telephone-event, comfort noise) are counted and dropped; they never fix the codec.
 fn admit_packet(
     decoder: &mut PayloadDecoder,
-    media_payload_type: &mut Option<u8>,
+    map: &PayloadTypeMap,
     packet: &RtpPacket,
     stats: &InboundAudioStageStats,
 ) -> bool {
-    let media_pt = *media_payload_type.get_or_insert_with(|| {
-        let codec = match packet.payload_type {
-            0 => AudioCodec::Pcmu,
-            8 => AudioCodec::Pcma,
-            _ => AudioCodec::Opus,
-        };
-        if decoder.codec() != codec {
-            *decoder = PayloadDecoder::new(codec).expect("payload decoder init");
+    match map.get(&packet.payload_type) {
+        Some(&codec) => {
+            if decoder.codec() != codec {
+                *decoder = PayloadDecoder::new(codec).expect("payload decoder init");
+            }
+            true
         }
-        packet.payload_type
-    });
-    if packet.payload_type == media_pt {
-        return true;
+        None => {
+            InboundAudioStageStats::add(&stats.foreign_payload_type, 1);
+            false
+        }
     }
-    InboundAudioStageStats::add(&stats.foreign_payload_type, 1);
-    false
 }
 
 fn reorder_enabled_from_env() -> bool {
@@ -159,11 +166,15 @@ fn impairment_from_env() -> Option<ImpairmentConfig> {
 }
 
 impl InboundStage {
-    pub fn new(track: Arc<TrackRemote>, track_id: String) -> Self {
+    pub fn new(
+        track: Arc<TrackRemote>,
+        receiver: Option<Arc<RTCRtpReceiver>>,
+        track_id: String,
+    ) -> Self {
         let stats = Arc::new(InboundAudioStageStats::default());
-        let (decoder, media_payload_type) = decoder_for_track(&track, &track_id);
         Self {
             track,
+            receiver,
             track_id,
             enabled: AtomicBool::new(reorder_enabled_from_env()),
             impairment: std::sync::Mutex::new(impairment_from_env()),
@@ -172,8 +183,8 @@ impl InboundStage {
             state: tokio::sync::Mutex::new(StageState {
                 rx: None,
                 buffer: InboundReorderBuffer::new(Arc::clone(&stats)),
-                decoder,
-                media_payload_type,
+                decoder: opus_decoder(),
+                payload_types: None,
                 pending: VecDeque::new(),
                 ended: None,
                 raw_impairment: None,
@@ -263,6 +274,10 @@ impl InboundStage {
     pub async fn read_sample(&self) -> Result<PcmSample, CoreError> {
         let mut guard = self.state.lock().await;
         let st = &mut *guard;
+        if st.payload_types.is_none() {
+            st.payload_types =
+                Some(resolve_payload_types(&self.track, self.receiver.as_deref()).await);
+        }
 
         if !self.enabled.load(Ordering::SeqCst) {
             return self.read_sample_raw(st).await;
@@ -274,7 +289,16 @@ impl InboundStage {
         loop {
             if let Some(out) = st.pending.pop_front() {
                 let (frames, concealed) = match out {
-                    StageOut::Packet(packet) => self.decode_packet(&mut st.decoder, &packet),
+                    StageOut::Packet(packet) => {
+                        let map = st.payload_types.get_or_insert_with(PayloadTypeMap::new);
+                        // Foreign payload types stay in the reorder buffer so RFC 4733
+                        // events sharing the sequence space do not look like loss; they
+                        // produce no audio. A later chunk routes telephone-event (A4) here.
+                        if !admit_packet(&mut st.decoder, map, &packet, &self.stats) {
+                            continue;
+                        }
+                        self.decode_packet(&mut st.decoder, &packet)
+                    }
                     StageOut::Lost { count, next } => (
                         conceal_lost(
                             &mut st.decoder,
@@ -318,14 +342,7 @@ impl InboundStage {
                     match msg {
                         Some(Ok(p)) => {
                             self.backlog.fetch_sub(1, Ordering::SeqCst);
-                            if admit_packet(
-                                &mut st.decoder,
-                                &mut st.media_payload_type,
-                                &p,
-                                &self.stats,
-                            ) {
-                                st.buffer.push(p, Instant::now());
-                            }
+                            st.buffer.push(p, Instant::now());
                         }
                         Some(Err(e)) => {
                             self.backlog.fetch_sub(1, Ordering::SeqCst);
@@ -369,7 +386,12 @@ impl InboundStage {
             }
             match read_raw_rtp(&self.track, &self.track_id).await {
                 Ok(p) => {
-                    if !admit_packet(&mut st.decoder, &mut st.media_payload_type, &p, &self.stats) {
+                    if !admit_packet(
+                        &mut st.decoder,
+                        st.payload_types.get_or_insert_with(PayloadTypeMap::new),
+                        &p,
+                        &self.stats,
+                    ) {
                         continue;
                     }
                     match st.raw_impairment.as_mut() {
@@ -472,5 +494,96 @@ fn frames_to_sample(frames: &[Frame], concealed: bool) -> PcmSample {
         pcm,
         duration,
         concealed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Bytes;
+
+    fn pkt(seq: u16, pt: u8) -> RtpPacket {
+        RtpPacket {
+            payload: Bytes::from(vec![0xFF; 160]),
+            sequence_number: seq,
+            timestamp: u32::from(seq) * 160,
+            payload_type: pt,
+        }
+    }
+
+    fn map(entries: &[(u8, AudioCodec)]) -> PayloadTypeMap {
+        entries.iter().copied().collect()
+    }
+
+    /// Feeds the PTs through `admit_packet`; returns the decoder codec and foreign count.
+    fn run(m: &PayloadTypeMap, pts: &[u8]) -> (AudioCodec, u64, Vec<bool>) {
+        let stats = InboundAudioStageStats::default();
+        let mut dec = opus_decoder();
+        let admitted = pts
+            .iter()
+            .enumerate()
+            .map(|(i, &pt)| admit_packet(&mut dec, m, &pkt(i as u16, pt), &stats))
+            .collect();
+        (dec.codec(), stats.snapshot().foreign_payload_type, admitted)
+    }
+
+    #[test]
+    fn telephone_event_before_pcmu_locks_nothing() {
+        let (codec, foreign, admitted) = run(&map(&[(0, AudioCodec::Pcmu)]), &[101, 0]);
+        assert_eq!(codec, AudioCodec::Pcmu);
+        assert_eq!(foreign, 1);
+        assert_eq!(admitted, vec![false, true]);
+    }
+
+    #[test]
+    fn comfort_noise_first_then_pcma() {
+        let (codec, foreign, admitted) = run(&map(&[(8, AudioCodec::Pcma)]), &[13, 8]);
+        assert_eq!(codec, AudioCodec::Pcma);
+        assert_eq!(foreign, 1);
+        assert_eq!(admitted, vec![false, true]);
+    }
+
+    #[test]
+    fn dynamic_opus_payload_type_is_mapped_and_pt0_is_foreign() {
+        let (codec, foreign, admitted) = run(&map(&[(109, AudioCodec::Opus)]), &[109, 0]);
+        assert_eq!(codec, AudioCodec::Opus);
+        assert_eq!(foreign, 1);
+        assert_eq!(admitted, vec![true, false]);
+    }
+
+    #[test]
+    fn mid_call_pcmu_to_pcma_switch_keeps_audio() {
+        let m = map(&[(0, AudioCodec::Pcmu), (8, AudioCodec::Pcma)]);
+        let (codec, foreign, admitted) = run(&m, &[0, 8]);
+        assert_eq!(codec, AudioCodec::Pcma);
+        assert_eq!(foreign, 0);
+        assert_eq!(admitted, vec![true, true]);
+    }
+
+    #[test]
+    fn foreign_packet_in_sequence_is_not_loss() {
+        let stats = Arc::new(InboundAudioStageStats::default());
+        let mut buf = InboundReorderBuffer::new(Arc::clone(&stats));
+        let m = map(&[(0, AudioCodec::Pcmu)]);
+        let mut dec = opus_decoder();
+        let t0 = Instant::now();
+        let mut decoded = 0;
+        for (seq, pt) in [(1u16, 0u8), (2, 101), (3, 0)] {
+            buf.push(pkt(seq, pt), t0);
+            for out in buf.poll(t0) {
+                match out {
+                    StageOut::Packet(p) => {
+                        if admit_packet(&mut dec, &m, &p, &stats) {
+                            decoded += 1;
+                        }
+                    }
+                    StageOut::Lost { .. } => panic!("foreign packet became a gap"),
+                }
+            }
+        }
+        let s = stats.snapshot();
+        assert_eq!(s.lost, 0);
+        assert_eq!(s.foreign_payload_type, 1);
+        assert_eq!(decoded, 2);
     }
 }

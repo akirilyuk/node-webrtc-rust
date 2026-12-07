@@ -192,10 +192,17 @@ pub struct RemoteTrack {
 }
 
 impl RemoteTrack {
-    pub(crate) fn from_inner(inner: Arc<TrackRemote>) -> Self {
+    pub(crate) fn from_inner(
+        inner: Arc<TrackRemote>,
+        receiver: Option<Arc<webrtc::rtp_transceiver::rtp_receiver::RTCRtpReceiver>>,
+    ) -> Self {
         let track_id = inner.id();
         Self {
-            stage: Arc::new(InboundStage::new(Arc::clone(&inner), track_id.clone())),
+            stage: Arc::new(InboundStage::new(
+                Arc::clone(&inner),
+                receiver,
+                track_id.clone(),
+            )),
             track_id,
             stream_id: inner.stream_id(),
             inner,

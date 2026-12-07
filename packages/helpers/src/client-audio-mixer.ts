@@ -1036,7 +1036,8 @@ export class ClientAudioMixer {
       // Only the source's reply is queued anywhere; it sits in every listener's queue.
       if (peerId !== this.ttsSource) return 0
       let n = 0
-      for (const [listenerId, listener] of this.peers) n += this.discardListenerTts(listenerId, listener)
+      for (const [listenerId, listener] of this.peers)
+        n += this.discardListenerTts(listenerId, listener)
       return n
     }
     const n = this.discardListenerTts(peerId, state)

@@ -119,7 +119,7 @@ after="$(printf '%s\n' "$step" | tail -n +"$h_line" | grep -c 'wait-for-pending-
 [[ "$before" == "1" ]] || fail "expected exactly one wait-for-pending call before bindings publish, got ${before}"
 [[ "$after" == "1" ]] || fail "expected exactly one wait-for-pending call after helpers publish, got ${after}"
 for pkg in bindings signaling sdk helpers; do
-  printf '%s\n' "$step" | grep -- "\"@node-webrtc-rust/${pkg}\"" | grep -q 'NPM_PUBLISH_DEFER_VERIFY=1' \
+  grep -q 'NPM_PUBLISH_DEFER_VERIFY=1' <<<"$(grep -- "\"@node-webrtc-rust/${pkg}\"" <<<"$step")" \
     || fail "@node-webrtc-rust/${pkg} publish line must carry NPM_PUBLISH_DEFER_VERIFY=1"
 done
 grep -q 'export NPM_PUBLISH_DEADLINE_EPOCH=' <<<"$step" || fail "publish step must export NPM_PUBLISH_DEADLINE_EPOCH"

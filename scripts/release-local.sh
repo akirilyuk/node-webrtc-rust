@@ -73,7 +73,7 @@ detect_node_filename() {
       ;;
     linux)
       local libc="gnu"
-      if ldd --version 2>&1 | grep -qi musl || ([ -f /etc/os-release ] && grep -qi alpine /etc/os-release); then
+      if grep -qi musl <<<"$(ldd --version 2>&1)" || ([ -f /etc/os-release ] && grep -qi alpine /etc/os-release); then
         libc="musl"
       fi
       case "$arch" in

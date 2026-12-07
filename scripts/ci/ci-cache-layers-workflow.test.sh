@@ -25,7 +25,7 @@ summary=scripts/ci/write-native-ci-summary.sh
 if grep -q 'dtolnay/rust-toolchain@1.99.0' "$plan"; then
   fail "plan action must not install host rust-toolchain (the calling job runs in ci-build)"
 fi
-if git grep -n 'CARGO_VIA_CI_IMAGE' -- .github | grep -q .; then
+if grep -q . <<<"$(git grep -n 'CARGO_VIA_CI_IMAGE' -- .github)"; then
   fail "CARGO_VIA_CI_IMAGE must not appear under .github (all Linux jobs run in a ci-build container)"
 fi
 python3 - "$main" "$release" "$smoke" <<'PY' || fail "native-contract job must run in a container with no host rust-toolchain"
@@ -161,7 +161,7 @@ grep -q 'ensure-gnu-tar-alpine.sh' .github/actions/native-binding-cache/action.y
   || fail "native-binding-cache must ensure GNU tar before musl restore"
 
 # --- Cargo: no broad restore-keys on target/; exact save present ---
-if grep -A20 'Restore Cargo target' "$linux" | grep -q 'restore-keys:'; then
+if grep -q 'restore-keys:' <<<"$(grep -A20 'Restore Cargo target' "$linux")"; then
   fail "linux target/ restore must not use restore-keys"
 fi
 if ! grep -q 'Save Cargo target/' "$linux"; then

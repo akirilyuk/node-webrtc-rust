@@ -78,6 +78,12 @@ export function validateSignalingMessage(raw: string): SignalingValidation {
       return { reason: `type=${value.type} invalid field ${field}` }
     }
   }
+  if (value.type === 'join' && 'participantKind' in value) {
+    // Optional; an unknown value is treated as absent, never a reject (backward compatible).
+    if (value.participantKind !== 'browser' && value.participantKind !== 'phone') {
+      delete value.participantKind
+    }
+  }
   return { message: value as unknown as SignalingMessage }
 }
 

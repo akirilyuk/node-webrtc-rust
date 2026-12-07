@@ -9,6 +9,7 @@
     "start:parity": "tsx src/parity-features.ts",
     "start:binary": "tsx src/binary-roundtrip.ts",
     "start:binary-mesh": "tsx src/binary-mesh.ts",
+    "start:browser-telephone-event-smoke": "tsx src/browser-telephone-event-smoke.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

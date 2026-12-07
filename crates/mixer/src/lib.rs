@@ -12,9 +12,11 @@ mod bus;
 mod decode;
 mod elastic;
 mod frame;
+mod g711;
 mod graph;
 mod otel;
 pub mod pacer;
+mod payload_decoder;
 mod spatial;
 
 pub use bus::MixBus;
@@ -24,8 +26,10 @@ pub use frame::{
     silence_frame, Frame, FrameBuffer, CHANNELS, FRAME_BYTES, FRAME_HOLD_MS, FRAME_MS,
     SAMPLES_PER_CHANNEL, SAMPLES_PER_FRAME, SAMPLE_RATE,
 };
+pub use g711::{G711Decoder, G711Encoder, G711Law};
 pub use graph::{MixGraph, ParticipantId};
 pub use pacer::{DueSlots, OutboundPacer, MAX_BURST_WRITES};
+pub use payload_decoder::{AudioCodec, PayloadDecoder};
 pub use spatial::{
     apply_pan_gains, pan_frame_with_placement, pan_gains_placement, pan_gains_positional,
     ClientPose, DistanceParams, MixPlacement, PanGains, Quat, SpatialError, Vec3,

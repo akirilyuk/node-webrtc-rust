@@ -674,6 +674,12 @@ export declare class JsMediaStreamTrack {
    * Pass `null` to clear.
    */
   setReadSampleTee(callback?: (...args: any[]) => any | undefined | null): void
+  /**
+   * Registers a listener called with one digit string (`0-9*#A-D`) per RFC 4733 tone
+   * received on this remote track. Digits are detected while the track is being read
+   * (JS `readSample` or the native inbound loop). Pass `null` to clear.
+   */
+  setDtmfListener(callback?: (...args: any[]) => any | undefined | null): void
 }
 /** Media stream exposed to JavaScript (stub). */
 export declare class JsMediaStream {
@@ -700,6 +706,12 @@ export declare class JsLocalAudioTrack {
   set enabled(enabled: boolean)
   /** Writes interleaved stereo PCM; encoded to the negotiated RTP codec before send. */
   writeSample(data: Buffer, durationMs: number): Promise<void>
+  /**
+   * Sends DTMF digits (`0-9*#A-D`, `,` = 500 ms pause, at most 32) as RFC 4733 events.
+   * Resolves to `sent`, `invalid_digits`, or `unsupported` (no telephone-event/8000
+   * negotiated, or the audio codec is not G.711). Audio written meanwhile is dropped.
+   */
+  sendDtmf(digits: string, durationMs?: number | undefined | null, gapMs?: number | undefined | null): Promise<string>
 }
 /** Conference mix graph control handle (poses, groups, mutes, placements). */
 export declare class JsMixGraph {

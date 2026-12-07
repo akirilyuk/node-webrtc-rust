@@ -44,7 +44,8 @@ export function printSherpaModelCatalog() {
 
 // ---------------------------------------------------------------------------
 // Speaker-ID bench assets (benchmarks/speaker/README.md). Test and bench only: nothing here is
-// shipped in an image. Every file is checked against `checksum.txt` of its release.
+// shipped in an image. Every file is checked against a `sha256` pinned here when the entry has
+// one, else against `checksum.txt` of its release.
 // ---------------------------------------------------------------------------
 
 export const SHERPA_SPEAKER_RELEASE_BASE =
@@ -56,9 +57,43 @@ export const SHERPA_SPEAKER_RELEASE_BASE =
  */
 export const SHERPA_SPEAKER_MODELS = [
   { id: '3dspeaker-campplus-en', file: '3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx' },
-  { id: 'wespeaker-resnet34-lm-en', file: 'wespeaker_en_voxceleb_resnet34_LM.onnx' },
+  // resnet34-pin: upstream re-uploaded this asset on 2026-12-07T14:23:38Z (new sha256 ce2c5db3…,
+  // 26530589 bytes), adding ONNX metadata `feature_normalize_type: global-mean` without updating
+  // the release checksum.txt. The weights are identical, but sherpa-onnx then normalizes the
+  // features differently and the embeddings change (old vs new cosine on the release wavs:
+  // min -0.077, mean 0.143). We keep the calibrated file: the hash below is the old one, so
+  // fetching the asset now fails on purpose until resnet34 is re-measured or the calibrated
+  // file is hosted elsewhere. Optional: downloaded only when listed in
+  // SHERPA_SPEAKER_EXTRA_MODELS (comma-separated ids).
+  {
+    id: 'wespeaker-resnet34-lm-en',
+    file: 'wespeaker_en_voxceleb_resnet34_LM.onnx',
+    sha256: 'e9848563da86f263117134dfd7ad63c92355b37de492b55e325400c9d9c39012',
+    optional: true,
+  },
   { id: 'nemo-titanet-small-en', file: 'nemo_en_titanet_small.onnx' },
 ]
+
+/**
+ * Speaker models to download: every non-optional entry, plus optional entries whose id is listed
+ * in `extraIds` (from SHERPA_SPEAKER_EXTRA_MODELS).
+ */
+export function selectSpeakerModels(models, extraIds = []) {
+  const extra = new Set(extraIds.map((s) => s.trim()).filter(Boolean))
+  return models.filter((m) => !m.optional || extra.has(m.id))
+}
+
+/**
+ * Expected hash of a speaker asset and where it came from: a catalog `sha256` wins over the
+ * release checksum.txt (same precedence as download-enhance.mjs for pinned files).
+ */
+export function expectedSpeakerHash(entry, checksums) {
+  if (entry.sha256) {
+    return { expected: entry.sha256, source: 'catalog' }
+  }
+  const fromRelease = checksums.get(entry.file)
+  return fromRelease ? { expected: fromRelease, source: 'release checksum.txt' } : undefined
+}
 
 /** Real-voice clips from the same release (enroll `*-sr-*`, test `*-test-sr-*`). */
 export const SHERPA_SPEAKER_WAVS = [

@@ -618,6 +618,7 @@ export class VoiceAgentSessionHost {
           return
         }
         const stale = this.sessions.get(peerId)
+        if (stale && this.reattachSignalingIfTransportUp(peerId, stale)) return
         if (stale) {
           this.noteTransportRestored(peerId, stale, 'rejoin')
           this.log(`[voice ${peerId}] peer re-joined — replacing stale session`)
@@ -1859,6 +1860,35 @@ export class VoiceAgentSessionHost {
       session.transportReofferTimer = undefined
     }
     session.transportDownSince = undefined
+  }
+
+  /**
+   * A same-peerId re-join whose existing peer connection is still up lost only its signaling
+   * socket (media kept flowing). Keep the PC, VoiceAgent, mixer membership and tracks, send no
+   * new offer and fire no disconnect/connect handlers: the app must not see a leave/join.
+   *
+   * No grace timer is needed here: `peer-left` never tears down a peer whose transport is
+   * `connected` (it only sets `signalingLeft`), so the session waits for a re-join for as long
+   * as its transport stays up; a transport loss is bounded by `transportDisconnectGraceMs`.
+   *
+   * Returns false (caller replaces the session as before) unless the transport is fully up and
+   * the client did not hang up.
+   */
+  private reattachSignalingIfTransportUp(peerId: string, session: ClientSession): boolean {
+    if (session.clientHangup || session.closingLocally) return false
+    const pc = session.pc
+    const ice = pc.iceConnectionState
+    if (pc.connectionState !== 'connected' || (ice !== 'connected' && ice !== 'completed')) {
+      return false
+    }
+    const wasLeft = session.signalingLeft === true
+    session.signalingLeft = false
+    this.clearTransportDisconnectTimer(session)
+    const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
+    this.log(
+      `[${tag} ${peerId}] peer re-joined with transport connected — re-attached signaling, keeping peer connection (signaling ${wasLeft ? 'had left' : 'was still joined'})`,
+    )
+    return true
   }
 
   /** Clears the pending disconnect timer and logs recovery when the transport had been down. */

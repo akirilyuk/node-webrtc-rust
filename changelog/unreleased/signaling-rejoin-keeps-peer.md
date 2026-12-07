@@ -1,0 +1,3 @@
+### Changed
+
+- **helpers:** `VoiceAgentSessionHost` keeps a peer whose signaling socket dropped while its peer connection stayed up. When the same `peerId` joins again and the transport is still `connected`, the host re-attaches signaling to the existing session: same peer connection, VoiceAgent, mix membership and tracks, no new offer, and no `onPeerDisconnected` / `onPeerConnected` calls. A re-join while the transport is down, failed or closed (or after a client hangup) still replaces the peer with a fresh offer, as before. No new timer: `peer-left` already keeps a connected peer for as long as its transport is up, and a transport loss stays bounded by `transportDisconnectGraceMs`.

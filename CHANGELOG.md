@@ -8,6 +8,19 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-07
+
+### Added
+
+- **core:** G.711 (PCMU/PCMA) audio passthrough. Inbound audio is decoded by the payload type negotiated for the remote track, so a peer that sends only PCMU or PCMA is decoded instead of being treated as Opus. Foreign payload types stay in sequence and do not break loss concealment.
+- **core:** Outbound audio is encoded for the negotiated send codec. `LocalAudioTrack.writeSample` still takes 48 kHz stereo PCM and now produces PCMU or PCMA (8 kHz, 20 ms per 160 bytes) toward a peer that accepts only G.711, and Opus as before toward a default peer.
+- **core, sdk:** RFC 4733 DTMF. `telephone-event/8000` is now negotiated, and digits received on a remote audio track are reported once per tone (`RemoteAudioTrack.onDtmf`, Rust `RemoteTrack::subscribe_dtmf`). `LocalAudioTrack.sendDtmf(digits, { durationMs, gapMs })` sends `0-9*#A-D` (`,` pauses 500 ms, at most 32) on the audio track's own RTP stream and resolves to `sent`, `invalid_digits` or `unsupported` (no telephone-event negotiated, or the audio codec is not G.711).
+- **signaling:** `SignalingServer` reads the optional `participantKind` (`"browser"` or `"phone"`) of a `join` frame, emits a `join` event (`{ room, peerId, participantKind }`) and exposes `getParticipantKind(room, peerId)`. Missing or unknown values are treated as `"browser"`; the join is never rejected for it. The value is only trustworthy behind a gateway that overwrites it from verified credentials (the VoiceThere signaling-gateway does).
+
+### Changed
+
+- **core:** The outbound audio track packetizes itself, so audio and telephone-event packets share one SSRC and sequence space. Opus packets are unchanged on the wire. The inbound stage seeds its decoder from the first negotiated media codec instead of always Opus.
+
 ## [0.23.5] - 2026-12-05
 
 ### Added

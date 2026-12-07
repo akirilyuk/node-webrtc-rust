@@ -330,8 +330,13 @@ export class SignalingServer extends EventEmitter {
         let peerJoinedNotifies = 0
         for (const other of room.values()) {
           if (other.id !== message.peerId) {
-            send(other.socket, { type: 'peer-joined', peerId: message.peerId })
-            send(socket, { type: 'peer-joined', peerId: other.id })
+            send(other.socket, {
+              type: 'peer-joined',
+              peerId: message.peerId,
+              participantKind: kind,
+              ...(message.resume === true ? { resume: true as const } : {}),
+            })
+            send(socket, { type: 'peer-joined', peerId: other.id, participantKind: other.kind })
             peerJoinedNotifies += 2
           }
         }

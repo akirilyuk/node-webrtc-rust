@@ -33,7 +33,7 @@ import {
   type VoiceAgentConfig,
   type VoiceSessionContext as VoiceAgentStartContext,
 } from '@node-webrtc-rust/sdk/voice'
-import type { SignalingClient } from '@node-webrtc-rust/signaling'
+import type { PeerJoinedInfo, SignalingClient } from '@node-webrtc-rust/signaling'
 
 import { createOfferGatherWithIceCredentials } from './offer-ice-gather.js'
 import { resolveIceTransportPolicy, type IceTransportPolicy } from './ice-transport-policy.js'
@@ -605,7 +605,7 @@ export class VoiceAgentSessionHost {
           : undefined
     this.audioClips.bindMixer(() => this.clientMixer)
 
-    this.signaling.on('peer-joined', (peerId) => {
+    this.signaling.on('peer-joined', (peerId: string, info?: PeerJoinedInfo) => {
       if (peerId === VOICE_AGENT_SERVER_PEER_ID) return
       if (!peerId.startsWith(this.clientPeerIdPrefix)) return
       this.log(
@@ -618,7 +618,7 @@ export class VoiceAgentSessionHost {
           return
         }
         const stale = this.sessions.get(peerId)
-        if (stale && this.reattachSignalingIfTransportUp(peerId, stale)) return
+        if (stale && this.reattachSignalingOnResume(peerId, stale, info)) return
         if (stale) {
           this.noteTransportRestored(peerId, stale, 'rejoin')
           this.log(`[voice ${peerId}] peer re-joined — replacing stale session`)
@@ -1863,30 +1863,40 @@ export class VoiceAgentSessionHost {
   }
 
   /**
-   * A same-peerId re-join whose existing peer connection is still up lost only its signaling
-   * socket (media kept flowing). Keep the PC, VoiceAgent, mixer membership and tracks, send no
-   * new offer and fire no disconnect/connect handlers: the app must not see a leave/join.
+   * Opt-in signaling-only resume. A phone peer (`participantKind: "phone"`) whose signaling
+   * socket dropped while media kept flowing re-joins with `resume: true`: keep the PC,
+   * VoiceAgent, mixer membership and tracks, send no new offer and fire no disconnect/connect
+   * handlers, so the app does not see a leave/join.
    *
-   * No grace timer is needed here: `peer-left` never tears down a peer whose transport is
-   * `connected` (it only sets `signalingLeft`), so the session waits for a re-join for as long
-   * as its transport stays up; a transport loss is bounded by `transportDisconnectGraceMs`.
+   * Opt-in because a browser client re-joins with the same peerId and a NEW peer connection and
+   * waits for a fresh offer; for every join without `resume` (or from a browser) the caller
+   * replaces the session as before.
    *
-   * Returns false (caller replaces the session as before) unless the transport is fully up and
-   * the client did not hang up.
+   * ICE `disconnected` is kept too: the transport-loss timers already armed for it stay armed
+   * (`transportDisconnectGraceMs` closes, `transportReofferAfterMs` re-offers now that signaling
+   * is back). No new timer: `peer-left` never tears down a connected peer, it only sets
+   * `signalingLeft`.
    */
-  private reattachSignalingIfTransportUp(peerId: string, session: ClientSession): boolean {
+  private reattachSignalingOnResume(
+    peerId: string,
+    session: ClientSession,
+    info: PeerJoinedInfo | undefined,
+  ): boolean {
+    if (info?.resume !== true || info.participantKind !== 'phone') return false
     if (session.clientHangup || session.closingLocally) return false
     const pc = session.pc
     const ice = pc.iceConnectionState
-    if (pc.connectionState !== 'connected' || (ice !== 'connected' && ice !== 'completed')) {
+    if (
+      pc.connectionState !== 'connected' ||
+      (ice !== 'connected' && ice !== 'completed' && ice !== 'disconnected')
+    ) {
       return false
     }
     const wasLeft = session.signalingLeft === true
     session.signalingLeft = false
-    this.clearTransportDisconnectTimer(session)
     const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
     this.log(
-      `[${tag} ${peerId}] peer re-joined with transport connected — re-attached signaling, keeping peer connection (signaling ${wasLeft ? 'had left' : 'was still joined'})`,
+      `[${tag} ${peerId}] peer resumed signaling with transport up (ice=${ice}) — re-attached, keeping peer connection (signaling ${wasLeft ? 'had left' : 'was still joined'})`,
     )
     return true
   }

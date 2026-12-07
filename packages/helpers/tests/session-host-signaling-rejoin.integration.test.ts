@@ -92,13 +92,20 @@ function dropSignaling(client: ConnectedClient): void {
   client.signaling.disconnect()
 }
 
-/** Same peerId, new socket, same PC (answers any offer so a stray one would be counted). */
+/** Same peerId, new socket, same PC, `resume: true` as a phone (answers any offer so a stray one is counted). */
 async function rejoinSignaling(
   wsUrl: string,
   client: ConnectedClient,
   peerId: string,
 ): Promise<void> {
-  const signaling = new SignalingClient({ url: wsUrl, room: SESSION_ID, peerId })
+  // Opt-in resume: a phone leg re-attaching signaling to its still-connected PC.
+  const signaling = new SignalingClient({
+    url: wsUrl,
+    room: SESSION_ID,
+    peerId,
+    participantKind: 'phone',
+    resume: true,
+  })
   client.offers = countOffers(signaling)
   client.teardownNegotiate = autoNegotiate({ pc: client.pc, signaling, polite: true })
   client.signaling = signaling
@@ -273,5 +280,40 @@ describe.skipIf(!nativeAvailable())('VoiceAgentSessionHost signaling-only re-joi
     expect(
       events.filter((e) => e.startsWith('disconnected') || e.startsWith('signaling-lost')),
     ).toEqual([])
+  }, 90_000)
+
+  it('a same-peerId rejoin from a client with a new PC gets a fresh offer while the old PC is still open', async () => {
+    const events: string[] = []
+    const handler: VoiceSessionHandler = {
+      onPeerConnected: (ctx) => void events.push(`connected:${ctx.peerId}`),
+      onPeerDisconnected: (ctx) => void events.push(`disconnected:${ctx.peerId}`),
+    }
+    const { wsUrl, host } = await startPod(handler)
+    const peerId = 'client-rejoin-browser'
+    const old = await connectClient(wsUrl, peerId)
+    clients.push(old)
+    await waitUntil('first connect', () => events.includes(`connected:${peerId}`))
+    const pcBefore = host.sessions.get(peerId)?.pc
+    expect(pcBefore).toBeDefined()
+
+    // Browser reconnect: signaling drops, the old PC stays open, and the client re-joins the
+    // same peerId WITHOUT resume, with a new RTCPeerConnection, waiting for a fresh offer.
+    dropSignaling(old)
+    await waitUntil('host sees peer-left', () => host.sessions.get(peerId)?.signalingLeft === true)
+    expect(old.pc.connectionState).toBe('connected')
+
+    const fresh = await connectClient(wsUrl, peerId)
+    clients.push(fresh)
+
+    expect(fresh.offers.count).toBe(1)
+    expect(fresh.pc.connectionState).toBe('connected')
+    await waitUntil('host has the replacement PC', () => {
+      const pc = host.sessions.get(peerId)?.pc
+      return pc !== undefined && pc !== pcBefore
+    })
+    expect(host.sessions.get(peerId)?.pc).not.toBe(pcBefore)
+    await waitUntil('old peer disconnected handler', () =>
+      events.includes(`disconnected:${peerId}`),
+    )
   }, 90_000)
 })

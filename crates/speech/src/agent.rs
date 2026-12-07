@@ -3431,9 +3431,6 @@ impl VoiceAgent {
         }
     }
 
-    /// Clears pending outbound TTS (manual cancel or barge-in when `flush_tts` is enabled).
-    ///
-    /// Cancels every send called before this call, queued or still on its way to the queue.
     /// Multi-party listener: another agent's reply is (or is no longer) playing to this client.
     /// While set, every barge-in gate (VAD barge, STT-partial barge with its token rule, the
     /// playback guard from the moment it was set, speaker-gate held barges) treats it as this
@@ -3460,6 +3457,9 @@ impl VoiceAgent {
         }
     }
 
+    /// Clears pending outbound TTS (manual cancel or barge-in when `flush_tts` is enabled).
+    ///
+    /// Cancels every send called before this call, queued or still on its way to the queue.
     pub async fn flush_tts(&self) -> SpeechResult<()> {
         let cut = self.begin_flush_tts();
         self.flush_tts_from(cut).await

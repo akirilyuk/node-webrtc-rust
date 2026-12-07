@@ -371,6 +371,14 @@ interface ClientSession {
    * interrupt event). Reset when this agent starts speaking again (a real barge needs speech).
    */
   hostFlushesPending?: number
+  /**
+   * `ttsBroadcast` source only: a listener already barged in on the current reply. Further
+   * listener barges on the same reply are neither forwarded nor flushed again. Reset at the
+   * speaker's next `agent_speaking_start`.
+   */
+  sharedBargeTaken?: boolean
+  /** Shared-reply flag calls to this agent, chained so they apply in issue order. */
+  sharedReplyChain?: Promise<void>
   agentOut?: LocalAudioTrack
   /** Voice+Data: TTS sidecar — not on PC; VoiceAgent attaches here. */
   agentTtsOut?: LocalAudioTrack
@@ -1628,6 +1636,7 @@ export class VoiceAgentSessionHost {
     if (peerId === source) {
       if (event.type === SPEECH_EVENT_TYPE.agentSpeakingStart) {
         session.hostFlushesPending = 0
+        session.sharedBargeTaken = false
         this.setListenersSharedReply(source, true)
       } else if (event.type === SPEECH_EVENT_TYPE.agentSpeakingEnd) {
         this.setListenersSharedReply(source, false)
@@ -1642,6 +1651,10 @@ export class VoiceAgentSessionHost {
     }
     if (event.type === SPEECH_EVENT_TYPE.bargeIn && session.bargeFlushesTts) {
       const speaker = this.sessions.get(source)
+      // One interrupt per shared reply: a second listener's barge on it is dropped.
+      if (speaker?.sharedBargeTaken) return false
+      if (speaker) speaker.sharedBargeTaken = true
+      this.setListenersSharedReply(source, false)
       // Stop what every listener hears now; then cancel the speaker's pending synthesis.
       this.clientMixer?.discardQueuedTts(source)
       if (speaker?.agent) {
@@ -1659,7 +1672,8 @@ export class VoiceAgentSessionHost {
     for (const [id, other] of this.sessions) {
       const agent = other.agent
       if (id === except || !agent) continue
-      void Promise.resolve()
+      // Each native call is its own task: chain per agent so start/end never land reversed.
+      other.sharedReplyChain = (other.sharedReplyChain ?? Promise.resolve())
         .then(() => agent.setSharedReplyActive(active))
         .catch((error: unknown) => {
           console.error(`[voice ${id}] setSharedReplyActive failed:`, error)

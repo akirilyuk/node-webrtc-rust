@@ -234,7 +234,7 @@ describe('VoiceAgentSessionHost mix APIs', () => {
         wireSpeechEvents: (peerId: string, session: unknown) => () => void
       }
       const mixer = host.getClientMixer()!
-      const peers = ['A', 'B'].map((id) => {
+      const peers = ['A', 'B', 'C'].map((id) => {
         mixer.registerPeer(id)
         const stream = pushStream()
         const agent = {
@@ -258,10 +258,10 @@ describe('VoiceAgentSessionHost mix APIs', () => {
         return { id, stream, agent, send, unwire }
       })
       host.setTtsSource('A')
-      const [a, b] = peers as [(typeof peers)[0], (typeof peers)[0]]
+      const [a, b, c] = peers as [(typeof peers)[0], (typeof peers)[0], (typeof peers)[0]]
       const bargeSends = (p: typeof a): number =>
         p.send.mock.calls.filter(([m]) => String(m).includes('"barge_in"')).length
-      return { host, mixer, a, b, onSpeechEvent, bargeSends }
+      return { host, mixer, a, b, c, onSpeechEvent, bargeSends }
     }
 
     it('listener flags follow the speaker playback; a listener barge flushes the speaker once, one interrupt event', async () => {
@@ -288,6 +288,53 @@ describe('VoiceAgentSessionHost mix APIs', () => {
       expect(barges).toHaveLength(1)
       a.unwire()
       b.unwire()
+    })
+
+    it('two listeners barge on one shared reply → one flush, one interrupt', async () => {
+      const { a, b, c, onSpeechEvent, bargeSends } = setup()
+      a.stream.push({ type: 'agent_speaking_start' })
+      await tick()
+      b.stream.push(bargeIn)
+      await tick()
+      c.stream.push(bargeIn)
+      await tick()
+      expect(a.agent.flushTts).toHaveBeenCalledTimes(1)
+      const bargeCount = (): number =>
+        onSpeechEvent.mock.calls.filter(([, e]) => (e as { type: string }).type === 'barge_in')
+          .length
+      expect(bargeCount()).toBe(1)
+      expect(bargeSends(b) + bargeSends(c)).toBe(1)
+      // The next reply can be interrupted again.
+      a.stream.push({ type: 'agent_speaking_start' })
+      await tick()
+      c.stream.push(bargeIn)
+      await tick()
+      expect(a.agent.flushTts).toHaveBeenCalledTimes(2)
+      expect(bargeCount()).toBe(2)
+      for (const p of [a, b, c]) p.unwire()
+    })
+
+    it('shared-reply flags apply in issue order', async () => {
+      const { a, b, c } = setup()
+      // Let setup()'s chained `false` (setTtsSource) reach the agent first.
+      await tick()
+      let release!: () => void
+      const first = new Promise<undefined>((r) => (release = () => r(undefined)))
+      b.agent.setSharedReplyActive.mockImplementationOnce(() => first)
+      a.stream.push({ type: 'agent_speaking_start' })
+      await tick()
+      a.stream.push({ type: 'agent_speaking_end' })
+      await tick()
+      // setup()'s setTtsSource('A') issued one `false`; of start/end only `true` has reached the
+      // agent: `false` waits behind it, so it can never land first.
+      const callsAfterSetup = b.agent.setSharedReplyActive.mock.calls.length
+      expect(callsAfterSetup).toBe(2)
+      expect(b.agent.setSharedReplyActive.mock.calls.at(-1)).toEqual([true])
+      release()
+      await tick()
+      expect(b.agent.setSharedReplyActive.mock.calls.length).toBe(callsAfterSetup + 1)
+      expect(b.agent.setSharedReplyActive.mock.calls.at(-1)).toEqual([false])
+      for (const p of [a, b, c]) p.unwire()
     })
 
     it("the speaker's own user barge is still forwarded once; flags clear on hand-over", async () => {

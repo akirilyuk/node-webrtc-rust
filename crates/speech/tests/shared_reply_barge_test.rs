@@ -137,6 +137,11 @@ fn listener_config(stt_gated: bool, min_tokens: u32) -> VoiceAgentConfig {
 /// A listener agent that never speaks itself. `shared` sets the shared-reply flag before the
 /// user talks; returns the number of `barge_in` events after two separate loud bursts.
 async fn listener_barges(config: VoiceAgentConfig, shared: bool) -> usize {
+    listener_barges_after(config, shared, Duration::ZERO).await
+}
+
+/// Like [`listener_barges`], but the user starts talking `delay` after the flag is set.
+async fn listener_barges_after(config: VoiceAgentConfig, shared: bool, delay: Duration) -> usize {
     let mut registry = VendorRegistry::new();
     registry.register_stt(SttVendor::Mock, Arc::new(PartialOnPollFactory));
     registry.register_tts(TtsVendor::Mock, Arc::new(MockFactory));
@@ -153,6 +158,7 @@ async fn listener_barges(config: VoiceAgentConfig, shared: bool) -> usize {
     agent.attach(Arc::new(|| Ok(None)), writer).await.unwrap();
     agent.start(None).await.unwrap();
     agent.set_shared_reply_active(shared).await;
+    sleep(delay).await;
 
     let loud = loud_stereo_frame();
     let silent = vec![0u8; loud.len()];
@@ -201,4 +207,24 @@ async fn shared_reply_stt_gated_barge_keeps_the_token_rule() {
     assert_eq!(listener_barges(listener_config(true, 2), true).await, 1);
     assert_eq!(listener_barges(listener_config(true, 3), true).await, 0);
     assert_eq!(listener_barges(listener_config(true, 2), false).await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn shared_reply_playback_guard_holds_early_vad_barge() {
+    let guarded = || {
+        let mut config = listener_config(false, 1);
+        config.vad.barge_in.agent_playback_guard_ms = 600;
+        config
+    };
+    // Bursts start right after the flag is set (both bursts end inside the 600 ms guard).
+    assert_eq!(
+        listener_barges_after(guarded(), true, Duration::ZERO).await,
+        0,
+        "a burst within the playback guard of the shared reply must not barge"
+    );
+    assert_eq!(
+        listener_barges_after(guarded(), true, Duration::from_millis(800)).await,
+        1,
+        "the same burst after the guard barges once"
+    );
 }

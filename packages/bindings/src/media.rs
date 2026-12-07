@@ -4,12 +4,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use napi::bindgen_prelude::*;
-use napi::threadsafe_function::{ErrorStrategy, ThreadsafeFunction, ThreadsafeFunctionCallMode};
+use napi::threadsafe_function::{
+    ErrorStrategy, ThreadSafeCallContext, ThreadsafeFunction, ThreadsafeFunctionCallMode,
+};
 use napi::JsFunction;
 use napi::JsUnknown;
 use napi_derive::napi;
 use node_webrtc_rust_core::{
-    debug_call, LocalAudioTrack, MediaStreamTrack, RemoteTrack, TrackKind,
+    debug_call, DtmfOptions, LocalAudioTrack, MediaStreamTrack, RemoteTrack, TrackKind,
 };
 
 use crate::config::to_js_unknown;
@@ -30,7 +32,12 @@ pub struct JsMediaStreamTrack {
     remote: Option<RemoteTrack>,
     /// Optional JS listener notified with every PCM chunk read from this remote track.
     read_tee: Arc<Mutex<Option<WriteSampleTee>>>,
+    /// Forwarder task for the DTMF listener (aborted when the listener is replaced).
+    dtmf_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 }
+
+/// JS callback receiving one DTMF digit (`0-9*#A-D`) per received tone.
+type DtmfListener = ThreadsafeFunction<String, ErrorStrategy::Fatal>;
 
 impl JsMediaStreamTrack {
     pub(crate) fn from_remote(track: RemoteTrack) -> Self {
@@ -41,6 +48,7 @@ impl JsMediaStreamTrack {
             enabled: true,
             remote: Some(track),
             read_tee: Arc::new(Mutex::new(None)),
+            dtmf_task: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -115,6 +123,47 @@ impl JsMediaStreamTrack {
             Some(cb) => Some(create_tee(cb)?),
             None => None,
         };
+        Ok(())
+    }
+
+    /// Registers a listener called with one digit string (`0-9*#A-D`) per RFC 4733 tone
+    /// received on this remote track. Digits are detected while the track is being read
+    /// (JS `readSample` or the native inbound loop). Pass `null` to clear.
+    #[napi]
+    pub fn set_dtmf_listener(&self, _env: Env, callback: Option<JsFunction>) -> Result<()> {
+        let remote = self
+            .remote
+            .as_ref()
+            .ok_or_else(|| Error::from_reason("setDtmfListener requires a remote track"))?;
+        let mut slot = self
+            .dtmf_task
+            .lock()
+            .map_err(|e| Error::from_reason(format!("dtmf_task lock: {e}")))?;
+        if let Some(old) = slot.take() {
+            old.abort();
+        }
+        let Some(cb) = callback else {
+            return Ok(());
+        };
+        let listener: DtmfListener = cb.create_threadsafe_function(
+            0,
+            |ctx: ThreadSafeCallContext<String>| -> Result<Vec<JsUnknown>> {
+                let digit = ctx.env.create_string(&ctx.value)?;
+                Ok(vec![to_js_unknown(&ctx.env, digit)?])
+            },
+        )?;
+        let mut rx = remote.subscribe_dtmf();
+        *slot = Some(napi::bindgen_prelude::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(d) => {
+                        listener.call(d.digit.to_string(), ThreadsafeFunctionCallMode::NonBlocking);
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                }
+            }
+        }));
         Ok(())
     }
 }
@@ -249,6 +298,28 @@ impl JsLocalAudioTrack {
         self.inner
             .write_sample(bytes, Duration::from_millis(duration_ms as u64))
             .await
+            .map_err(|e| napi::Error::from_reason(e.to_string()))
+    }
+
+    /// Sends DTMF digits (`0-9*#A-D`, `,` = 500 ms pause, at most 32) as RFC 4733 events.
+    /// Resolves to `sent`, `invalid_digits`, or `unsupported` (no telephone-event/8000
+    /// negotiated, or the audio codec is not G.711). Audio written meanwhile is dropped.
+    #[napi]
+    pub async fn send_dtmf(
+        &self,
+        digits: String,
+        duration_ms: Option<u32>,
+        gap_ms: Option<u32>,
+    ) -> Result<String> {
+        let defaults = DtmfOptions::default();
+        let options = DtmfOptions {
+            duration_ms: duration_ms.unwrap_or(defaults.duration_ms),
+            gap_ms: gap_ms.unwrap_or(defaults.gap_ms),
+        };
+        self.inner
+            .send_dtmf(&digits, options)
+            .await
+            .map(|r| r.as_str().to_owned())
             .map_err(|e| napi::Error::from_reason(e.to_string()))
     }
 }

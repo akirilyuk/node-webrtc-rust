@@ -1,7 +1,7 @@
-//! Concealment of a declared-lost run of packets with Opus PLC / in-band FEC.
+//! Concealment of a declared-lost run of packets with codec PLC (Opus PLC / in-band FEC; G.711 repeat-and-fade).
 
 use super::stats::InboundAudioStageStats;
-use node_webrtc_rust_mixer::{Frame, OpusDecoder};
+use node_webrtc_rust_mixer::{Frame, PayloadDecoder};
 
 /// At most this many lost packets are concealed per gap (100 ms at 20 ms packets).
 pub const MAX_CONCEALED_PACKETS: u64 = 5;
@@ -14,7 +14,7 @@ pub const MAX_CONCEALED_PACKETS: u64 = 5;
 /// audio and are counted in `lost_not_concealed`. A decoder error makes that packet
 /// contribute no audio (counted in `undecodable`).
 pub fn conceal_lost(
-    decoder: &mut OpusDecoder,
+    decoder: &mut PayloadDecoder,
     count: u64,
     next: Option<&[u8]>,
     stats: &InboundAudioStageStats,
@@ -55,10 +55,11 @@ pub fn conceal_lost(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use node_webrtc_rust_mixer::AudioCodec;
 
     #[test]
     fn ten_lost_conceals_five_and_counts_the_rest() {
-        let mut dec = OpusDecoder::new().unwrap();
+        let mut dec = PayloadDecoder::new(AudioCodec::Opus).unwrap();
         let stats = InboundAudioStageStats::default();
         let frames = conceal_lost(&mut dec, 10, None, &stats);
         let s = stats.snapshot();
@@ -72,7 +73,7 @@ mod tests {
 
     #[test]
     fn short_gap_uses_fec_for_the_last_packet() {
-        let mut dec = OpusDecoder::new().unwrap();
+        let mut dec = PayloadDecoder::new(AudioCodec::Opus).unwrap();
         let stats = InboundAudioStageStats::default();
         // A silence-ish valid TOC-only packet is not guaranteed; use a decoder error path:
         // an undecodable `next` must not panic and must be counted.

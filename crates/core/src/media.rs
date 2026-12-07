@@ -10,6 +10,7 @@ use webrtc::track::track_local::TrackLocal;
 use webrtc::track::track_remote::TrackRemote;
 
 use crate::debug_call;
+use crate::dtmf::{DtmfDigit, DtmfOptions, DtmfSendResult};
 use crate::error::CoreError;
 use crate::inbound_audio::stage::read_raw_rtp;
 use crate::inbound_audio::{
@@ -122,6 +123,16 @@ impl LocalAudioTrack {
             .await
     }
 
+    /// Sends DTMF digits (`0-9*#A-D`, `,` = 500 ms pause, at most 32) as RFC 4733 events on
+    /// this track's SSRC and sequence space. Audio written meanwhile is dropped.
+    pub async fn send_dtmf(
+        &self,
+        digits: &str,
+        options: DtmfOptions,
+    ) -> Result<DtmfSendResult, CoreError> {
+        self.inner.send_dtmf(digits, options).await
+    }
+
     /// Negotiated audio format after the track is bound to a peer connection.
     pub async fn negotiated_format(&self) -> Option<NegotiatedAudioFormat> {
         self.inner.negotiated_format().await
@@ -192,10 +203,17 @@ pub struct RemoteTrack {
 }
 
 impl RemoteTrack {
-    pub(crate) fn from_inner(inner: Arc<TrackRemote>) -> Self {
+    pub(crate) fn from_inner(
+        inner: Arc<TrackRemote>,
+        receiver: Option<Arc<webrtc::rtp_transceiver::rtp_receiver::RTCRtpReceiver>>,
+    ) -> Self {
         let track_id = inner.id();
         Self {
-            stage: Arc::new(InboundStage::new(Arc::clone(&inner), track_id.clone())),
+            stage: Arc::new(InboundStage::new(
+                Arc::clone(&inner),
+                receiver,
+                track_id.clone(),
+            )),
             track_id,
             stream_id: inner.stream_id(),
             inner,
@@ -235,6 +253,13 @@ impl RemoteTrack {
     /// Counters of this track's inbound audio stage (reorder, loss, concealment).
     pub fn inbound_stats(&self) -> InboundAudioStatsSnapshot {
         self.stage.snapshot()
+    }
+
+    /// Subscribes to RFC 4733 digits received on this track (one per tone). Digits are
+    /// detected while the track is being read ([`Self::read_sample`]); a subscriber only sees
+    /// digits that arrive after it subscribed.
+    pub fn subscribe_dtmf(&self) -> tokio::sync::broadcast::Receiver<DtmfDigit> {
+        self.stage.subscribe_dtmf()
     }
 
     /// Shared counters of the inbound stage (for the peer connection's stats registry).

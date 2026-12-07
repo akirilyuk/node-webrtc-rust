@@ -72,9 +72,23 @@ export interface AutoNegotiateOptions {
 /** Which remote input {@link AutoNegotiateOptions.onError} reports on. */
 export type AutoNegotiateErrorContext = 'peer-joined' | 'offer' | 'answer' | 'ice-candidate'
 
+/**
+ * Kind of participant behind a `join`. Only `"browser"` and `"phone"` exist; any other value on the
+ * wire is treated as absent.
+ */
+export type ParticipantKind = 'browser' | 'phone'
+
+/** Payload of the {@link SignalingServer} `join` event. */
+export type JoinEvent = {
+  room: string
+  peerId: string
+  /** `"browser"` unless the join frame carried a valid `participantKind`. */
+  participantKind: ParticipantKind
+}
+
 /** Wire protocol messages exchanged over the signaling WebSocket. */
 export type SignalingMessage =
-  | { type: 'join'; room: string; peerId: string }
+  | { type: 'join'; room: string; peerId: string; participantKind?: ParticipantKind }
   | {
       type: 'offer'
       room: string

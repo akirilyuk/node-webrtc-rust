@@ -45,14 +45,15 @@ function lastPage(ogg: Buffer): { headerType: number; granule: bigint } {
   return { headerType, granule }
 }
 
-function errorOf(fn: () => unknown): EncodeOggOpusError {
-  try {
-    fn()
-  } catch (error) {
-    expect(error).toBeInstanceOf(EncodeOggOpusError)
-    return error as EncodeOggOpusError
-  }
-  throw new Error('expected encodeOggOpus to throw')
+async function errorOf(promise: Promise<unknown>): Promise<EncodeOggOpusError> {
+  const error = await promise.then(
+    () => {
+      throw new Error('expected a rejection')
+    },
+    (e: unknown) => e,
+  )
+  expect(error).toBeInstanceOf(EncodeOggOpusError)
+  return error as EncodeOggOpusError
 }
 
 function hasFfprobe(): boolean {
@@ -65,8 +66,8 @@ function hasFfprobe(): boolean {
 }
 
 describe('encodeOggOpus', () => {
-  test('1 s of 24 kHz mono Int16Array → mono Ogg/Opus with exact duration', () => {
-    const ogg = encodeOggOpus(sineMono(24000, 1), 24000)
+  test('1 s of 24 kHz mono Int16Array → mono Ogg/Opus with exact duration', async () => {
+    const ogg = await encodeOggOpus(sineMono(24000, 1), 24000)
     const head = opusHead(ogg)
     expect(head.channels).toBe(1)
     expect(head.inputRate).toBe(24000)
@@ -78,7 +79,7 @@ describe('encodeOggOpus', () => {
     expect(ogg.length).toBeLessThan(5000)
   })
 
-  test('Buffer input and stereo option give a two-channel head', () => {
+  test('Buffer input and stereo option give a two-channel head', async () => {
     const mono = sineMono(48000, 0.1)
     const stereo = new Int16Array(mono.length * 2)
     mono.forEach((s, i) => {
@@ -86,38 +87,38 @@ describe('encodeOggOpus', () => {
       stereo[2 * i + 1] = s
     })
     const pcm = Buffer.from(stereo.buffer)
-    const head = opusHead(encodeOggOpus(pcm, 48000, { channels: 2, bitrateBps: 64000 }))
+    const head = opusHead(await encodeOggOpus(pcm, 48000, { channels: 2, bitrateBps: 64000 }))
     expect(head.channels).toBe(2)
     expect(head.inputRate).toBe(48000)
   })
 
-  test('input validation errors are typed', () => {
-    expect(errorOf(() => encodeOggOpus(Buffer.alloc(0), 24000)).code).toBe('empty_pcm')
-    expect(errorOf(() => encodeOggOpus(Buffer.alloc(3), 24000)).code).toBe('invalid_pcm_length')
-    expect(errorOf(() => encodeOggOpus(Buffer.alloc(4), 44100)).code).toBe(
+  test('input validation errors are typed', async () => {
+    expect((await errorOf(encodeOggOpus(Buffer.alloc(0), 24000))).code).toBe('empty_pcm')
+    expect((await errorOf(encodeOggOpus(Buffer.alloc(3), 24000))).code).toBe('invalid_pcm_length')
+    expect((await errorOf(encodeOggOpus(Buffer.alloc(4), 44100))).code).toBe(
       'unsupported_sample_rate',
     )
-    expect(errorOf(() => encodeOggOpus(Buffer.alloc(4), 24000, { bitrateBps: 1000 })).code).toBe(
+    expect((await errorOf(encodeOggOpus(Buffer.alloc(4), 24000, { bitrateBps: 1000 }))).code).toBe(
       'invalid_bitrate',
     )
-    expect(errorOf(() => encodeOggOpus(Buffer.alloc(4), 24000, { channels: 3 as 1 })).code).toBe(
+    expect((await errorOf(encodeOggOpus(Buffer.alloc(4), 24000, { channels: 3 as 1 }))).code).toBe(
       'unsupported_channels',
     )
-    expect(errorOf(() => encodeOggOpus(Buffer.alloc(4), 24000, { frameMs: 40 as 20 })).code).toBe(
+    expect((await errorOf(encodeOggOpus(Buffer.alloc(4), 24000, { frameMs: 40 as 20 }))).code).toBe(
       'unsupported_frame_ms',
     )
   })
 
-  test('more than 10 minutes is rejected with too_long', () => {
+  test('more than 10 minutes is rejected with too_long', async () => {
     const pcm = Buffer.alloc((8000 * 600 + 1) * 2)
-    expect(errorOf(() => encodeOggOpus(pcm, 8000)).code).toBe('too_long')
+    expect((await errorOf(encodeOggOpus(pcm, 8000))).code).toBe('too_long')
   })
 
-  test.skipIf(!hasFfprobe())('ffprobe reads a mono opus stream', () => {
+  test.skipIf(!hasFfprobe())('ffprobe reads a mono opus stream', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'nwr-ogg-opus-'))
     try {
       const file = join(dir, 'voice.ogg')
-      writeFileSync(file, encodeOggOpus(sineMono(24000, 1), 24000))
+      writeFileSync(file, await encodeOggOpus(sineMono(24000, 1), 24000))
       const out = execFileSync(
         'ffprobe',
         ['-v', 'error', '-show_entries', 'stream=codec_name,channels', '-of', 'default=nw=1', file],

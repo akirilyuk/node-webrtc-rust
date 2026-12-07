@@ -192,12 +192,29 @@ pub fn encode_ogg_opus(
         .min(u64::from(u16::MAX)) as u16;
     let total_granule = frames * u64::from(GRANULE_RATE / sample_rate);
 
+    // RFC 7845: granules count every decoded sample including pre-skip, so the stream must
+    // hold preskip + input samples. Flush the encoder lookahead with silence frames.
+    let end_granule = u64::from(preskip) + total_granule;
+    let needed = end_granule.div_ceil(u64::from(GRANULE_RATE * OGG_OPUS_FRAME_MS / 1000)) as usize;
+    frame.fill(0);
+    while packets.len() < needed {
+        let len = encoder
+            .encode(&frame, &mut buf)
+            .map_err(|e| OggOpusEncodeError::Encode(e.to_string()))?;
+        if len == 0 {
+            return Err(OggOpusEncodeError::Encode(
+                "encoder produced an empty packet".into(),
+            ));
+        }
+        packets.push(buf[..len].to_vec());
+    }
+
     mux(
         &packets,
         opts.channels as u8,
         preskip,
         sample_rate,
-        total_granule,
+        end_granule,
     )
 }
 
@@ -210,7 +227,7 @@ fn mux(
     channels: u8,
     preskip: u16,
     input_sample_rate: u32,
-    total_granule: u64,
+    end_granule: u64,
 ) -> Result<Vec<u8>, OggOpusEncodeError> {
     let mut out = Vec::new();
     let mut writer = PacketWriter::new(&mut out);
@@ -239,9 +256,8 @@ fn mux(
     for (idx, packet) in packets.iter().enumerate() {
         page_packets += 1;
         page_segments += lacing_segments(packet.len());
-        // The last page's granule is the exact input length, which trims the padded tail.
-        let granule =
-            u64::from(preskip) + ((idx as u64 + 1) * granule_per_packet).min(total_granule);
+        // Granules include pre-skip (RFC 7845); the last page's granule trims the padded tail.
+        let granule = ((idx as u64 + 1) * granule_per_packet).min(end_granule);
         let end_info = match packets.get(idx + 1) {
             None => PacketWriteEndInfo::EndStream,
             Some(next)
@@ -714,6 +730,83 @@ mod decode_tests {
         assert_eq!(
             decode_ogg_opus(&joined, 16_000, 1).unwrap_err().code(),
             "too_long"
+        );
+    }
+
+    /// Granule position of every page carrying audio, in stream order.
+    fn audio_page_granules(ogg: &[u8]) -> (Vec<u64>, usize, u16) {
+        let mut reader = ogg::PacketReader::new(std::io::Cursor::new(ogg));
+        let head = reader.read_packet_expected().unwrap().data;
+        let preskip = u16::from_le_bytes([head[10], head[11]]);
+        reader.read_packet_expected().unwrap();
+        let mut granules = Vec::new();
+        let mut packets = 0usize;
+        while let Some(p) = reader.read_packet().unwrap() {
+            packets += 1;
+            if p.last_in_page() {
+                granules.push(p.absgp_page());
+            }
+        }
+        (granules, packets, preskip)
+    }
+
+    #[test]
+    fn granules_follow_rfc7845() {
+        let ogg = encode_ogg_opus(
+            &sine_mono(24_000, 2.0),
+            24_000,
+            OggOpusEncodeOptions::default(),
+        )
+        .unwrap();
+        let (granules, packets, preskip) = audio_page_granules(&ogg);
+        assert_eq!(
+            granules[0],
+            50 * 960,
+            "first audio page holds 50 packets, pre-skip included"
+        );
+        let last = *granules.last().unwrap();
+        assert_eq!(last, u64::from(preskip) + 96_000);
+        assert!(
+            packets as u64 * 960 >= last,
+            "stream holds every sample the granule claims"
+        );
+        assert_eq!(decode_ogg_opus(&ogg, 24_000, 1).unwrap().pcm.len(), 48_000);
+        assert_eq!(decode_ogg_opus(&ogg, 16_000, 1).unwrap().pcm.len(), 32_000);
+    }
+
+    #[test]
+    fn truncated_or_corrupt_input_never_panics() {
+        let ogg = encode_ogg_opus(
+            &sine_mono(24_000, 2.0),
+            24_000,
+            OggOpusEncodeOptions::default(),
+        )
+        .unwrap();
+        for cut in (0..ogg.len()).step_by(7) {
+            let result = std::panic::catch_unwind(|| decode_ogg_opus(&ogg[..cut], 16_000, 1));
+            assert!(
+                result.is_ok(),
+                "decode panicked on input cut at {cut} bytes"
+            );
+        }
+
+        // Page 3 is the first audio page: skip the OpusHead and OpusTags pages.
+        let page_len = |at: usize| {
+            let segments = ogg[at + 26] as usize;
+            27 + segments
+                + ogg[at + 27..at + 27 + segments]
+                    .iter()
+                    .map(|&b| b as usize)
+                    .sum::<usize>()
+        };
+        let audio_page = page_len(0) + page_len(page_len(0));
+        assert_eq!(&ogg[audio_page..audio_page + 4], b"OggS");
+        let body = audio_page + 27 + ogg[audio_page + 26] as usize;
+        let mut corrupt = ogg.clone();
+        corrupt[body + 5] ^= 0xFF;
+        assert_eq!(
+            decode_ogg_opus(&corrupt, 16_000, 1).unwrap_err().code(),
+            "decode_failed"
         );
     }
 }

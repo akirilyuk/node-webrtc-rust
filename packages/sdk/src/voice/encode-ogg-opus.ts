@@ -65,15 +65,15 @@ function pcmBytes(pcm: Int16Array | Buffer): Buffer {
  *
  * `sampleRate` is 8000, 12000, 16000, 24000 or 48000 (encoded natively, no resampling). The
  * OpusHead carries the channel count and the input rate. At most 10 minutes of audio.
- * Throws {@link EncodeOggOpusError}.
+ * Runs off the event loop. Rejects with {@link EncodeOggOpusError}.
  */
-export function encodeOggOpus(
+export async function encodeOggOpus(
   pcm: Int16Array | Buffer,
   sampleRate: number,
   opts: EncodeOggOpusOptions = {},
-): Buffer {
+): Promise<Buffer> {
   try {
-    return nativeEncodeOggOpus(
+    return await nativeEncodeOggOpus(
       pcmBytes(pcm),
       sampleRate,
       opts.channels,

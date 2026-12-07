@@ -71,11 +71,14 @@ function toInt16(bytes: Buffer): Int16Array {
  * Decodes an Ogg/Opus file (for example a received voice-note style message) to mono PCM.
  *
  * Stereo streams are downmixed to mono. The input is at most 16 MiB and 10 minutes of audio.
- * Throws {@link DecodeOggOpusError}.
+ * Runs off the event loop. Rejects with {@link DecodeOggOpusError}.
  */
-export function decodeOggOpus(ogg: Buffer, opts: DecodeOggOpusOptions = {}): OggOpusDecoded {
+export async function decodeOggOpus(
+  ogg: Buffer,
+  opts: DecodeOggOpusOptions = {},
+): Promise<OggOpusDecoded> {
   try {
-    const out = nativeDecodeOggOpus(ogg, opts.sampleRate, opts.channels)
+    const out = await nativeDecodeOggOpus(ogg, opts.sampleRate, opts.channels)
     return {
       pcm: toInt16(out.pcm),
       sampleRate: out.sampleRate,

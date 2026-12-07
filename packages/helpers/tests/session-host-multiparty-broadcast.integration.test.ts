@@ -389,5 +389,79 @@ describe.skipIf(!nativeAvailable())(
       expect(Math.abs(handed - baseline)).toBeLessThanOrEqual(Math.max(3, baseline * 0.2))
       expect(lost).toHaveLength(1)
     }, 120_000)
+
+    it('N4: B barges in during A-speaker TTS → TTS stops for A and B, one barge_in', async () => {
+      resetProcessVoiceSessionBudget()
+      server = new SignalingServer({ port: 0 })
+      await server.listen(0, '127.0.0.1')
+      const wsUrl = `ws://127.0.0.1:${server.port}`
+      hostSignaling = new SignalingClient({
+        url: wsUrl,
+        room: SESSION_ID,
+        peerId: VOICE_AGENT_SERVER_PEER_ID,
+      })
+      await hostSignaling.connect()
+      const barges: number[] = []
+      host = new VoiceAgentSessionHost(hostSignaling, defaultIceConfig.iceServers, {
+        voiceConfig: {
+          stt: { provider: 'mock' },
+          tts: { provider: 'mock' },
+          vad: {
+            bargeIn: {
+              enabled: true,
+              useVad: true,
+              flushTts: true,
+              requireSttPartial: false,
+              agentPlaybackGuardMs: 0,
+            },
+          },
+        } as never,
+        sessionMode: 'voice',
+        sessionBudget: new VoiceSessionBudget(4),
+        ttsBroadcast: true,
+        defaultMixGroupId: SESSION_ID,
+        voiceHandler: {
+          onSpeechEvent: (_ctx: unknown, event: { type: string }) => {
+            if (event.type === 'barge_in') barges.push(Date.now())
+          },
+        } as never,
+      }) as HostAccess
+
+      const a = await connectClient(wsUrl, PEER_A)
+      clients.push(a)
+      await waitUntil('A active', () => host!.isVoiceClientActive(PEER_A))
+      const b = await connectClient(wsUrl, PEER_B)
+      clients.push(b)
+      await waitUntil('B active', () => host!.isVoiceClientActive(PEER_B))
+      host.setTtsSource(PEER_A)
+      const rxA = createLiveInboundReader(a.agentAudio)
+      const rxB = createLiveInboundReader(b.agentAudio)
+      readers.push(rxA, rxB)
+
+      const heardA = collectTts(rxA, 10, 'A hears long reply')
+      const heardB = collectTts(rxB, 10, 'B hears long reply')
+      void host.sessions
+        .get(PEER_A)!
+        .agent!.sendTextToTTS('hello '.repeat(40).trim())
+        .catch(() => undefined)
+      await Promise.all([heardA, heardB])
+
+      // B talks: its agent (shared-reply flag set) barges in.
+      const talking = pumpMicTone(b.mic, 25)
+      await waitUntil('barge_in', () => barges.length >= 1, 5_000)
+      await Promise.all([
+        settleResidue(rxA, 'A after barge'),
+        settleResidue(rxB, 'B after barge'),
+        talking,
+      ])
+      const [afterA, afterB] = await Promise.all([
+        collect(rxA, 50, 'A after barge'),
+        collect(rxB, 50, 'B after barge'),
+      ])
+      assertToneAbsentStereo(afterA.left, afterA.right, MOCK_TTS_HZ, 'A: reply stopped')
+      assertToneAbsentStereo(afterB.left, afterB.right, MOCK_TTS_HZ, 'B: reply stopped')
+      // One interrupt event (B's); the speaker's flush adds none.
+      expect(barges).toHaveLength(1)
+    }, 120_000)
   },
 )

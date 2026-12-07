@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 
 import { ClientAudioMixer } from '../src/client-audio-mixer.js'
 import { PCM_FULL_FRAME_BYTES } from '../src/pcm.js'
+import { sessionMixGroupId } from '../src/session-pod.js'
 
 function nativeAvailable(): boolean {
   try {
@@ -101,5 +102,66 @@ describe.skipIf(!nativeAvailable())('default mix group (native pump)', () => {
     const expected = Array.from({ length: 20 }, (_, i) => 3_000 + i)
     expect(tags(a)).toEqual(expected)
     expect(tags(b)).toEqual(expected)
+  })
+
+  async function until(label: string, cond: () => boolean, timeoutMs = 5_000): Promise<void> {
+    const end = Date.now() + timeoutMs
+    while (Date.now() < end) {
+      if (cond()) return
+      await sleep(10)
+    }
+    throw new Error(`timed out waiting for ${label}`)
+  }
+
+  /** One pod-wide graph, one ttsBroadcast mixer per session (as SessionPod wires voice+data). */
+  function setupTwoSessions(grouped: boolean) {
+    const graph = new AudioMixGraph()
+    const sessions = [
+      { session: 's1', peer: 's1-A' },
+      { session: 's2', peer: 's2-B' },
+    ].map(({ session, peer }) => {
+      const mixer = new ClientAudioMixer({ graph, ttsBroadcast: true })
+      mixer.registerPeer(peer)
+      if (grouped) mixer.moveToGroup(peer, sessionMixGroupId('p', session))
+      const sidecar = new LocalAudioTrack(`agent-tts-${peer}`, 'voice-agent')
+      let tee: ((...args: unknown[]) => void) | null = null
+      const origSet = sidecar.setWriteSampleTee.bind(sidecar)
+      sidecar.setWriteSampleTee = (cb) => {
+        tee = cb as typeof tee
+        origSet(cb)
+      }
+      mixer.wireTtsSidecar(peer, sidecar)
+      const pcOut = new LocalAudioTrack(`pc-out-${peer}`, 'two-session-test')
+      const captured: Buffer[] = []
+      pcOut.setWriteSampleTee((data) => captured.push(Buffer.from(data)))
+      mixer.startMixPump(peer, pcOut)
+      mixer.setTtsSource(peer)
+      cleanups.push(() => {
+        mixer.unregisterPeer(peer)
+        pcOut.setWriteSampleTee(null)
+      })
+      return { drain: (pcm: Buffer) => tee?.(pcm, 20), captured }
+    })
+    return { graph, s1: sessions[0]!, s2: sessions[1]! }
+  }
+
+  it('two sessions on one pod graph: neither mic nor agent TTS crosses sessions', async () => {
+    const { graph, s1, s2 } = setupTwoSessions(true)
+    const tags = (c: Buffer[]) => c.map((f) => f.readInt16LE(0)).filter((v) => v !== 0)
+    const expected = Array.from({ length: 20 }, (_, i) => 4_000 + i)
+    for (const v of expected) s1.drain(constant(v))
+    await speakMic(graph, 's1-A', 25, 8_000)
+    // Live: s1-A's own listener heard its session's whole TTS reply.
+    await until('s1-A hears its TTS', () => tags(s1.captured).length >= expected.length)
+    expect(tags(s1.captured)).toEqual(expected)
+    expect(s2.captured.length).toBeGreaterThan(25)
+    expect(s2.captured.filter((f) => peak(f) > 0)).toHaveLength(0)
+  })
+
+  // Pinned: without groups a pod-wide graph is one shared room (documented voice+data design).
+  it("two sessions on one pod graph without a group: A's mic reaches B", async () => {
+    const { graph, s2 } = setupTwoSessions(false)
+    await speakMic(graph, 's1-A', 25, 8_000)
+    await until('s2-B hears s1-A', () => s2.captured.filter((f) => peak(f) > 1_000).length >= 10)
   })
 })

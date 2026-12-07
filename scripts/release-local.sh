@@ -48,7 +48,7 @@ check_dep_order() {
   sdk_deps=$(node -e "const p=require('$ROOT/packages/sdk/package.json'); console.log(Object.keys(p.dependencies||{}).join(' '))")
   sig_deps=$(node -e "const p=require('$ROOT/packages/signaling/package.json'); console.log(Object.keys(p.dependencies||{}).join(' '))")
 
-  if echo "$sig_deps" | grep -q "@node-webrtc-rust/sdk"; then
+  if grep -q "@node-webrtc-rust/sdk" <<<"$sig_deps"; then
     echo "ERROR: @node-webrtc-rust/signaling has a PRODUCTION dependency on sdk." >&2
     echo "This creates a hard circular dep (sdk also depends on signaling)." >&2
     echo "Move sdk to peerDependencies in signaling before publishing." >&2

@@ -43,7 +43,7 @@ export NPM_REGISTRY_VERIFY_CURL_BIN=false # offline: skip registry GET
 : >"$FAKE_NPM_LOG"
 export FAKE_NPM_VIEW=hit
 out="$(bash scripts/ci/publish-npm-if-needed.sh "$TMP/pkg" @node-webrtc-rust/helpers 0.8.1 --ignore-scripts)"
-echo "$out" | grep -q "skip @node-webrtc-rust/helpers@0.8.1" || fail "expected skip, got: $out"
+grep -q "skip @node-webrtc-rust/helpers@0.8.1" <<<"$out" || fail "expected skip, got: $out"
 if grep -q '^publish ' "$FAKE_NPM_LOG"; then
   fail "npm publish must not run when already on registry"
 fi
@@ -80,7 +80,7 @@ chmod +x "$TMP/npm"
 export FAKE_NPM_COUNT="$TMP/count"
 : >"$FAKE_NPM_COUNT"
 out="$(bash scripts/ci/publish-npm-if-needed.sh "$TMP/pkg/" @node-webrtc-rust/helpers 0.8.1 --ignore-scripts)"
-echo "$out" | grep -q "publishing @node-webrtc-rust/helpers@0.8.1" || fail "expected publish, got: $out"
+grep -q "publishing @node-webrtc-rust/helpers@0.8.1" <<<"$out" || fail "expected publish, got: $out"
 grep -q '^publish --access public --ignore-scripts' "$FAKE_NPM_LOG" || fail "expected npm publish --access public --ignore-scripts"
 
 # --- Deferred verify + ordering (fake registry with per-package visibility) ---------------

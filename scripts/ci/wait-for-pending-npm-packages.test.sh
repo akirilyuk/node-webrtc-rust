@@ -122,6 +122,6 @@ for pkg in bindings signaling sdk helpers; do
   printf '%s\n' "$step" | grep -- "\"@node-webrtc-rust/${pkg}\"" | grep -q 'NPM_PUBLISH_DEFER_VERIFY=1' \
     || fail "@node-webrtc-rust/${pkg} publish line must carry NPM_PUBLISH_DEFER_VERIFY=1"
 done
-printf '%s\n' "$step" | grep -q 'export NPM_PUBLISH_DEADLINE_EPOCH=' || fail "publish step must export NPM_PUBLISH_DEADLINE_EPOCH"
+grep -q 'export NPM_PUBLISH_DEADLINE_EPOCH=' <<<"$step" || fail "publish step must export NPM_PUBLISH_DEADLINE_EPOCH"
 
 echo "wait-for-pending-npm-packages.test.sh: all checks passed"

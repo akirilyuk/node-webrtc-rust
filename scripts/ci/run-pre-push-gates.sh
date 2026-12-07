@@ -29,43 +29,43 @@ NEED_SHERPA_TYPECHECK=false
 NEED_SHERPA_VITEST=false
 NEED_SHERPA_E2E=false
 
-if echo "$FILES" | grep -qE \
-  '^(packages/|examples/.*\.ts$|eslint\.config|tsconfig\.eslint|scripts/ci/|\.github/workflows/)'; then
+if grep -qE \
+  '^(packages/|examples/.*\.ts$|eslint\.config|tsconfig\.eslint|scripts/ci/|\.github/workflows/)' <<<"$FILES"; then
   NEED_LINT=true
 fi
 
-if echo "$FILES" | grep -qE '^packages/helpers/|^examples/voice-agent-local-sherpa-multi-client/'; then
+if grep -qE '^packages/helpers/|^examples/voice-agent-local-sherpa-multi-client/' <<<"$FILES"; then
   NEED_HELPERS=true
 fi
 
-if echo "$FILES" | grep -qE '^examples/voice-agent-local-sherpa/|^examples/voice-agent/|^examples/shared/'; then
+if grep -qE '^examples/voice-agent-local-sherpa/|^examples/voice-agent/|^examples/shared/' <<<"$FILES"; then
   NEED_SHERPA_TYPECHECK=true
   NEED_SHERPA_VITEST=true
   NEED_SHERPA_E2E=true
   NEED_LINT=true
 fi
 
-if echo "$FILES" | grep -qE '^crates/speech/'; then
+if grep -qE '^crates/speech/' <<<"$FILES"; then
   NEED_SHERPA_VITEST=true
   NEED_SHERPA_E2E=true
 fi
 
 # Rebuild workspace when sdk/signaling/helpers sources change — catches failures that
 # only show up on CI (fresh npm ci, no dist) if local stale dist would skip the build.
-if echo "$FILES" | grep -qE '^packages/(helpers|sdk|signaling)/'; then
+if grep -qE '^packages/(helpers|sdk|signaling)/' <<<"$FILES"; then
   NEED_TS_BUILD=true
   NEED_HELPERS=true
   NEED_SHERPA_TYPECHECK=true
   NEED_SHERPA_VITEST=true
 fi
 
-if echo "$FILES" | grep -qE '^package-lock\.json$'; then
+if grep -qE '^package-lock\.json$' <<<"$FILES"; then
   echo "==> validate package-lock optional bindings"
   bash "$ROOT/scripts/ci/validate-package-lock-optional-bindings.sh"
 fi
 
 if ! $NEED_LINT && ! $NEED_HELPERS && ! $NEED_TS_BUILD && ! $NEED_SHERPA_TYPECHECK && ! $NEED_SHERPA_VITEST && ! $NEED_SHERPA_E2E; then
-  if echo "$FILES" | grep -qE '^package-lock\.json$'; then
+  if grep -qE '^package-lock\.json$' <<<"$FILES"; then
     echo "==> Pre-push gates OK (package-lock validate only)"
     exit 0
   fi

@@ -8,6 +8,8 @@
 // such an exit 0 into exit 1:
 //   - exit 0 before onFinished                     -> 1, "[vitest] run ended before onFinished"
 //   - exit 0 with fewer finished files than queued -> 1, "[vitest] N of M test files finished"
+// No file list yet (--passWithNoTests with no match exits before onFinished) keeps 0.
+// A sharded run is not count-checked: onPathsCollected lists every file before sharding.
 // A non-zero exit from vitest itself is never changed, watch mode is skipped, and
 // a run whose --reporter flag replaces the config reporters never arms the hook
 // (vitest drops config reporters then), so it is not affected either.
@@ -20,6 +22,7 @@ export const RUN_GUARD_NOT_FINISHED = '[vitest] run ended before onFinished'
 export type RunGuardState = {
   armed: boolean
   watch: boolean
+  sharded?: boolean
   finished: boolean
   queued?: number
   completed?: number
@@ -31,8 +34,11 @@ export function runGuardVerdict(
   code: number,
 ): { code: number; reason?: string } {
   if (code !== 0 || !state.armed || state.watch) return { code }
-  if (!state.finished) return { code: 1, reason: RUN_GUARD_NOT_FINISHED }
+  if (!state.finished) {
+    return state.queued === undefined ? { code } : { code: 1, reason: RUN_GUARD_NOT_FINISHED }
+  }
   if (
+    !state.sharded &&
     state.queued !== undefined &&
     state.completed !== undefined &&
     state.completed < state.queued
@@ -75,10 +81,11 @@ function processState(): RunGuardState {
 }
 
 export class RunCompletionGuard implements Reporter {
-  onInit(ctx: { config: { watch: boolean } }): void {
+  onInit(ctx: { config: { watch: boolean; shard?: unknown } }): void {
     const state = processState()
     state.armed = true
     state.watch = Boolean(ctx.config.watch)
+    state.sharded = Boolean((ctx.config as { shard?: unknown }).shard)
     state.finished = false
     state.queued = undefined
     state.completed = undefined
@@ -95,11 +102,15 @@ export class RunCompletionGuard implements Reporter {
   }
 }
 
-// Config helper: keeps the configured reporters (or vitest's 'default') and adds the guard.
+// Config helper: keeps the configured reporters (or vitest's defaults: 'default', plus
+// 'github-actions' under GitHub Actions) and adds the guard.
 export function withRunGuard<T extends { reporters?: unknown }>(
   test: T,
 ): T & { reporters: unknown[] } {
-  const configured = test.reporters === undefined ? ['default'] : test.reporters
+  const configured =
+    test.reporters === undefined
+      ? ['default', ...(process.env.GITHUB_ACTIONS === 'true' ? ['github-actions'] : [])]
+      : test.reporters
   const reporters = Array.isArray(configured) ? [...configured] : [configured]
   return { ...test, reporters: [...reporters, new RunCompletionGuard()] }
 }

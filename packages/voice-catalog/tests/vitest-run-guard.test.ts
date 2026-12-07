@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   finishedFileCount,
   RUN_GUARD_NOT_FINISHED,
@@ -45,6 +45,15 @@ describe('runGuardVerdict', () => {
     expect(runGuardVerdict({ ...armed, armed: false, finished: false }, 0)).toEqual({ code: 0 })
   })
 
+  it('keeps exit 0 when no files were collected (passWithNoTests)', () => {
+    expect(runGuardVerdict({ armed: true, watch: false, finished: false }, 0)).toEqual({ code: 0 })
+  })
+
+  it('a sharded run is not count-checked', () => {
+    expect(runGuardVerdict({ ...armed, sharded: true, completed: 6 }, 0)).toEqual({ code: 0 })
+    expect(runGuardVerdict({ ...armed, sharded: true, finished: false }, 0).code).toBe(1)
+  })
+
   it('keeps exit 0 when the queued count is unknown', () => {
     expect(runGuardVerdict({ ...armed, queued: undefined, completed: 0 }, 0)).toEqual({ code: 0 })
   })
@@ -63,10 +72,23 @@ describe('finishedFileCount', () => {
 })
 
 describe('withRunGuard', () => {
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
   it("adds the guard after vitest's default reporter", () => {
+    vi.stubEnv('GITHUB_ACTIONS', '')
     const { reporters } = withRunGuard({ testTimeout: 1 })
     expect(reporters[0]).toBe('default')
     expect(reporters[1]).toBeInstanceOf(RunCompletionGuard)
+  })
+
+  it('adds github-actions under GitHub Actions', () => {
+    vi.stubEnv('GITHUB_ACTIONS', 'true')
+    const { reporters } = withRunGuard({ testTimeout: 1 })
+    expect(reporters.slice(0, 2)).toEqual(['default', 'github-actions'])
+    expect(reporters[2]).toBeInstanceOf(RunCompletionGuard)
+    expect(reporters).toHaveLength(3)
   })
 
   it('keeps configured reporters', () => {
@@ -101,6 +123,12 @@ describe('run guard exit hook (child process)', () => {
     const r = runGuardedProcess("g.onPathsCollected(['a'])")
     expect(r.stderr).toContain(RUN_GUARD_NOT_FINISHED)
     expect(r.status).toBe(1)
+  })
+
+  it('onInit only, then process.exit(0) keeps exit 0', () => {
+    const r = runGuardedProcess('process.exit(0)')
+    expect(r.stderr).not.toContain('[vitest]')
+    expect(r.status).toBe(0)
   })
 
   it('a finished run keeps exit 0', () => {

@@ -218,6 +218,27 @@ export interface JsRtcRtpTransceiverInit {
   direction?: string
 }
 /**
+ * Encodes interleaved s16le PCM to an Ogg/Opus file, off the event loop. `channels` defaults
+ * to 1, `bitrateBps` to 24000, `frameMs` to 20 (the only supported value). `sampleRate` is
+ * 8000, 12000, 16000, 24000 or 48000; at most 10 minutes of audio. Rejects with
+ * `<code>: <message>`.
+ */
+export declare function encodeOggOpus(pcm: Buffer, sampleRate: number, channels?: number | undefined | null, bitrateBps?: number | undefined | null, frameMs?: number | undefined | null): Promise<Buffer>
+/** Mono PCM decoded by {@link decodeOggOpus}. */
+export interface JsOggOpusDecoded {
+  /** Mono s16le samples. */
+  pcm: Buffer
+  sampleRate: number
+  channels: number
+  durationMs: number
+}
+/**
+ * Decodes an Ogg/Opus file (mono or stereo) to mono s16le PCM at `sampleRate` (16000 default,
+ * 24000 or 48000), off the event loop. `channels` must be 1. Input is at most 16 MiB and
+ * 10 minutes of audio. Rejects with `<code>: <message>`.
+ */
+export declare function decodeOggOpus(ogg: Buffer, sampleRate?: number | undefined | null, channels?: number | undefined | null): Promise<JsOggOpusDecoded>
+/**
  * Load the shared spoken-language-ID model (Sherpa Whisper tiny) into the process-wide pool.
  *
  * Resolves once the model is resident. Idempotent: every `VoiceAgent` with the same

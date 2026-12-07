@@ -20,6 +20,14 @@ export { ttsEngineText } from './tts-engine-text.js'
 export type { TtsEngineText } from './tts-engine-text.js'
 export { synthesizeTts, SynthesizeTtsError } from './synthesize-tts.js'
 export type { SynthesizeTtsErrorCode, TtsSynthesis } from './synthesize-tts.js'
+export { encodeOggOpus, EncodeOggOpusError } from './encode-ogg-opus.js'
+export type { EncodeOggOpusErrorCode, EncodeOggOpusOptions } from './encode-ogg-opus.js'
+export { decodeOggOpus, DecodeOggOpusError } from './decode-ogg-opus.js'
+export type {
+  DecodeOggOpusErrorCode,
+  DecodeOggOpusOptions,
+  OggOpusDecoded,
+} from './decode-ogg-opus.js'
 
 /** Stable event name constants for tests and harnesses. */
 export { SPEECH_EVENT_TYPE } from './types.js'

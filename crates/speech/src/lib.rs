@@ -53,6 +53,7 @@ pub mod config;
 pub mod error;
 pub mod events;
 pub mod inbound_pump;
+pub mod ogg_opus;
 #[cfg(any(feature = "silero-vad", feature = "ort-shared-backend"))]
 pub mod ort_backend;
 pub mod otel;
@@ -90,6 +91,12 @@ pub use config::{
 pub use error::{SpeechError, SpeechResult};
 pub use events::{SpeechEvent, SpeechEventBus, SpeechEventKind};
 pub use node_webrtc_rust_denoise::Stereo48kRnnoise;
+pub use ogg_opus::{
+    decode_ogg_opus, encode_ogg_opus, OggOpusDecodeError, OggOpusDecoded, OggOpusEncodeError,
+    OggOpusEncodeOptions, OGG_OPUS_DEFAULT_BITRATE_BPS, OGG_OPUS_DEFAULT_CHANNELS,
+    OGG_OPUS_DEFAULT_DECODE_RATE, OGG_OPUS_FRAME_MS, OGG_OPUS_MAX_DURATION_SECS,
+    OGG_OPUS_MAX_INPUT_BYTES,
+};
 pub use pcm::{pcm_rms_i16, stereo_48k_to_mono_16k};
 pub use pipeline::{
     tts_stream_chunks_enabled, FinalizeMode, LanguageIdProvider, LanguageIdResult, SpeakerEmbedder,

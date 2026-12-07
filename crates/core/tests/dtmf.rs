@@ -90,6 +90,15 @@ async fn build_peer(codecs: Vec<RTCRtpCodecParameters>, defaults: bool) -> Arc<R
     for c in codecs {
         engine.register_codec(c, RTPCodecType::Audio).unwrap();
     }
+    engine
+        .register_header_extension(
+            webrtc::rtp_transceiver::rtp_codec::RTCRtpHeaderExtensionCapability {
+                uri: webrtc::sdp::extmap::SDES_MID_URI.to_owned(),
+            },
+            RTPCodecType::Audio,
+            None,
+        )
+        .unwrap();
     let registry = register_default_interceptors(Registry::new(), &mut engine).unwrap();
     let mut setting = SettingEngine::default();
     setting.set_include_loopback_candidate(true);
@@ -114,6 +123,8 @@ struct Received {
     timestamp: u32,
     ssrc: u32,
     payload: Bytes,
+    /// Header extensions as (id, value).
+    mid: Option<(u8, Bytes)>,
 }
 
 /// Sender side under test: the nwr offerer with a `LocalAudioTrack` against a webrtc-rs peer
@@ -144,6 +155,11 @@ async fn connect_sender(
                         timestamp: packet.header.timestamp,
                         ssrc: packet.header.ssrc,
                         payload: packet.payload.clone(),
+                        mid: packet
+                            .header
+                            .extensions
+                            .first()
+                            .map(|e| (e.id, e.payload.clone())),
                     });
                 }
             })
@@ -284,6 +300,26 @@ async fn send_dtmf_produces_rfc4733_packets_in_the_audio_sequence_space() {
         );
         assert!(g[0].marker);
         assert!(g.iter().all(|p| p.payload.len() == 4));
+    }
+    for g in &groups {
+        for pair in g[4..].windows(2) {
+            let step = pair[1].at.duration_since(pair[0].at);
+            assert!(
+                step >= Duration::from_millis(15),
+                "end packets back to back: {step:?}"
+            );
+        }
+    }
+    // Every packet on the SSRC carries the same SDES MID extension (id and value).
+    let mid_of = |p: &Received| p.mid.clone();
+    let audio_mid = mid_of(audio_pkts[0]);
+    assert!(audio_mid.is_some(), "audio packets carry no MID extension");
+    for e in &events {
+        assert_eq!(
+            mid_of(e),
+            audio_mid,
+            "telephone-event MID differs from audio"
+        );
     }
     // A >= 500 ms pause between "2" and "#".
     let gap = groups[2][0].at.duration_since(groups[1].last().unwrap().at);
@@ -563,6 +599,40 @@ async fn received_digits_are_reported_once_per_tone_and_cause_no_loss() {
         "telephone-event is not foreign"
     );
     reader.abort();
+    local.close().await.unwrap();
+    let _ = remote.close().await;
+}
+
+#[tokio::test]
+async fn cancelled_send_dtmf_resumes_audio() {
+    let (local, track, received, remote) =
+        connect_sender(vec![pcmu_params(), telephone_event_params()], false).await;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let audio = spawn_audio(track.clone(), Arc::clone(&stop));
+    wait_for_media(&received).await;
+    let timed_out = timeout(
+        Duration::from_millis(50),
+        track.send_dtmf("1234", DtmfOptions::default()),
+    )
+    .await;
+    assert!(timed_out.is_err(), "send finished inside 50 ms");
+    let cancelled_at = Instant::now();
+    sleep(Duration::from_millis(200)).await;
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    audio.await.unwrap();
+    let resumed = received.lock().unwrap().iter().any(|p| {
+        p.payload_type == PCMU_PT
+            && p.at > cancelled_at
+            && p.at < cancelled_at + Duration::from_millis(200)
+    });
+    assert!(resumed, "audio did not resume after the cancelled send");
+    // The gate is free again: a new send is not blocked.
+    let again = timeout(
+        Duration::from_secs(3),
+        track.send_dtmf("1", DtmfOptions::default()),
+    )
+    .await;
+    assert_eq!(again.unwrap().unwrap(), DtmfSendResult::Sent);
     local.close().await.unwrap();
     let _ = remote.close().await;
 }

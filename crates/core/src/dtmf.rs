@@ -90,8 +90,12 @@ pub fn event_for_digit(digit: char) -> Option<u8> {
 /// timestamp, so a lost end packet does not lose the digit and repeats never duplicate it.
 #[derive(Debug, Default)]
 pub struct DtmfReceiver {
-    last_timestamp: Option<u32>,
+    /// Timestamps of the most recent tones; a late packet of an earlier tone is not new.
+    recent: std::collections::VecDeque<u32>,
 }
+
+/// Tones remembered for dedupe.
+const DTMF_RECENT_TONES: usize = 8;
 
 impl DtmfReceiver {
     pub fn new() -> Self {
@@ -102,10 +106,13 @@ impl DtmfReceiver {
     pub fn on_packet(&mut self, rtp_timestamp: u32, payload: &[u8]) -> Option<DtmfDigit> {
         let parsed = DtmfPayload::parse(payload)?;
         let digit = digit_for_event(parsed.event)?;
-        if self.last_timestamp == Some(rtp_timestamp) {
+        if self.recent.contains(&rtp_timestamp) {
             return None;
         }
-        self.last_timestamp = Some(rtp_timestamp);
+        if self.recent.len() == DTMF_RECENT_TONES {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(rtp_timestamp);
         Some(DtmfDigit {
             digit,
             rtp_timestamp,
@@ -239,6 +246,14 @@ mod tests {
         let mut rx = DtmfReceiver::new();
         assert_eq!(rx.on_packet(5, &pl(5, true, 480)).unwrap().digit, '5');
         assert!(rx.on_packet(5, &pl(5, true, 480)).is_none());
+    }
+
+    #[test]
+    fn late_packet_of_an_earlier_tone_is_not_a_new_tone() {
+        let mut rx = DtmfReceiver::new();
+        assert!(rx.on_packet(1000, &pl(1, false, 160)).is_some());
+        assert!(rx.on_packet(2000, &pl(2, false, 160)).is_some());
+        assert!(rx.on_packet(1000, &pl(1, true, 480)).is_none());
     }
 
     #[test]

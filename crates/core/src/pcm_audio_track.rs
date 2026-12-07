@@ -34,6 +34,15 @@ use crate::dtmf::{
 use crate::error::CoreError;
 use crate::pcm_encoder::{opus_sdp_fmtp_line, NegotiatedAudioFormat, PcmEncoder};
 
+/// Clears the flag when dropped.
+struct ActiveGuard<'a>(&'a AtomicBool);
+
+impl Drop for ActiveGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Same MTU `TrackLocalStaticSample` packetizes with.
 const RTP_OUTBOUND_MTU: usize = 1200;
 
@@ -44,6 +53,8 @@ struct DtmfBinding {
     payload_type: u8,
     ssrc: u32,
     writer: Arc<dyn TrackLocalWriter + Send + Sync>,
+    /// SDES MID header extension (id, value) the audio packets of this SSRC carry.
+    mid_extension: Option<(u8, Bytes)>,
     /// True while the sender is paused (the track's own `paused` flag, read through a closure).
     is_paused: Arc<dyn Fn() -> bool + Send + Sync>,
 }
@@ -262,10 +273,12 @@ impl PcmAudioTrackLocal {
                 return Ok(DtmfSendResult::Unsupported);
             }
         }
+        // Cleared on every exit, including this future being dropped mid-send (timeout).
         self.dtmf_active.store(true, Ordering::SeqCst);
-        let result = self.run_dtmf(&steps, options).await;
-        self.dtmf_active.store(false, Ordering::SeqCst);
-        result.map(|()| DtmfSendResult::Sent)
+        let _active = ActiveGuard(&self.dtmf_active);
+        self.run_dtmf(&steps, options)
+            .await
+            .map(|()| DtmfSendResult::Sent)
     }
 
     async fn run_dtmf(&self, steps: &[DtmfStep], options: DtmfOptions) -> Result<(), CoreError> {
@@ -320,12 +333,17 @@ impl PcmAudioTrackLocal {
                 volume: DTMF_VOLUME,
                 duration: (k * DTMF_SAMPLES_PER_PACKET) as u16,
             };
-            let repeats = if end { DTMF_END_PACKETS } else { 1 };
-            for _ in 0..repeats {
-                self.write_event_packet(payload, k == 1).await?;
+            self.write_event_packet(payload, k == 1).await?;
+            if end {
+                // End packets repeat at the update interval (RFC 4733 §2.5.1.4).
+                for _ in 1..DTMF_END_PACKETS {
+                    ticker.tick().await;
+                    self.write_event_packet(payload, false).await?;
+                }
             }
         }
-        self.skip_samples(packets * DTMF_SAMPLES_PER_PACKET).await;
+        let total = packets + DTMF_END_PACKETS as u32 - 1;
+        self.skip_samples(total * DTMF_SAMPLES_PER_PACKET).await;
         Ok(())
     }
 
@@ -346,6 +364,7 @@ impl PcmAudioTrackLocal {
                 return Err(CoreError::Track("sender paused during DTMF".to_owned()));
             }
             let (pt, ssrc, writer) = (dtmf.payload_type, dtmf.ssrc, Arc::clone(&dtmf.writer));
+            let mid_extension = dtmf.mid_extension.clone();
             let codec = bound.codec;
             let Some(packetizer) = tx.packetizer(codec) else {
                 return Err(CoreError::Track("no packetizer for DTMF".to_owned()));
@@ -360,6 +379,12 @@ impl PcmAudioTrackLocal {
             packet.header.payload_type = pt;
             packet.header.ssrc = ssrc;
             packet.header.marker = marker;
+            if let Some((id, value)) = mid_extension {
+                packet
+                    .header
+                    .set_extension(id, value)
+                    .map_err(|e| CoreError::Track(e.to_string()))?;
+            }
             (packet, writer)
         };
         writer
@@ -467,7 +492,14 @@ impl TrackLocal for PcmAudioTrackLocal {
             AudioCodec::Pcmu | AudioCodec::Pcma => {
                 telephone_event_payload_type(context).map(|payload_type| {
                     let paused = context.paused();
+                    let mid_extension = context
+                        .header_extensions()
+                        .iter()
+                        .find(|e| e.uri == webrtc::sdp::extmap::SDES_MID_URI)
+                        .zip(context.mid())
+                        .map(|(e, mid)| (e.id as u8, Bytes::copy_from_slice(mid.as_bytes())));
                     DtmfBinding {
+                        mid_extension,
                         payload_type,
                         ssrc: context.ssrc(),
                         writer: context.write_stream(),

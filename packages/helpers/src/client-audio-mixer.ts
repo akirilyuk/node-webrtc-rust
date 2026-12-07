@@ -496,6 +496,10 @@ export class ClientAudioMixer {
     }
   }
 
+  /**
+   * Mix-group routing (graph rule): a peer never placed in a group hears every other peer except
+   * itself (open mix); a grouped peer hears only its group; a peer removed from a group hears nobody.
+   */
   setGroupMembers(groupId: string, clientIds: string[]): void {
     syncGroupMembers(getGraphGroupState(this.graph), groupId, clientIds)
     this.graph.setGroupMembers(groupId, clientIds)

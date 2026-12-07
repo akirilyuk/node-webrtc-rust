@@ -83,6 +83,15 @@ describe.skipIf(!nativeAvailable())('default mix group (native pump)', () => {
     expect(a.captured.filter((f) => peak(f) > 0)).toHaveLength(0)
   })
 
+  // Pinned default: a peer never placed in a group is in the open mix. Changing this is a
+  // deliberate break for voice+data embedders; the runner sets defaultMixGroupId explicitly.
+  it("no group: A's mic reaches B", async () => {
+    const { graph, a, b } = setup(null)
+    await speakMic(graph, 'A', 25, 8_000)
+    expect(b.captured.filter((f) => peak(f) > 1_000).length).toBeGreaterThanOrEqual(10)
+    expect(a.captured.filter((f) => peak(f) > 0)).toHaveLength(0)
+  })
+
   it('agent TTS from the speaker reaches both group members once', async () => {
     const { a, b } = setup('session')
     for (let i = 0; i < 20; i++) a.drain(constant(3_000 + i))

@@ -497,8 +497,11 @@ export interface VoiceAgentSessionHostOptions {
    */
   ttsBroadcast?: boolean
   /**
-   * Mix group every voice peer joins when it registers (voice or voice+data). Peers in the group
-   * hear each other (never themselves) plus the agent. Default: no group (peers hear nobody).
+   * Mix group every voice peer joins when it registers (voice or voice+data): the explicit way to
+   * give a session one group whose peers hear each other (never themselves) plus the agent.
+   * Default: no group. A peer never placed in a group is in the open mix: it hears every other
+   * peer on the graph except itself. Once a peer is placed in a group (or removed from one) it
+   * hears only its group's members (removed: nobody).
    */
   defaultMixGroupId?: string
   /**
@@ -2542,7 +2545,10 @@ export class VoiceAgentSessionHost {
     }
   }
 
-  /** Creates a mix group with exclusive listener routes (voice or voice+data). */
+  /**
+   * Creates a mix group with exclusive listener routes (voice or voice+data). Members hear only
+   * each other; peers never placed in a group stay in the open mix (hear everyone but themselves).
+   */
   createMixGroup(options: CreateMixGroupOptions): void {
     this.assertMixGroupCapable()
     const clientIds = options.clientIds.map((clientId) => this.resolveParticipantId(clientId))
@@ -2555,7 +2561,10 @@ export class VoiceAgentSessionHost {
     this.clientMixer!.moveToGroup(this.resolveParticipantId(clientId), groupId)
   }
 
-  /** Removes a client from their mix group (ungrouped — hears nobody). */
+  /**
+   * Removes a client from their mix group. It then hears nobody (an empty route); this is not the
+   * open mix of a peer that was never placed in a group.
+   */
   removeClientFromMix(_groupId: string, clientId: string): void {
     this.assertMixGroupCapable()
     this.clientMixer!.removeFromGroup(this.resolveParticipantId(clientId))

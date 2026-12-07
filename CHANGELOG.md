@@ -16,6 +16,21 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **core:** Outbound audio is encoded for the negotiated send codec. `LocalAudioTrack.writeSample` still takes 48 kHz stereo PCM and now produces PCMU or PCMA (8 kHz, 20 ms per 160 bytes) toward a peer that accepts only G.711, and Opus as before toward a default peer.
 - **core, sdk:** RFC 4733 DTMF. `telephone-event/8000` is now negotiated, and digits received on a remote audio track are reported once per tone (`RemoteAudioTrack.onDtmf`, Rust `RemoteTrack::subscribe_dtmf`). `LocalAudioTrack.sendDtmf(digits, { durationMs, gapMs })` sends `0-9*#A-D` (`,` pauses 500 ms, at most 32) on the audio track's own RTP stream and resolves to `sent`, `invalid_digits` or `unsupported` (no telephone-event negotiated, or the audio codec is not G.711).
 - **signaling:** `SignalingServer` reads the optional `participantKind` (`"browser"` or `"phone"`) of a `join` frame, emits a `join` event (`{ room, peerId, participantKind }`) and exposes `getParticipantKind(room, peerId)`. Missing or unknown values are treated as `"browser"`; the join is never rejected for it. The value is only trustworthy behind a gateway that overwrites it from verified credentials (the VoiceThere signaling-gateway does).
+- **sdk:** `encodeOggOpus(pcm, sampleRate, opts?)` in `@node-webrtc-rust/sdk/voice` encodes
+  s16le PCM (`Int16Array` or `Buffer`) at 8, 12, 16, 24 or 48 kHz to a complete Ogg/Opus file,
+  for example a voice note. Defaults: mono, 24 kbps, 20 ms frames; `channels: 2` takes
+  interleaved stereo. It is asynchronous: the encode runs off the event loop and the call
+  returns `Promise<Buffer>`. At most 10 minutes of audio. It rejects with `EncodeOggOpusError`,
+  whose `code` is `empty_pcm`, `invalid_pcm_length`, `unsupported_sample_rate`,
+  `unsupported_channels`, `unsupported_frame_ms`, `invalid_bitrate`, `too_long` or
+  `encode_failed`.
+- **sdk:** `decodeOggOpus(ogg, opts?)` in `@node-webrtc-rust/sdk/voice` decodes a mono or stereo
+  Ogg/Opus file to mono PCM at 16 kHz (default), 24 kHz or 48 kHz and resolves to
+  `{ pcm: Int16Array, sampleRate, channels: 1, durationMs }`. Stereo is downmixed. It is
+  asynchronous and runs off the event loop. Input is at most 16 MiB and 10 minutes of audio.
+  It rejects with `DecodeOggOpusError`, whose `code` is `input_too_large`, `not_ogg`,
+  `missing_opus_head`, `unsupported_channels`, `unsupported_sample_rate`, `too_long` or
+  `decode_failed`.
 
 ### Changed
 

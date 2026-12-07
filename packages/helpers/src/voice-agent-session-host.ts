@@ -115,6 +115,14 @@ export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000
 /** Phase a {@link VoiceAgentSessionHostOptions.answerTimeoutMs} / `connectTimeoutMs` bound expired in. */
 export type ConnectPhaseTimeout = 'answer-timeout' | 'connect-timeout'
 
+/** Fields passed to {@link VoiceAgentSessionHostOptions.onTtsSourceLost}. */
+export interface TtsSourceLostFields {
+  /** The speaker peer that left. */
+  peerId: string
+  /** Frames of its in-flight reply discarded from every listener queue. */
+  discardedFrames: number
+}
+
 /** Fields passed to {@link VoiceAgentSessionHostOptions.onConnectStall}. */
 export interface ConnectStallFields {
   peerId: string
@@ -496,6 +504,13 @@ export interface VoiceAgentSessionHostOptions {
    * of its track. Until a source is set, no agent TTS is heard.
    */
   ttsBroadcast?: boolean
+  /**
+   * `ttsBroadcast` only: called synchronously when the speaker peer leaves. Its in-flight reply is
+   * already cancelled in every listener queue and no source is set: nobody hears agent TTS until
+   * the embedder picks a remaining peer with {@link VoiceAgentSessionHost.setTtsSource} and
+   * routes the agent's replies to that peer's VoiceAgent. The host never picks one itself.
+   */
+  onTtsSourceLost?: (fields: TtsSourceLostFields) => void
   /**
    * Mix group every voice peer joins when it registers (voice or voice+data): the explicit way to
    * give a session one group whose peers hear each other (never themselves) plus the agent.
@@ -2315,7 +2330,7 @@ export class VoiceAgentSessionHost {
     }
 
     if (this.clientMixer) {
-      this.clientMixer.unregisterPeer(peerId)
+      this.unregisterMixPeer(this.clientMixer, peerId)
     }
     this.audioClips.onPeerDisconnected(peerId, {
       listRegisteredPeers: () => this.listMixRegisteredPeers(),
@@ -2403,6 +2418,20 @@ export class VoiceAgentSessionHost {
     }
   }
 
+  /** Unregisters a mix peer; when it was the `ttsBroadcast` speaker, reports the lost source once. */
+  private unregisterMixPeer(mixer: ClientAudioMixer, peerId: string): void {
+    const before = mixer.ttsBroadcastStats()
+    mixer.unregisterPeer(peerId)
+    if (!before.enabled || before.source !== peerId) return
+    const discardedFrames =
+      mixer.ttsBroadcastStats().handoverDiscardedFrames - before.handoverDiscardedFrames
+    try {
+      this.options.onTtsSourceLost?.({ peerId, discardedFrames })
+    } catch (error: unknown) {
+      console.error(`[voice ${peerId}] onTtsSourceLost failed:`, error)
+    }
+  }
+
   /** Mix-group membership works in voice and voice+data (not data-only). */
   private assertMixGroupCapable(): void {
     this.ensureClientMixer()
@@ -2413,13 +2442,16 @@ export class VoiceAgentSessionHost {
 
   /**
    * `ttsBroadcast` only: the peer whose agent TTS every peer of the session hears (`null` =
-   * nobody). Set by the embedder (e.g. the first client); throws without `ttsBroadcast`.
+   * nobody). Set by the embedder (e.g. the first client, or a remaining peer after
+   * {@link VoiceAgentSessionHostOptions.onTtsSourceLost}); throws without `ttsBroadcast`. Moving
+   * the source discards the old speaker's queued reply in every listener queue and returns the
+   * number of frames discarded, so the two replies never overlap.
    */
-  setTtsSource(clientId: string | null): void {
+  setTtsSource(clientId: string | null): number {
     if (!this.options.ttsBroadcast) throw new Error(TTS_BROADCAST_REQUIRES_OPTION)
     const mixer = this.ensureClientMixer()
     if (!mixer) throw new Error(TTS_POSE_REQUIRES_VOICE)
-    mixer.setTtsSource(clientId == null ? null : this.resolveParticipantId(clientId))
+    return mixer.setTtsSource(clientId == null ? null : this.resolveParticipantId(clientId))
   }
 
   private assertTtsPoseCapable(): void {

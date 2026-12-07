@@ -93,7 +93,12 @@ describe('ClientAudioMixer ttsBroadcast (JS pump)', () => {
     // Pacing unchanged: one write per elapsed 20 ms slot, no burst, no doubled frames.
     expect(a.written.length).toBeLessThanOrEqual(35)
     expect(b.written.length).toBeLessThanOrEqual(35)
-    expect(mixer.ttsBroadcastStats()).toEqual({ enabled: true, source: 'a', droppedFrames: 0 })
+    expect(mixer.ttsBroadcastStats()).toEqual({
+      enabled: true,
+      source: 'a',
+      droppedFrames: 0,
+      handoverDiscardedFrames: 0,
+    })
   })
 
   it('a non-speaker TTS is heard by nobody and is counted', async () => {
@@ -162,6 +167,58 @@ describe('ClientAudioMixer ttsBroadcast (JS pump)', () => {
     await vi.advanceTimersByTimeAsync(10 * PCM_FRAME_DURATION_MS)
     expect(heard(a)).toEqual([])
     expect(heard(b)).toEqual([])
+  })
+
+  it('N3: the speaker leaving mid-reply cancels its queued reply in every listener queue (counted)', async () => {
+    const mixer = new ClientAudioMixer({ graph: createSilentGraph(), ttsBroadcast: true })
+    const a = addListener(mixer, 'a')
+    const b = addListener(mixer, 'b')
+    const c = addListener(mixer, 'c')
+    mixer.setTtsSource('a')
+    for (let i = 1; i <= 10; i++) a.sidecar.tee(tagged(i), PCM_FRAME_DURATION_MS)
+    await vi.advanceTimersByTimeAsync(3 * PCM_FRAME_DURATION_MS)
+    const heardBefore = heard(b).length
+    expect(heardBefore).toBeGreaterThan(0)
+    mixer.unregisterPeer('a')
+    await vi.advanceTimersByTimeAsync(20 * PCM_FRAME_DURATION_MS)
+    // b and c stop at the leave: nothing of a's reply plays after it.
+    expect(heard(b).length).toBe(heardBefore)
+    expect(heard(c)).toEqual(heard(b))
+    const stats = mixer.ttsBroadcastStats()
+    expect(stats.source).toBeNull()
+    // Every frame of the reply is either heard or discarded from each of the 3 queues (a's too).
+    expect(stats.handoverDiscardedFrames).toBe(3 * (10 - heardBefore))
+  })
+
+  it('N3: hand-over to a remaining peer: its next reply is heard once, the old tail never overlaps', async () => {
+    const mixer = new ClientAudioMixer({ graph: createSilentGraph(), ttsBroadcast: true })
+    const a = addListener(mixer, 'a')
+    const b = addListener(mixer, 'b')
+    const c = addListener(mixer, 'c')
+    mixer.setTtsSource('a')
+    for (let i = 1; i <= 10; i++) a.sidecar.tee(tagged(i), PCM_FRAME_DURATION_MS)
+    await vi.advanceTimersByTimeAsync(2 * PCM_FRAME_DURATION_MS)
+    const discarded = mixer.setTtsSource('b')
+    expect(discarded).toBeGreaterThan(0)
+    expect(mixer.setTtsSource('b')).toBe(0)
+    // a is still alive and still synthesizing: dropped, never heard.
+    a.sidecar.tee(tagged(99), PCM_FRAME_DURATION_MS)
+    for (let i = 101; i <= 105; i++) b.sidecar.tee(tagged(i), PCM_FRAME_DURATION_MS)
+    await vi.advanceTimersByTimeAsync(20 * PCM_FRAME_DURATION_MS)
+    for (const l of [a, b, c]) {
+      const h = heard(l)
+      const tail = h.filter((t) => t > 100)
+      expect(tail).toEqual([101, 102, 103, 104, 105])
+      // Old reply only before the hand-over, strictly increasing, never after the new reply starts.
+      const old = h.filter((t) => t <= 10)
+      expect(h).toEqual([...old, ...tail])
+      expect(old.length + discarded / 3).toBeLessThanOrEqual(10)
+    }
+    expect(mixer.ttsBroadcastStats()).toMatchObject({
+      source: 'b',
+      droppedFrames: 1,
+      handoverDiscardedFrames: discarded,
+    })
   })
 
   it('the source is cleared when the speaker unregisters', () => {

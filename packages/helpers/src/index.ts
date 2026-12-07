@@ -27,6 +27,7 @@ export {
   DEFAULT_PEER_TRANSPORT_DISCONNECT_GRACE_MS,
   CONNECT_STALL_TIMEOUT_MS,
   type ConnectStallFields,
+  type TtsSourceLostFields,
   DEFAULT_ANSWER_TIMEOUT_MS,
   DEFAULT_CONNECT_TIMEOUT_MS,
   type ConnectPhaseTimeout,

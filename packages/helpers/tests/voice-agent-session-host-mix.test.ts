@@ -75,7 +75,11 @@ function createHost(
   sessionMode: 'voice' | 'voice+data' | 'data-only',
   clientMixGraph?: ClientMixGraph,
   clientMixerWarn?: ClientMixerWarn,
-  extra?: { ttsBroadcast?: boolean; defaultMixGroupId?: string },
+  extra?: {
+    ttsBroadcast?: boolean
+    defaultMixGroupId?: string
+    onTtsSourceLost?: (fields: { peerId: string; discardedFrames: number }) => void
+  },
 ): HostTestAccess {
   const host = new VoiceAgentSessionHost(createStubSignaling() as never, [], {
     voiceConfig: { stt: { provider: 'mock' }, tts: { provider: 'mock' } } as never,
@@ -159,9 +163,49 @@ describe('VoiceAgentSessionHost mix APIs', () => {
       enabled: true,
       source: 'A',
       droppedFrames: 0,
+      handoverDiscardedFrames: 0,
     })
     host.setTtsSource(null)
     expect(host.getClientMixer()!.ttsBroadcastStats().source).toBeNull()
+  })
+
+  it('N3: the speaker leaving reports onTtsSourceLost once; a non-speaker leaving does not', () => {
+    const lost: Array<{ peerId: string; discardedFrames: number }> = []
+    const host = createHost('voice', createMockMixGraph(), undefined, {
+      ttsBroadcast: true,
+      onTtsSourceLost: (fields) => lost.push(fields),
+    })
+    const mixer = host.getClientMixer()!
+    for (const id of ['A', 'B', 'C']) mixer.registerPeer(id)
+    host.setTtsSource('A')
+    const unregister = (id: string): void =>
+      (host as unknown as { unregisterMixPeer: (m: unknown, p: string) => void }).unregisterMixPeer(
+        mixer,
+        id,
+      )
+    unregister('B')
+    expect(lost).toEqual([])
+    unregister('A')
+    expect(lost).toEqual([{ peerId: 'A', discardedFrames: 0 }])
+    expect(mixer.ttsBroadcastStats().source).toBeNull()
+    // Hand-over: the embedder picks the remaining peer; its leave is reported too.
+    host.setTtsSource('C')
+    unregister('C')
+    expect(lost.map((f) => f.peerId)).toEqual(['A', 'C'])
+  })
+
+  it('N3: without ttsBroadcast no source-lost event fires', () => {
+    const lost: unknown[] = []
+    const host = createHost('voice', createMockMixGraph(), undefined, {
+      onTtsSourceLost: (fields) => lost.push(fields),
+    })
+    const mixer = host.getClientMixer()!
+    mixer.registerPeer('A')
+    ;(host as unknown as { unregisterMixPeer: (m: unknown, p: string) => void }).unregisterMixPeer(
+      mixer,
+      'A',
+    )
+    expect(lost).toEqual([])
   })
 
   it('host passes clientMixerWarn to its client mixer', async () => {

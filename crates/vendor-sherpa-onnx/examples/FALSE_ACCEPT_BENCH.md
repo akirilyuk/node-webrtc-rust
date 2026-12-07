@@ -56,7 +56,9 @@ voice and condition (20 sentences), so one pair cell is about 1.5 % per window.
 - **Other models** (`3dspeaker_speech_campplus_sv_en_voxceleb_16k`, `wespeaker_en_voxceleb_resnet34_LM`,
   both in `sherpa-model-catalog.mjs` and on disk under `.models/speaker`): far worse on these
   voices at a tune-matched threshold (campplus 68 % FAR, resnet34 34 % FAR, resnet34 85 ms per
-  embed). Not candidates.
+  embed). Not candidates. resnet34 is now opt-in (`SHERPA_SPEAKER_EXTRA_MODELS=wespeaker-resnet34-lm-en`):
+  upstream re-uploaded it with metadata that changes its embeddings, and the bench skips it with
+  a printed line when the file is missing.
 - **Airport reproduction:** enrollment without pre-roll (as the gate). The offline gate
   reproduces the logged TitaNet scores with RMSE 0.048 (A) and 0.056 (B) after fitting the
   utterance start (22.5 s / 36.4 s). The reproduced raw scores run high (B 0.587 / 0.606 / 0.557

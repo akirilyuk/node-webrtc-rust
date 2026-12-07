@@ -21,6 +21,9 @@ use crate::debug_call;
 use crate::error::CoreError;
 use crate::pcm_encoder::{opus_sdp_fmtp_line, NegotiatedAudioFormat, PcmEncoder};
 
+/// Inner sample track plus the format negotiated for it.
+type BoundCodec = (Arc<TrackLocalStaticSample>, NegotiatedAudioFormat);
+
 /// Underlying track local: PCM in, negotiated codec out.
 ///
 /// One inner sample track per supported codec (Opus, PCMU, PCMA). `bind` picks the inner track
@@ -30,9 +33,9 @@ pub struct PcmAudioTrackLocal {
     sample: Arc<TrackLocalStaticSample>,
     pcmu: Arc<TrackLocalStaticSample>,
     pcma: Arc<TrackLocalStaticSample>,
-    /// Inner track bound by the last successful `bind`.
-    active: Arc<Mutex<Option<Arc<TrackLocalStaticSample>>>>,
-    negotiated: Arc<Mutex<Option<NegotiatedAudioFormat>>>,
+    /// Inner track and negotiated format of the last successful `bind`, set and read together
+    /// so a write never pairs one codec's encoder with another codec's track.
+    bound: Arc<Mutex<Option<BoundCodec>>>,
     encoder: PcmEncoder,
 }
 
@@ -67,8 +70,7 @@ impl PcmAudioTrackLocal {
             sample,
             pcmu: g711(MIME_TYPE_PCMU),
             pcma: g711(MIME_TYPE_PCMA),
-            active: Arc::new(Mutex::new(None)),
-            negotiated: Arc::new(Mutex::new(None)),
+            bound: Arc::new(Mutex::new(None)),
             encoder: PcmEncoder::new()?,
         })
     }
@@ -83,7 +85,7 @@ impl PcmAudioTrackLocal {
 
     /// Returns the negotiated audio format after SDP bind, if available.
     pub async fn negotiated_format(&self) -> Option<NegotiatedAudioFormat> {
-        self.negotiated.lock().await.clone()
+        self.bound.lock().await.as_ref().map(|(_, f)| f.clone())
     }
 
     /// Encodes PCM to the negotiated codec and writes one RTP sample.
@@ -97,12 +99,12 @@ impl PcmAudioTrackLocal {
             duration.as_millis()
         );
 
-        let format = self
-            .negotiated
-            .lock()
-            .await
-            .clone()
-            .unwrap_or_else(NegotiatedAudioFormat::advertised_opus);
+        let (inner, format) = self.bound.lock().await.clone().unwrap_or_else(|| {
+            (
+                Arc::clone(&self.sample),
+                NegotiatedAudioFormat::advertised_opus(),
+            )
+        });
 
         let (payload, duration) = self.encoder.encode(&format, &pcm, duration)?;
         debug_call!(
@@ -120,12 +122,6 @@ impl PcmAudioTrackLocal {
             ..Default::default()
         };
 
-        let inner = self
-            .active
-            .lock()
-            .await
-            .clone()
-            .unwrap_or_else(|| Arc::clone(&self.sample));
         inner
             .write_sample(&sample)
             .await
@@ -167,18 +163,8 @@ impl TrackLocal for PcmAudioTrackLocal {
         let Some((inner, codec)) = bound else {
             return Err(WebRtcError::ErrUnsupportedCodec);
         };
-        *self.active.lock().await = Some(inner);
-        match NegotiatedAudioFormat::from_codec(&codec) {
-            Ok(format) => {
-                debug_call!(
-                    "core::pcm_audio_track",
-                    "bind",
-                    "id={}, codec={}",
-                    self.id(),
-                    format.mime_type
-                );
-                *self.negotiated.lock().await = Some(format);
-            }
+        let format = match NegotiatedAudioFormat::from_codec(&codec) {
+            Ok(format) => format,
             Err(error) => {
                 debug_call!(
                     "core::pcm_audio_track",
@@ -186,17 +172,26 @@ impl TrackLocal for PcmAudioTrackLocal {
                     "id={}, codec_parse_error={error}",
                     self.id()
                 );
+                let _ = inner.unbind(context).await;
+                return Err(WebRtcError::ErrUnsupportedCodec);
             }
-        }
+        };
+        debug_call!(
+            "core::pcm_audio_track",
+            "bind",
+            "id={}, codec={}",
+            self.id(),
+            format.mime_type
+        );
+        *self.bound.lock().await = Some((inner, format));
         Ok(codec)
     }
 
     async fn unbind(&self, context: &TrackLocalContext) -> WebRtcResult<()> {
-        let active = self.active.lock().await.take();
-        if let Some(inner) = active {
+        let bound = self.bound.lock().await.take();
+        if let Some((inner, _)) = bound {
             inner.unbind(context).await?;
         }
-        *self.negotiated.lock().await = None;
         Ok(())
     }
 

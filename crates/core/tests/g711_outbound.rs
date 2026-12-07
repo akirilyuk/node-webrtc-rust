@@ -201,6 +201,13 @@ async fn g711_case(codec: &Codec, law: G711Law) {
         assert_eq!(p.payload_type, codec.payload_type);
         assert_eq!(p.payload.len(), 160);
     }
+    for p in &packets {
+        assert_eq!(
+            p.payload_type, codec.payload_type,
+            "payload type on every packet"
+        );
+        assert_eq!(p.payload.len(), 160, "payload length on every packet");
+    }
     for pair in packets.windows(2) {
         assert_eq!(
             pair[1].timestamp.wrapping_sub(pair[0].timestamp),

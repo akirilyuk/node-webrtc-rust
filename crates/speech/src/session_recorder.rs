@@ -678,7 +678,7 @@ fn mux_opus_packets_to_ogg(
     Ok(output)
 }
 
-fn build_opus_head(channels: u8, preskip: u16, sample_rate: u32) -> Vec<u8> {
+pub(crate) fn build_opus_head(channels: u8, preskip: u16, sample_rate: u32) -> Vec<u8> {
     let mut head = Vec::with_capacity(19);
     head.extend_from_slice(b"OpusHead");
     head.push(1);
@@ -690,7 +690,7 @@ fn build_opus_head(channels: u8, preskip: u16, sample_rate: u32) -> Vec<u8> {
     head
 }
 
-fn build_opus_tags(vendor: &str) -> Vec<u8> {
+pub(crate) fn build_opus_tags(vendor: &str) -> Vec<u8> {
     let vendor_bytes = vendor.as_bytes();
     let mut tags = Vec::with_capacity(8 + 4 + vendor_bytes.len() + 4);
     tags.extend_from_slice(b"OpusTags");

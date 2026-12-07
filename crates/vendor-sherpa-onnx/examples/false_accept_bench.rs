@@ -639,14 +639,30 @@ fn run() -> Result<(), String> {
         return librispeech::run(&args, root);
     }
     let bed = resample_linear(&read_f32le(&args.bed)?, 48_000, SR);
+    // (file, short label). Index 0 must stay titanet. resnet34 is opt-in in sherpa-model-catalog.mjs
+    // (the upstream asset was re-uploaded with metadata that changes its embeddings), so only that
+    // file is skipped when missing; the others still fail in Embedder::open.
     let model_files = [
-        "nemo_en_titanet_small.onnx",
-        "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
-        "wespeaker_en_voxceleb_resnet34_LM.onnx",
+        ("nemo_en_titanet_small.onnx", "titanet"),
+        (
+            "3dspeaker_speech_campplus_sv_en_voxceleb_16k.onnx",
+            "campplus",
+        ),
+        ("wespeaker_en_voxceleb_resnet34_LM.onnx", "resnet34"),
     ];
     let mut models = Vec::new();
-    for f in model_files {
-        models.push(Embedder::open(&args.speaker_dir.join(f))?);
+    let mut model_short = Vec::new();
+    for (f, short) in model_files {
+        let path = args.speaker_dir.join(f);
+        if short == "resnet34" && !path.exists() {
+            println!(
+                "skipped: {} is missing (opt-in model, see sherpa-model-catalog.mjs)",
+                path.display()
+            );
+            continue;
+        }
+        models.push(Embedder::open(&path)?);
+        model_short.push(short);
     }
     let mut synth = Synth {
         root: args.voices_root.clone(),
@@ -745,11 +761,7 @@ fn run() -> Result<(), String> {
         }
     }
     let cand_name = |c: &Candidate, models: &[Embedder]| {
-        let short = match c.model {
-            0 => "titanet",
-            1 => "campplus",
-            _ => "resnet34",
-        };
+        let short = model_short[c.model];
         let _ = models;
         format!(
             "{short} {}s {}{}",

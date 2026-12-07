@@ -105,6 +105,8 @@ VoxLock is target-speaker extraction: it keeps the caller's voice and removes th
 - Cost method: the workflow runs the script under `taskset -c 2` (one core), and `voxlock_cost.json` holds wall and process-CPU seconds per scene. The bench's cost table shows process CPU seconds per audio second in the RTF columns (a ratio over whole scenes, not per 20 ms frame); streams per core and delay are not measured for it. The 20 ms and 80 ms chunk runs are cost-only and are uploaded as `voxlock_cost_live_<ms>ms.json`.
 - The S1 whole-clip WER table has no VoxLock rows (only S3 scenes are processed).
 
+`wespeaker_en_voxceleb_resnet34_LM.onnx` is not downloaded by default: upstream re-uploaded it on 2026-12-07 with ONNX metadata (`feature_normalize_type: global-mean`) that changes its embeddings, so the catalog pins the calibrated hash and fetches it only with `SHERPA_SPEAKER_EXTRA_MODELS=wespeaker-resnet34-lm-en` (see the `resnet34-pin` comment in `sherpa-model-catalog.mjs`).
+
 ## Licenses
 
 Speaker-embedding models (release tag `speaker-recongition-models` (sic) of `k2-fsa/sherpa-onnx`). A model whose license does not allow commercial use, or states none, is dropped.

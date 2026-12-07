@@ -314,6 +314,8 @@ function componentOk(status: TeardownComponentStatus): boolean {
 export const MIX_REQUIRES_VOICE_PLUS_DATA =
   "Mix APIs require sessionMode 'voice+data' (voice tracks and a sync data channel)"
 
+export const MIX_GROUPS_REQUIRE_VOICE = 'Mix groups require voice or voice+data (not data-only)'
+
 export const TTS_BROADCAST_REQUIRES_OPTION = 'setTtsSource requires the ttsBroadcast host option'
 
 export const TTS_POSE_REQUIRES_VOICE = 'TTS pose APIs require voice or voice+data (not data-only)'
@@ -494,6 +496,11 @@ export interface VoiceAgentSessionHostOptions {
    * of its track. Until a source is set, no agent TTS is heard.
    */
   ttsBroadcast?: boolean
+  /**
+   * Mix group every voice peer joins when it registers (voice or voice+data). Peers in the group
+   * hear each other (never themselves) plus the agent. Default: no group (peers hear nobody).
+   */
+  defaultMixGroupId?: string
   /**
    * Map orchestrator session ids (or other client aliases) to WebRTC mix peer ids.
    * {@link SessionPod} supplies cross-slot lookup; defaults to identity / `client-` passthrough.
@@ -1348,7 +1355,7 @@ export class VoiceAgentSessionHost {
       let agentOutbound = session.agentOut
 
       const mixer = this.ensureClientMixer()
-      if (mixer) mixer.registerPeer(peerId)
+      if (mixer) this.registerMixPeer(mixer, peerId)
 
       if (this.options.wrapAudioTracks && pcOutbound) {
         const wrapped = await this.options.wrapAudioTracks({
@@ -2385,6 +2392,22 @@ export class VoiceAgentSessionHost {
     }
   }
 
+  /** Registers a voice peer with the mixer and, with `defaultMixGroupId`, joins it to that group. */
+  private registerMixPeer(mixer: ClientAudioMixer, peerId: string): void {
+    mixer.registerPeer(peerId)
+    if (this.options.defaultMixGroupId) {
+      mixer.moveToGroup(peerId, this.options.defaultMixGroupId)
+    }
+  }
+
+  /** Mix-group membership works in voice and voice+data (not data-only). */
+  private assertMixGroupCapable(): void {
+    this.ensureClientMixer()
+    if (this.sessionMode === 'data-only' || !this.clientMixer) {
+      throw new Error(MIX_GROUPS_REQUIRE_VOICE)
+    }
+  }
+
   /**
    * `ttsBroadcast` only: the peer whose agent TTS every peer of the session hears (`null` =
    * nobody). Set by the embedder (e.g. the first client); throws without `ttsBroadcast`.
@@ -2519,22 +2542,22 @@ export class VoiceAgentSessionHost {
     }
   }
 
-  /** Creates a mix group with exclusive listener routes (Voice+Data only). */
+  /** Creates a mix group with exclusive listener routes (voice or voice+data). */
   createMixGroup(options: CreateMixGroupOptions): void {
-    this.assertMixCapable()
+    this.assertMixGroupCapable()
     const clientIds = options.clientIds.map((clientId) => this.resolveParticipantId(clientId))
     this.clientMixer!.setGroupMembers(options.id, clientIds)
   }
 
   /** Moves a client into a mix group (exclusive; next 20 ms tick). */
   addClientToMix(groupId: string, clientId: string): void {
-    this.assertMixCapable()
+    this.assertMixGroupCapable()
     this.clientMixer!.moveToGroup(this.resolveParticipantId(clientId), groupId)
   }
 
   /** Removes a client from their mix group (ungrouped — hears nobody). */
   removeClientFromMix(_groupId: string, clientId: string): void {
-    this.assertMixCapable()
+    this.assertMixGroupCapable()
     this.clientMixer!.removeFromGroup(this.resolveParticipantId(clientId))
   }
 

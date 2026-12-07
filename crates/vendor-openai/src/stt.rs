@@ -349,18 +349,9 @@ impl HttpBackend {
             .is_none_or(|task| task.is_finished());
         if task_finished {
             *rx_guard = None;
-            if let Some(task) = self.poll_task.lock().await.take() {
-                match task.await {
-                    Ok(inner) => inner?,
-                    Err(_) => {
-                        return Err(SpeechError::Vendor {
-                            vendor: "openai".into(),
-                            message: "transcription task aborted".into(),
-                        });
-                    }
-                }
-            }
+            let task = self.poll_task.lock().await.take();
             self.on_final_delivered();
+            Self::task_result(task).await?;
             return Ok(None);
         }
         // In flight: wait for the next documented event instead of returning None.
@@ -375,11 +366,31 @@ impl HttpBackend {
                 Ok(Some(transcript))
             }
             None => {
+                // The request task ended without a final: its error (connect failure, HTTP
+                // status) is the answer, never `Ok(None)` with the utterance dropped.
                 *rx_guard = None;
-                self.poll_task.lock().await.take();
+                let task = self.poll_task.lock().await.take();
                 self.on_final_delivered();
+                Self::task_result(task).await?;
                 Ok(None)
             }
+        }
+    }
+
+    /// Outcome of the finished request task: its own error, or a named error when it panicked
+    /// or was aborted.
+    async fn task_result(
+        task: Option<tokio::task::JoinHandle<SpeechResult<()>>>,
+    ) -> SpeechResult<()> {
+        match task {
+            None => Ok(()),
+            Some(task) => match task.await {
+                Ok(inner) => inner,
+                Err(_) => Err(SpeechError::Vendor {
+                    vendor: "openai".into(),
+                    message: "transcription task aborted".into(),
+                }),
+            },
         }
     }
 

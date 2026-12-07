@@ -282,6 +282,15 @@ export type ClientAudioMixerOptions = {
    * JS pump runs.
    */
   nativePump?: boolean
+  /**
+   * Shared agent voice for a multi-party session (default `false`). The sidecar TTS of the one
+   * peer chosen with {@link ClientAudioMixer.setTtsSource} is mixed into every listener's
+   * outbound pump; every other peer's sidecar TTS is dropped and counted
+   * ({@link ClientAudioMixer.ttsBroadcastStats}). Each listener's pump stays the only writer of
+   * its track and reads its own TTS queue (JS FIFO, or a per-listener native feed track).
+   * Fixed for the mixer's lifetime: a native pump's TTS input is chosen when it starts.
+   */
+  ttsBroadcast?: boolean
 }
 
 /** Counters whose increase means audio was compressed, concealed or failed to decode. */
@@ -337,6 +346,11 @@ type PeerMixState = {
   consecutiveTtsSkips: number
   /** The native Rust pump owns this peer's outbound; the JS pump and `ttsQueue` stay unused. */
   nativePump: boolean
+  /**
+   * `ttsBroadcast` + native pump: the track whose native TTS sink feeds this listener's pump.
+   * Nothing writes it except the broadcast fan-out; the peer's own sidecar keeps its JS tee.
+   */
+  ttsFeed?: LocalAudioTrack
 }
 
 /** Saturating sum of two equal-length stereo PCM buffers (20 ms frames). */
@@ -371,11 +385,17 @@ export class ClientAudioMixer {
   private readonly listenerStereo = new Map<string, boolean | null>()
   private readonly monoWarned = new Set<string>()
   private monoDecoderListenerWarnings = 0
+  private readonly ttsBroadcast: boolean
+  /** `ttsBroadcast`: the peer whose sidecar TTS every listener hears (`null` = nobody). */
+  private ttsSource: string | null = null
+  /** `ttsBroadcast`: full sidecar frames from peers that are not the TTS source (dropped). */
+  private ttsBroadcastDropped = 0
 
   constructor(options?: ClientAudioMixerOptions) {
     this.graph = options?.graph ?? new AudioMixGraph()
     this.warn = options?.warn ?? ((message) => console.warn(message))
     this.nativePumpEnabled = options?.nativePump !== false
+    this.ttsBroadcast = options?.ttsBroadcast === true
     getGraphPanState(this.graph).mixers.add(this)
   }
 
@@ -441,6 +461,8 @@ export class ClientAudioMixer {
   unregisterPeer(peerId: string): void {
     if (!this.registered.has(peerId)) return
     this.stopMixPump(peerId)
+    // The speaker left: nobody is heard until the embedder picks a new source.
+    if (this.ttsSource === peerId) this.ttsSource = null
     this.graph.removeInput(peerId)
     this.queueWatch.delete(peerId)
     this.graph.removeFromGroup(peerId)
@@ -451,6 +473,27 @@ export class ClientAudioMixer {
     this.listenerStereo.delete(peerId)
     this.monoWarned.delete(peerId)
     getGraphPanState(this.graph).sourcePlacements.delete(peerId)
+  }
+
+  /**
+   * `ttsBroadcast` only: chooses the peer whose sidecar TTS every listener's pump plays
+   * (`null` = nobody). Frames queued before the change keep playing; later frames from any
+   * other peer are dropped and counted. Throws when the mixer was built without `ttsBroadcast`.
+   */
+  setTtsSource(peerId: string | null): void {
+    if (!this.ttsBroadcast) {
+      throw new Error('ClientAudioMixer.setTtsSource requires the ttsBroadcast option')
+    }
+    this.ttsSource = peerId
+  }
+
+  /** Broadcast state: current TTS source and sidecar frames dropped from non-source peers. */
+  ttsBroadcastStats(): { enabled: boolean; source: string | null; droppedFrames: number } {
+    return {
+      enabled: this.ttsBroadcast,
+      source: this.ttsSource,
+      droppedFrames: this.ttsBroadcastDropped,
+    }
   }
 
   setGroupMembers(groupId: string, clientIds: string[]): void {
@@ -743,7 +786,7 @@ export class ClientAudioMixer {
         state.sidecarLeftover.length > 0 ? Buffer.concat([state.sidecarLeftover, pcm]) : pcm
       let offset = 0
       while (offset + PCM_FULL_FRAME_BYTES <= combined.length) {
-        this.enqueueTtsFrame(
+        this.routeTtsFrame(
           peerId,
           state,
           Buffer.from(combined.subarray(offset, offset + PCM_FULL_FRAME_BYTES)),
@@ -754,6 +797,30 @@ export class ClientAudioMixer {
         offset < combined.length ? Buffer.from(combined.subarray(offset)) : Buffer.alloc(0)
     })
     return sidecar
+  }
+
+  /**
+   * One full sidecar frame from `peerId`. Default: the peer's own pump queue. `ttsBroadcast`:
+   * the source's frame goes to every listener whose pump runs (one queue each, the pump stays
+   * the only writer); a frame from any other peer is dropped and counted.
+   */
+  private routeTtsFrame(peerId: string, state: PeerMixState, frame: Buffer): void {
+    if (!this.ttsBroadcast) {
+      this.enqueueTtsFrame(peerId, state, frame)
+      return
+    }
+    if (peerId !== this.ttsSource) {
+      this.ttsBroadcastDropped += 1
+      return
+    }
+    for (const [listenerId, listener] of this.peers) {
+      if (listener.nativePump && listener.ttsFeed) {
+        listener.ttsFeed.native.pushTtsSinkPcm(frame)
+      } else if (listener.pumpInterval) {
+        this.enqueueTtsFrame(listenerId, listener, frame)
+      }
+      // No pump yet: this listener hears the reply from its pump start, never a late backlog.
+    }
   }
 
   /**
@@ -782,11 +849,13 @@ export class ClientAudioMixer {
     const state = this.peerState(peerId)
     if (state.pumpInterval || state.nativePump) return
 
-    if (
-      this.canUseNativePump(state, pcOutbound) &&
-      this.startNativeMixPump(peerId, state, pcOutbound, state.sidecar as LocalAudioTrack)
-    ) {
-      return
+    if (this.canUseNativePump(state, pcOutbound)) {
+      // Broadcast: the pump reads a feed track only the fan-out writes, so the peer's own
+      // sidecar (drain + JS tee) never reaches its pump directly.
+      const ttsInput = this.ttsBroadcast
+        ? new LocalAudioTrack(`agent-tts-feed-${peerId}`, 'voice-agent')
+        : (state.sidecar as LocalAudioTrack)
+      if (this.startNativeMixPump(peerId, state, pcOutbound, ttsInput)) return
     }
 
     state.pcOutbound = pcOutbound
@@ -828,10 +897,15 @@ export class ClientAudioMixer {
     // Frames the JS pump had queued play first, in order, ahead of anything written from now on.
     const pending = state.ttsQueue
     state.ttsQueue = []
-    state.sidecarLeftover = Buffer.alloc(0)
     // Synchronous native push keeps order ahead of later drain writes.
     for (const frame of pending) sidecar.native.pushTtsSinkPcm(frame)
-    sidecar.setWriteSampleTee(null)
+    if (this.ttsBroadcast) {
+      // `sidecar` is the feed track; the peer's real sidecar keeps its tee for the fan-out.
+      state.ttsFeed = sidecar
+    } else {
+      state.sidecarLeftover = Buffer.alloc(0)
+      sidecar.setWriteSampleTee(null)
+    }
     state.nativePump = true
     state.pcOutbound = pcOutbound
     this.ensureNativeStatsTimer()
@@ -874,11 +948,12 @@ export class ClientAudioMixer {
 
   private stopNativeMixPump(peerId: string, state: PeerMixState): void {
     const sidecar = state.sidecar instanceof LocalAudioTrack ? state.sidecar : undefined
-    this.graph.stopNativePump?.(peerId, sidecar)
+    this.graph.stopNativePump?.(peerId, state.ttsFeed ?? sidecar)
     state.nativePump = false
     state.pcOutbound = undefined
-    // Back to the JS tee so a later JS pump sees sidecar TTS again.
-    if (state.sidecar) this.wireTtsSidecar(peerId, state.sidecar)
+    state.ttsFeed = undefined
+    // Back to the JS tee so a later JS pump sees sidecar TTS again (broadcast: still wired).
+    if (state.sidecar && !this.ttsBroadcast) this.wireTtsSidecar(peerId, state.sidecar)
     this.stopNativeStatsTimerIfIdle()
   }
 
@@ -956,10 +1031,24 @@ export class ClientAudioMixer {
   discardQueuedTts(peerId: string): number {
     const state = this.peers.get(peerId)
     if (!state) return 0
-    if (state.nativePump) return this.graph.discardNativeTts?.(peerId) ?? 0
+    if (this.ttsBroadcast) {
+      state.sidecarLeftover = Buffer.alloc(0)
+      // Only the source's reply is queued anywhere; it sits in every listener's queue.
+      if (peerId !== this.ttsSource) return 0
+      let n = 0
+      for (const [listenerId, listener] of this.peers) n += this.discardListenerTts(listenerId, listener)
+      return n
+    }
+    const n = this.discardListenerTts(peerId, state)
+    state.sidecarLeftover = Buffer.alloc(0)
+    return n
+  }
+
+  /** Empties one listener's pump TTS queue (native or JS). Returns frames discarded. */
+  private discardListenerTts(listenerId: string, state: PeerMixState): number {
+    if (state.nativePump) return this.graph.discardNativeTts?.(listenerId) ?? 0
     const n = state.ttsQueue.length
     state.ttsQueue = []
-    state.sidecarLeftover = Buffer.alloc(0)
     state.queueWasNonEmptyLastTick = false
     return n
   }

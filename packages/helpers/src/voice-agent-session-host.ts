@@ -314,6 +314,8 @@ function componentOk(status: TeardownComponentStatus): boolean {
 export const MIX_REQUIRES_VOICE_PLUS_DATA =
   "Mix APIs require sessionMode 'voice+data' (voice tracks and a sync data channel)"
 
+export const TTS_BROADCAST_REQUIRES_OPTION = 'setTtsSource requires the ttsBroadcast host option'
+
 export const TTS_POSE_REQUIRES_VOICE = 'TTS pose APIs require voice or voice+data (not data-only)'
 
 export const AUDIO_PLAY_REQUIRES_VOICE = 'playAudio requires voice or voice+data (not data-only)'
@@ -486,6 +488,13 @@ export interface VoiceAgentSessionHostOptions {
    */
   clientMixerWarn?: ClientMixerWarn
   /**
+   * Shared agent voice for a multi-party session (voice or voice+data; default `false`). The TTS
+   * of the peer chosen with {@link VoiceAgentSessionHost.setTtsSource} is mixed into every peer's
+   * outbound; every other peer's agent TTS is dropped. Each peer's mix pump stays the only writer
+   * of its track. Until a source is set, no agent TTS is heard.
+   */
+  ttsBroadcast?: boolean
+  /**
    * Map orchestrator session ids (or other client aliases) to WebRTC mix peer ids.
    * {@link SessionPod} supplies cross-slot lookup; defaults to identity / `client-` passthrough.
    */
@@ -608,7 +617,11 @@ export class VoiceAgentSessionHost {
       this.sessionMode === 'data-only'
         ? undefined
         : options.clientMixGraph
-          ? new ClientAudioMixer({ graph: options.clientMixGraph, warn: options.clientMixerWarn })
+          ? new ClientAudioMixer({
+              graph: options.clientMixGraph,
+              warn: options.clientMixerWarn,
+              ttsBroadcast: options.ttsBroadcast,
+            })
           : undefined
     this.audioClips.bindMixer(() => this.clientMixer)
 
@@ -2349,8 +2362,12 @@ export class VoiceAgentSessionHost {
         ? new ClientAudioMixer({
             graph: this.options.clientMixGraph,
             warn: this.options.clientMixerWarn,
+            ttsBroadcast: this.options.ttsBroadcast,
           })
-        : new ClientAudioMixer({ warn: this.options.clientMixerWarn })
+        : new ClientAudioMixer({
+            warn: this.options.clientMixerWarn,
+            ttsBroadcast: this.options.ttsBroadcast,
+          })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (/not a constructor|JsMixGraph/i.test(message)) {
@@ -2366,6 +2383,17 @@ export class VoiceAgentSessionHost {
     if (this.sessionMode !== 'voice+data' || !this.clientMixer) {
       throw new Error(MIX_REQUIRES_VOICE_PLUS_DATA)
     }
+  }
+
+  /**
+   * `ttsBroadcast` only: the peer whose agent TTS every peer of the session hears (`null` =
+   * nobody). Set by the embedder (e.g. the first client); throws without `ttsBroadcast`.
+   */
+  setTtsSource(clientId: string | null): void {
+    if (!this.options.ttsBroadcast) throw new Error(TTS_BROADCAST_REQUIRES_OPTION)
+    const mixer = this.ensureClientMixer()
+    if (!mixer) throw new Error(TTS_POSE_REQUIRES_VOICE)
+    mixer.setTtsSource(clientId == null ? null : this.resolveParticipantId(clientId))
   }
 
   private assertTtsPoseCapable(): void {

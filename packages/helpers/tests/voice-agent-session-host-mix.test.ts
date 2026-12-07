@@ -10,6 +10,7 @@ import type {
 import { PCM_FULL_FRAME_BYTES } from '../src/pcm.js'
 import {
   MIX_REQUIRES_VOICE_PLUS_DATA,
+  TTS_BROADCAST_REQUIRES_OPTION,
   TTS_POSE_REQUIRES_VOICE,
   VoiceAgentSessionHost,
 } from '../src/voice-agent-session-host.js'
@@ -73,12 +74,14 @@ function createHost(
   sessionMode: 'voice' | 'voice+data' | 'data-only',
   clientMixGraph?: ClientMixGraph,
   clientMixerWarn?: ClientMixerWarn,
+  extra?: { ttsBroadcast?: boolean },
 ): HostTestAccess {
   const host = new VoiceAgentSessionHost(createStubSignaling() as never, [], {
     voiceConfig: { stt: { provider: 'mock' }, tts: { provider: 'mock' } } as never,
     sessionMode,
     clientMixGraph,
     clientMixerWarn,
+    ...extra,
     sessionBudget: {
       tryAcquire: () => 'lease-test',
       release: () => undefined,
@@ -112,6 +115,23 @@ describe('VoiceAgentSessionHost mix APIs', () => {
     expect(() => host.createMixGroup({ id: 'g1', clientIds: ['a'] })).toThrow(
       MIX_REQUIRES_VOICE_PLUS_DATA,
     )
+  })
+
+  it('setTtsSource requires the ttsBroadcast option', () => {
+    const host = createHost('voice', createMockMixGraph())
+    expect(() => host.setTtsSource('A')).toThrow(TTS_BROADCAST_REQUIRES_OPTION)
+  })
+
+  it('setTtsSource with ttsBroadcast selects the speaker on the client mixer', () => {
+    const host = createHost('voice', createMockMixGraph(), undefined, { ttsBroadcast: true })
+    host.setTtsSource('A')
+    expect(host.getClientMixer()!.ttsBroadcastStats()).toEqual({
+      enabled: true,
+      source: 'A',
+      droppedFrames: 0,
+    })
+    host.setTtsSource(null)
+    expect(host.getClientMixer()!.ttsBroadcastStats().source).toBeNull()
   })
 
   it('host passes clientMixerWarn to its client mixer', async () => {

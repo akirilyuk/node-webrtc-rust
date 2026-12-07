@@ -76,7 +76,10 @@ function toneAbsent(frame: { left: Int16Array; right: Int16Array }): boolean {
 }
 
 type HostAccess = VoiceAgentSessionHost & {
-  sessions: Map<string, { agent?: { sendTextToTTS(text: string): Promise<void> } }>
+  sessions: Map<
+    string,
+    { agent?: { sendTextToTTS(text: string): Promise<void> }; pc?: RTCPeerConnection }
+  >
 }
 
 interface Client {
@@ -197,9 +200,31 @@ async function pumpMicTone(mic: LocalAudioTrack, frames: number): Promise<void> 
   }
 }
 
+/** Client-side inbound audio packets. A failed read throws: it never stands in for 0. */
 async function packetsReceived(pc: RTCPeerConnection): Promise<number> {
-  return (await readInboundAudioStats(pc, { timeoutMs: 2_000 }))?.packetsReceived ?? 0
+  const stats = await readInboundAudioStats(pc, { timeoutMs: 2_000 })
+  if (!stats) throw new Error('client inbound audio stats unavailable')
+  return stats.packetsReceived
 }
+
+/** Server-side outbound audio packets to one client (the pump's writes on the wire). */
+async function serverPacketsSent(host: HostAccess, peerId: string): Promise<number> {
+  const pc = host.sessions.get(peerId)?.pc
+  if (!pc) throw new Error(`no server peer connection for ${peerId}`)
+  let sent = 0
+  let found = false
+  for (const stat of (await pc.getStats()).values()) {
+    if (stat.type !== 'outbound-rtp' || stat.kind !== 'audio') continue
+    if (typeof stat.packetsSent !== 'number') continue
+    sent += stat.packetsSent
+    found = true
+  }
+  if (!found) throw new Error(`server outbound audio stats unavailable for ${peerId}`)
+  return sent
+}
+
+/** The server's outbound pump writes one 20 ms frame per tick. */
+const PUMP_TICK_MS = 20
 
 describe.skipIf(!nativeAvailable())(
   'VoiceAgentSessionHost multi-party broadcast (real PCs)',
@@ -253,8 +278,14 @@ describe.skipIf(!nativeAvailable())(
       const rxB = createLiveInboundReader(b.agentAudio)
       readers.push(rxA, rxB)
 
-      // 1) A's mic tone: B hears it, A does not. Packet rate measured over the same window.
+      // 1) A's mic tone: B hears it, A does not. Packet counts over the same window, anchored to
+      // the server's own writes: server counters are read first at the start and last at the end,
+      // so the server window contains the client window.
       const t0 = Date.now()
+      const [srvA0, srvB0] = await Promise.all([
+        serverPacketsSent(host, PEER_A),
+        serverPacketsSent(host, PEER_B),
+      ])
       const [pktA0, pktB0] = await Promise.all([packetsReceived(a.pc), packetsReceived(b.pc)])
       const [, heardA, heardB] = await Promise.all([
         pumpMicTone(a.mic, MIC_FRAMES),
@@ -262,12 +293,43 @@ describe.skipIf(!nativeAvailable())(
         collect(rxB, MIC_FRAMES, 'B during A mic'),
       ])
       const [pktA1, pktB1] = await Promise.all([packetsReceived(a.pc), packetsReceived(b.pc)])
-      const seconds = (Date.now() - t0) / 1_000
+      const tClient1 = Date.now()
+      const [srvA1, srvB1] = await Promise.all([
+        serverPacketsSent(host, PEER_A),
+        serverPacketsSent(host, PEER_B),
+      ])
+      const serverWindowMs = Date.now() - t0
+      const seconds = (tClient1 - t0) / 1_000
       assertTonePresentStereo(heardB.left, heardB.right, MIC_TONE_HZ, "B hears A's mic")
       assertToneAbsentStereo(heardA.left, heardA.right, MIC_TONE_HZ, 'A does not hear itself')
-      for (const rate of [(pktA1 - pktA0) / seconds, (pktB1 - pktB0) / seconds]) {
-        expect(rate).toBeGreaterThanOrEqual(40)
-        expect(rate).toBeLessThanOrEqual(60)
+      // No burst: the pump writes one frame per 20 ms tick, so over the server window it sends at
+      // most one frame per tick (the pump runs from connect, so the window, not MIC_FRAMES, is the
+      // bound when a stats read stretches it) plus 2 for a tick on each edge.
+      // No duplication: a client never receives more than the server sent. Written as the client
+      // delta <= server delta + the in-flight backlog at t0 (server sent - client received), which
+      // is the same as pktX1 <= srvX1.
+      // The old 40-60 pkt/s upper bound measured client receipts against wall time, so packets the
+      // server wrote before t0 and the client processed inside the window (a starved receive path
+      // on a loaded CI host) counted as a burst: 97 packets in 1.509 s on PR #659 CI. The lower
+      // bound still means something (the pump or the path under-delivers) and stays.
+      const serverMax = Math.max(MIC_FRAMES, Math.ceil(serverWindowMs / PUMP_TICK_MS)) + 2
+      for (const [label, pkt0, pkt1, srv0, srv1] of [
+        ['A', pktA0, pktA1, srvA0, srvA1],
+        ['B', pktB0, pktB1, srvB0, srvB1],
+      ] as const) {
+        const counters =
+          `${label}: client ${pkt0}->${pkt1} (+${pkt1 - pkt0}), server ${srv0}->${srv1} (+${srv1 - srv0}), ` +
+          `backlog at t0 ${srv0 - pkt0}, client window ${seconds}s, server window ${serverWindowMs}ms, ` +
+          `server max ${serverMax}`
+        console.log(`[rate] ${counters}`)
+        expect(srv1 - srv0, `server burst. ${counters}`).toBeLessThanOrEqual(serverMax)
+        expect(pkt1 - pkt0, `client got more than sent. ${counters}`).toBeLessThanOrEqual(
+          srv1 - srv0 + (srv0 - pkt0),
+        )
+        expect(
+          (pkt1 - pkt0) / seconds,
+          `client under-delivery. ${counters}`,
+        ).toBeGreaterThanOrEqual(40)
       }
 
       // 2) Non-speaker TTS (B's agent) reaches nobody and is counted as dropped.

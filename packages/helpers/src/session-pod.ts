@@ -52,6 +52,11 @@ export type IceServersOption =
   | IceServerConfig[]
   | ((sessionId: string) => IceServerConfig[] | Promise<IceServerConfig[]>)
 
+/** The host `defaultMixGroupId` a pod uses for one session (`<prefix>:<sessionId>`). */
+export function sessionMixGroupId(prefix: string, sessionId: string): string {
+  return `${prefix}:${sessionId}`
+}
+
 export interface SessionPodOptions {
   /** WebSocket URL the pod uses to join rooms as the server-side peer. */
   signalingUrl: string
@@ -106,6 +111,19 @@ export interface SessionPodOptions {
   clientMixGraph?: ClientMixGraph
   /** Structured sink for mixer queue-pressure warnings; passed to each slot's host. */
   clientMixerWarn?: ClientMixerWarn
+  /**
+   * Passed to each room's {@link VoiceAgentSessionHost}: one speaker peer's agent TTS is heard by
+   * every peer of that session. Pick the speaker with {@link SessionPod.setTtsSource}.
+   */
+  ttsBroadcast?: boolean
+  /**
+   * Session mix group prefix. Each room's host gets `defaultMixGroupId: "<prefix>:<sessionId>"`, so
+   * the peers of one session hear each other (never themselves) plus the agent. Scoped per session
+   * because a voice+data pod shares one mix graph across sessions: a bare id would join peers of
+   * different sessions into one group. Default: none (peers never placed in a group are in the
+   * graph's open mix).
+   */
+  defaultMixGroupId?: string
   /** Passed to each room's {@link VoiceAgentSessionHost} (or `WEBRTC_ICE_TRANSPORT_POLICY`). */
   iceTransportPolicy?: VoiceAgentSessionHostOptions['iceTransportPolicy']
   /** Passed to each room's {@link VoiceAgentSessionHost}. */
@@ -400,6 +418,10 @@ export class SessionPod {
       syncChannel: this.options.syncChannel,
       clientMixGraph,
       clientMixerWarn: this.options.clientMixerWarn,
+      ttsBroadcast: this.options.ttsBroadcast,
+      defaultMixGroupId: this.options.defaultMixGroupId
+        ? sessionMixGroupId(this.options.defaultMixGroupId, sessionId)
+        : undefined,
       iceTransportPolicy: this.options.iceTransportPolicy,
       wrapAudioTracks: this.options.wrapAudioTracks,
       resolveVoiceAgentSessionContext: this.options.resolveVoiceAgentSessionContext,
@@ -648,6 +670,17 @@ export class SessionPod {
     }
 
     await owning.applyGlobalMuteStt(peerId, muted, options)
+  }
+
+  /**
+   * `ttsBroadcast` only: the peer of `sessionId` whose agent TTS every peer of that session hears
+   * (`null` = nobody). Throws for an unknown session, or `TTS_BROADCAST_REQUIRES_OPTION` without
+   * `ttsBroadcast`.
+   */
+  setTtsSource(sessionId: string, clientId: string | null): void {
+    const slot = this.slots.get(sessionId)
+    if (!slot) throw new Error(`SessionPod.setTtsSource: unknown session ${sessionId}`)
+    slot.host.setTtsSource(clientId)
   }
 
   /** Per-listener mute via the shared pod mix graph. */

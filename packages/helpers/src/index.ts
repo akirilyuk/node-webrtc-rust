@@ -98,6 +98,7 @@ export {
 
 export {
   SessionPod,
+  sessionMixGroupId,
   type SessionPodChangeEvent,
   type SessionPodCloseOutcome,
   type IceServersOption,

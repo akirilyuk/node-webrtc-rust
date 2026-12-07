@@ -25,6 +25,8 @@ export type {
   AutoNegotiateErrorContext,
   AutoNegotiateOptions,
   SignalingMessage,
+  ParticipantKind,
+  JoinEvent,
   OfferEvent,
   AnswerEvent,
   IceCandidateEvent,

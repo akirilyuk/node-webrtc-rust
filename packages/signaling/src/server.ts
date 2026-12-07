@@ -15,7 +15,7 @@ import {
   REJECT_LOG_WINDOW_MS,
   RejectLogLimiter,
 } from './reject-log-limiter'
-import type { SignalingMessage, SignalingServerOptions } from './types'
+import type { JoinEvent, ParticipantKind, SignalingMessage, SignalingServerOptions } from './types'
 
 /** Default cap for one WebSocket message (256 KiB). */
 export const SIGNALING_MAX_PAYLOAD_BYTES = 256 * 1024
@@ -24,6 +24,7 @@ interface Peer {
   id: string
   room: string
   socket: WebSocket
+  kind: ParticipantKind
 }
 
 /**
@@ -31,6 +32,10 @@ interface Peer {
  *
  * Peers join a named room, receive `peer-joined` notifications, and exchange
  * targeted `offer`, `answer`, and `ice-candidate` messages.
+ *
+ * Emits `join` ({@link JoinEvent}: room, peerId, `participantKind`) after each join. `participantKind`
+ * comes from the optional `participantKind` field of the `join` frame (`"browser"` or `"phone"`,
+ * default `"browser"`); it is only trustworthy behind a gateway that overwrites it.
  *
  * Every message is shape-validated and malformed ones are ignored. Each message is capped at
  * `maxPayloadBytes` (default 256 KiB; larger closes the connection with 1009) and each connection
@@ -62,6 +67,16 @@ export class SignalingServer extends EventEmitter {
     this.wss = options.server
       ? new WebSocketServer({ server: options.server, path: options.path, maxPayload })
       : new WebSocketServer({ noServer: true, maxPayload })
+  }
+
+  /**
+   * The participant kind a peer announced in its `join` frame (`"browser"` when absent or invalid),
+   * or `undefined` when the peer is not in the room. The value is only trustworthy behind a
+   * gateway that overwrites it from verified credentials (the VoiceThere signaling-gateway does);
+   * a directly exposed server returns whatever the client sent.
+   */
+  getParticipantKind(room: string, peerId: string): ParticipantKind | undefined {
+    return this.rooms.get(room)?.get(peerId)?.kind
   }
 
   /** Port the HTTP server is listening on after {@link listen}. */
@@ -297,7 +312,8 @@ export class SignalingServer extends EventEmitter {
 
     switch (message.type) {
       case 'join': {
-        const peer: Peer = { id: message.peerId, room: message.room, socket }
+        const kind: ParticipantKind = message.participantKind === 'phone' ? 'phone' : 'browser'
+        const peer: Peer = { id: message.peerId, room: message.room, socket, kind }
         setPeer(peer)
         let room = this.rooms.get(message.room)
         if (!room) {
@@ -330,6 +346,12 @@ export class SignalingServer extends EventEmitter {
             replacedStaleSocket: existing != null && existing.socket !== socket,
           })
         }
+        const joinEvent: JoinEvent = {
+          room: message.room,
+          peerId: message.peerId,
+          participantKind: kind,
+        }
+        this.emit('join', joinEvent)
         break
       }
       case 'offer':

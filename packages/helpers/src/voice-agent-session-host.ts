@@ -33,7 +33,7 @@ import {
   type VoiceAgentConfig,
   type VoiceSessionContext as VoiceAgentStartContext,
 } from '@node-webrtc-rust/sdk/voice'
-import type { PeerJoinedInfo, SignalingClient } from '@node-webrtc-rust/signaling'
+import type { ParticipantKind, PeerJoinedInfo, SignalingClient } from '@node-webrtc-rust/signaling'
 
 import { createOfferGatherWithIceCredentials } from './offer-ice-gather.js'
 import { resolveIceTransportPolicy, type IceTransportPolicy } from './ice-transport-policy.js'
@@ -382,6 +382,11 @@ interface ClientSession {
   transportDisconnectTimer?: ReturnType<typeof setTimeout>
   /** Set on peer-left; the host does not re-offer to a client that left signaling. */
   signalingLeft?: boolean
+  /**
+   * The peer's signaling `participantKind` from its latest `peer-joined` (absent from older
+   * servers). A `phone` peer is never re-offered after a transport loss.
+   */
+  participantKind?: ParticipantKind
   /** Armed with the disconnect timer; see `transportReofferAfterMs`. */
   transportReofferTimer?: ReturnType<typeof setTimeout>
   /** Wall-clock ms when the transport last went down; cleared on restore or close. */
@@ -556,6 +561,8 @@ export class VoiceAgentSessionHost {
   private readonly closingPeers = new Map<string, Promise<PeerCloseOutcome>>()
   /** In-flight connects (counted for host close / idle teardown). */
   private readonly connectingPeers = new Map<string, Promise<void>>()
+  /** `participantKind` from the latest `peer-joined`, consumed when that join's session is built. */
+  private readonly joinedPeerKinds = new Map<string, ParticipantKind>()
   private readonly audioClips = new AudioClipController()
   /**
    * Per-peer FIFO queue of connect/close work. Public signaling events enqueue;
@@ -611,6 +618,8 @@ export class VoiceAgentSessionHost {
       this.log(
         `[voice ${peerId}] peer-joined — connectClient starting (activeClients=${this.activeClientCount}, mode=${this.sessionMode})`,
       )
+      if (info?.participantKind) this.joinedPeerKinds.set(peerId, info.participantKind)
+      else this.joinedPeerKinds.delete(peerId)
       // Queued: close-during-connect runs after connect; reconnect-during-close waits then acquires a new lease.
       void this.enqueuePeerOp(peerId, async () => {
         if (this.hostClosing) {
@@ -995,6 +1004,7 @@ export class VoiceAgentSessionHost {
       peerTransportReadyNotified: false,
       peerConnectedNotified: false,
       peerSignalingJoined: true,
+      participantKind: this.takeJoinedPeerKind(peerId),
       remoteDescriptionSet: false,
       offerSent: false,
       pendingAnswer: null,
@@ -1894,11 +1904,18 @@ export class VoiceAgentSessionHost {
     }
     const wasLeft = session.signalingLeft === true
     session.signalingLeft = false
+    session.participantKind = this.takeJoinedPeerKind(peerId)
     const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
     this.log(
       `[${tag} ${peerId}] peer resumed signaling with transport up (ice=${ice}) — re-attached, keeping peer connection (signaling ${wasLeft ? 'had left' : 'was still joined'})`,
     )
     return true
+  }
+
+  private takeJoinedPeerKind(peerId: string): ParticipantKind | undefined {
+    const kind = this.joinedPeerKinds.get(peerId)
+    this.joinedPeerKinds.delete(peerId)
+    return kind
   }
 
   /** Clears the pending disconnect timer and logs recovery when the transport had been down. */
@@ -1980,6 +1997,14 @@ export class VoiceAgentSessionHost {
     const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
     if (session.signalingLeft) {
       this.log(`[${tag} ${peerId}] transport down — not re-offering (client left signaling)`)
+      return
+    }
+    if (session.participantKind === 'phone') {
+      // A phone (SIP) leg cannot accept a re-offer: the gateway ends the call on one. The
+      // transport-disconnect grace bounds recovery and closes the peer if ICE does not return.
+      this.log(
+        `[${tag} ${peerId}] transport down — not re-offering a phone peer (waiting up to ${this.transportDisconnectGraceMs}ms for ICE to recover)`,
+      )
       return
     }
     const pc = session.pc

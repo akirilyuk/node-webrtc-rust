@@ -78,4 +78,32 @@ describe('resume on the wire (server → client peer-joined)', () => {
       participantKind: 'phone',
     })
   })
+
+  test('existing peers are announced back to the joiner with their kind and no resume', async () => {
+    const server = new SignalingServer({ port: 0, pingIntervalMs: 0 })
+    await server.listen(0, '127.0.0.1')
+    const url = `ws://127.0.0.1:${server.port}`
+    const phone = new SignalingClient({
+      url,
+      room: 'r',
+      peerId: 'client-1',
+      participantKind: 'phone',
+      resume: true,
+    })
+    const host = new SignalingClient({ url, room: 'r', peerId: 'host' })
+    try {
+      await phone.connect()
+      const announced = new Promise<PeerJoinedInfo | undefined>((resolve) => {
+        host.on('peer-joined', (peerId: string, info?: PeerJoinedInfo) => {
+          if (peerId === 'client-1') resolve(info)
+        })
+      })
+      await host.connect()
+      expect(await announced).toEqual({ participantKind: 'phone' })
+    } finally {
+      host.disconnect()
+      phone.disconnect()
+      await server.close()
+    }
+  })
 })

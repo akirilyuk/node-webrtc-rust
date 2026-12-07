@@ -20,6 +20,9 @@ pub struct InboundAudioStageStats {
     pub current_wait_ms: AtomicU64,
     /// Packets (received or concealed) that produced no audio because the decoder failed.
     pub undecodable: AtomicU64,
+    /// Packets dropped because their payload type is not the negotiated media codec's
+    /// (e.g. RFC 4733 telephone-event).
+    pub foreign_payload_type: AtomicU64,
 }
 
 /// Plain copy of [`InboundAudioStageStats`] at one instant.
@@ -38,6 +41,7 @@ pub struct InboundAudioStatsSnapshot {
     pub resets: u64,
     pub current_wait_ms: u64,
     pub undecodable: u64,
+    pub foreign_payload_type: u64,
 }
 
 impl InboundAudioStageStats {
@@ -61,6 +65,7 @@ impl InboundAudioStageStats {
             resets: g(&self.resets),
             current_wait_ms: g(&self.current_wait_ms),
             undecodable: g(&self.undecodable),
+            foreign_payload_type: g(&self.foreign_payload_type),
         }
     }
 }
@@ -128,6 +133,7 @@ mod merge_tests {
             resets: 11,
             current_wait_ms: 40,
             undecodable: 12,
+            foreign_payload_type: 0,
         }
     }
 

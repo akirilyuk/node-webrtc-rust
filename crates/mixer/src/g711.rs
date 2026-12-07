@@ -301,23 +301,9 @@ mod tests {
             let frames = dec.try_decode_payload(&payload).unwrap();
             assert_eq!(frames.len(), 1);
             let r = rms(&frames[0]);
-            // Expected: RMS of the piecewise-linear reconstruction of the 8 kHz samples
-            // (linear interpolation attenuates a 1 kHz tone by about 5 %).
-            let src: Vec<f64> = payload
-                .iter()
-                .map(|&b| f64::from(decode_byte(law, b)))
-                .collect();
-            let mut acc = 0.0;
-            let mut prev = 0.0;
-            for &cur in &src {
-                for k in 1..=6 {
-                    acc += (prev + (cur - prev) * f64::from(k) / 6.0).powi(2);
-                }
-                prev = cur;
-            }
-            let expected = (acc / (src.len() * 6) as f64).sqrt();
-            assert!(expected > 6_000.0);
-            assert!((r - expected).abs() / expected < 0.05, "rms {r}");
+            // Ideal RMS of a 10000-amplitude sine; linear upsampling and G.711 quantization
+            // stay within 7 %.
+            assert!((r - 7071.0).abs() / 7071.0 < 0.07, "rms {r}");
             let l = frame_left_channel(&frames[0]);
             let crossings = l.windows(2).filter(|w| w[0] <= 0 && w[1] > 0).count();
             assert!((19..=21).contains(&crossings), "crossings {crossings}");

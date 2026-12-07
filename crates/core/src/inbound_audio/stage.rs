@@ -1,4 +1,5 @@
-//! Per-remote-track inbound audio stage: reader task + reorder buffer + Opus concealment.
+//! Per-remote-track inbound audio stage: reader task + reorder buffer + codec concealment
+//! (Opus, PCMU, PCMA).
 //!
 //! One [`InboundStage`] is shared by every clone of a `RemoteTrack`. A dedicated task reads
 //! raw RTP (webrtc-rs `TrackRemote::read` is not cancel-safe, so it is never wrapped in a
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use node_webrtc_rust_mixer::{Frame, OpusDecoder};
+use node_webrtc_rust_mixer::{AudioCodec, Frame, PayloadDecoder};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 use webrtc::track::track_remote::TrackRemote;
 
@@ -57,7 +58,10 @@ pub(crate) async fn read_raw_rtp(track: &TrackRemote, track_id: &str) -> Result<
 struct StageState {
     rx: Option<UnboundedReceiver<RtpMsg>>,
     buffer: InboundReorderBuffer,
-    decoder: OpusDecoder,
+    decoder: PayloadDecoder,
+    /// RTP payload type of the negotiated media codec; `None` until the first packet when the
+    /// track did not report a codec.
+    media_payload_type: Option<u8>,
     pending: VecDeque<StageOut>,
     ended: Option<String>,
     /// Disabled (raw) path only: test impairment, applied in arrival order with no reorder
@@ -77,6 +81,56 @@ pub struct InboundStage {
     started: AtomicBool,
     backlog: Arc<AtomicUsize>,
     state: tokio::sync::Mutex<StageState>,
+}
+
+/// Picks the decoder and media payload type from the track's negotiated codec. An empty MIME
+/// (codec not known yet) defers the choice to the first packet; an unknown MIME falls back to
+/// Opus.
+fn decoder_for_track(track: &TrackRemote, track_id: &str) -> (PayloadDecoder, Option<u8>) {
+    let params = track.codec();
+    let mime = params.capability.mime_type;
+    if mime.is_empty() {
+        return (opus_decoder(), None);
+    }
+    let codec = AudioCodec::from_mime(&mime).unwrap_or_else(|| {
+        log::warn!("inbound track {track_id}: unsupported codec {mime}, decoding as Opus");
+        AudioCodec::Opus
+    });
+    (
+        PayloadDecoder::new(codec).expect("payload decoder init"),
+        Some(params.payload_type),
+    )
+}
+
+fn opus_decoder() -> PayloadDecoder {
+    PayloadDecoder::new(AudioCodec::Opus).expect("Opus decoder init")
+}
+
+/// Returns true when `packet` carries the track's media codec. The first packet fixes the
+/// codec when the track did not report one (PT 0 PCMU, 8 PCMA, else Opus). Other payload
+/// types (telephone-event) are counted and dropped.
+fn admit_packet(
+    decoder: &mut PayloadDecoder,
+    media_payload_type: &mut Option<u8>,
+    packet: &RtpPacket,
+    stats: &InboundAudioStageStats,
+) -> bool {
+    let media_pt = *media_payload_type.get_or_insert_with(|| {
+        let codec = match packet.payload_type {
+            0 => AudioCodec::Pcmu,
+            8 => AudioCodec::Pcma,
+            _ => AudioCodec::Opus,
+        };
+        if decoder.codec() != codec {
+            *decoder = PayloadDecoder::new(codec).expect("payload decoder init");
+        }
+        packet.payload_type
+    });
+    if packet.payload_type == media_pt {
+        return true;
+    }
+    InboundAudioStageStats::add(&stats.foreign_payload_type, 1);
+    false
 }
 
 fn reorder_enabled_from_env() -> bool {
@@ -107,6 +161,7 @@ fn impairment_from_env() -> Option<ImpairmentConfig> {
 impl InboundStage {
     pub fn new(track: Arc<TrackRemote>, track_id: String) -> Self {
         let stats = Arc::new(InboundAudioStageStats::default());
+        let (decoder, media_payload_type) = decoder_for_track(&track, &track_id);
         Self {
             track,
             track_id,
@@ -117,7 +172,8 @@ impl InboundStage {
             state: tokio::sync::Mutex::new(StageState {
                 rx: None,
                 buffer: InboundReorderBuffer::new(Arc::clone(&stats)),
-                decoder: OpusDecoder::new().expect("Opus decoder init"),
+                decoder,
+                media_payload_type,
                 pending: VecDeque::new(),
                 ended: None,
                 raw_impairment: None,
@@ -262,7 +318,14 @@ impl InboundStage {
                     match msg {
                         Some(Ok(p)) => {
                             self.backlog.fetch_sub(1, Ordering::SeqCst);
-                            st.buffer.push(p, Instant::now());
+                            if admit_packet(
+                                &mut st.decoder,
+                                &mut st.media_payload_type,
+                                &p,
+                                &self.stats,
+                            ) {
+                                st.buffer.push(p, Instant::now());
+                            }
                         }
                         Some(Err(e)) => {
                             self.backlog.fetch_sub(1, Ordering::SeqCst);
@@ -305,10 +368,15 @@ impl InboundStage {
                 return Err(CoreError::Track(reason));
             }
             match read_raw_rtp(&self.track, &self.track_id).await {
-                Ok(p) => match st.raw_impairment.as_mut() {
-                    Some(imp) => st.raw_pending.extend(imp.apply(p)),
-                    None => st.raw_pending.push_back(p),
-                },
+                Ok(p) => {
+                    if !admit_packet(&mut st.decoder, &mut st.media_payload_type, &p, &self.stats) {
+                        continue;
+                    }
+                    match st.raw_impairment.as_mut() {
+                        Some(imp) => st.raw_pending.extend(imp.apply(p)),
+                        None => st.raw_pending.push_back(p),
+                    }
+                }
                 Err(e) => {
                     if let Some(imp) = st.raw_impairment.as_mut() {
                         st.raw_pending.extend(imp.flush());
@@ -321,7 +389,7 @@ impl InboundStage {
 
     fn decode_packet_or_silence(
         &self,
-        decoder: &mut OpusDecoder,
+        decoder: &mut PayloadDecoder,
         packet: &RtpPacket,
     ) -> Vec<Frame> {
         match decoder.try_decode_payload(&packet.payload) {
@@ -334,7 +402,11 @@ impl InboundStage {
     }
 
     /// Returns the frames and whether they were concealed (undecodable payload).
-    fn decode_packet(&self, decoder: &mut OpusDecoder, packet: &RtpPacket) -> (Vec<Frame>, bool) {
+    fn decode_packet(
+        &self,
+        decoder: &mut PayloadDecoder,
+        packet: &RtpPacket,
+    ) -> (Vec<Frame>, bool) {
         match decoder.try_decode_payload(&packet.payload) {
             Ok(frames) => (self.log_decoded(packet, frames), false),
             Err(reason) => {

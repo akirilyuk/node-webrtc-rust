@@ -84,6 +84,17 @@ export function validateSignalingMessage(raw: string): SignalingValidation {
       delete value.participantKind
     }
   }
+  if (value.type === 'join' || value.type === 'peer-joined') {
+    // Optional; only `true` is kept, anything else is treated as absent, never a reject.
+    if ('resume' in value && value.resume !== true) {
+      delete value.resume
+    }
+  }
+  if (value.type === 'peer-joined' && 'participantKind' in value) {
+    if (value.participantKind !== 'browser' && value.participantKind !== 'phone') {
+      delete value.participantKind
+    }
+  }
   return { message: value as unknown as SignalingMessage }
 }
 

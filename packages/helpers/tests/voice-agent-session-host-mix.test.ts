@@ -9,7 +9,9 @@ import type {
 } from '../src/client-audio-mixer.js'
 import { PCM_FULL_FRAME_BYTES } from '../src/pcm.js'
 import {
+  MIX_GROUPS_REQUIRE_VOICE,
   MIX_REQUIRES_VOICE_PLUS_DATA,
+  TTS_BROADCAST_REQUIRES_OPTION,
   TTS_POSE_REQUIRES_VOICE,
   VoiceAgentSessionHost,
 } from '../src/voice-agent-session-host.js'
@@ -73,12 +75,14 @@ function createHost(
   sessionMode: 'voice' | 'voice+data' | 'data-only',
   clientMixGraph?: ClientMixGraph,
   clientMixerWarn?: ClientMixerWarn,
+  extra?: { ttsBroadcast?: boolean; defaultMixGroupId?: string },
 ): HostTestAccess {
   const host = new VoiceAgentSessionHost(createStubSignaling() as never, [], {
     voiceConfig: { stt: { provider: 'mock' }, tts: { provider: 'mock' } } as never,
     sessionMode,
     clientMixGraph,
     clientMixerWarn,
+    ...extra,
     sessionBudget: {
       tryAcquire: () => 'lease-test',
       release: () => undefined,
@@ -107,11 +111,57 @@ function fakeAgent(): FakeAgent {
 }
 
 describe('VoiceAgentSessionHost mix APIs', () => {
-  it('throws mix groups on voice-only session mode', () => {
+  it('allows mix groups on voice-only session mode; other mix APIs still need voice+data', () => {
+    const graph = createMockMixGraph()
+    const host = createHost('voice', graph)
+    host.createMixGroup({ id: 'g1', clientIds: ['a', 'b'] })
+    host.addClientToMix('g1', 'c')
+    host.removeClientFromMix('g1', 'c')
+    expect(graph.setGroupMembers).toHaveBeenCalledWith('g1', ['a', 'b'])
+    expect(graph.moveToGroup).toHaveBeenCalledWith('c', 'g1')
+    expect(graph.removeFromGroup).toHaveBeenCalledWith('c')
+    expect(() => host.getClientMixStatus('a')).toThrow(MIX_REQUIRES_VOICE_PLUS_DATA)
+  })
+
+  it('defaultMixGroupId joins every registered voice peer to the group', () => {
+    const graph = createMockMixGraph()
+    const host = createHost('voice', graph, undefined, { defaultMixGroupId: 'session' })
+    const access = host as unknown as {
+      registerMixPeer(mixer: ClientAudioMixer, peerId: string): void
+    }
+    const mixer = host.getClientMixer()!
+    access.registerMixPeer(mixer, 'A')
+    access.registerMixPeer(mixer, 'B')
+    expect(graph.moveToGroup).toHaveBeenCalledWith('A', 'session')
+    expect(graph.moveToGroup).toHaveBeenCalledWith('B', 'session')
+    expect(mixer.getMixSnapshot('A').groupId).toBe('session')
+  })
+
+  it('without defaultMixGroupId a registered peer joins no group', () => {
+    const graph = createMockMixGraph()
+    const host = createHost('voice', graph)
+    const access = host as unknown as {
+      registerMixPeer(mixer: ClientAudioMixer, peerId: string): void
+    }
+    access.registerMixPeer(host.getClientMixer()!, 'A')
+    expect(graph.moveToGroup).not.toHaveBeenCalled()
+  })
+
+  it('setTtsSource requires the ttsBroadcast option', () => {
     const host = createHost('voice', createMockMixGraph())
-    expect(() => host.createMixGroup({ id: 'g1', clientIds: ['a'] })).toThrow(
-      MIX_REQUIRES_VOICE_PLUS_DATA,
-    )
+    expect(() => host.setTtsSource('A')).toThrow(TTS_BROADCAST_REQUIRES_OPTION)
+  })
+
+  it('setTtsSource with ttsBroadcast selects the speaker on the client mixer', () => {
+    const host = createHost('voice', createMockMixGraph(), undefined, { ttsBroadcast: true })
+    host.setTtsSource('A')
+    expect(host.getClientMixer()!.ttsBroadcastStats()).toEqual({
+      enabled: true,
+      source: 'A',
+      droppedFrames: 0,
+    })
+    host.setTtsSource(null)
+    expect(host.getClientMixer()!.ttsBroadcastStats().source).toBeNull()
   })
 
   it('host passes clientMixerWarn to its client mixer', async () => {
@@ -217,7 +267,7 @@ describe('VoiceAgentSessionHost mix APIs', () => {
   it('throws on data-only session mode for mix groups', () => {
     const host = createHost('data-only')
     expect(() => host.createMixGroup({ id: 'g1', clientIds: ['a'] })).toThrow(
-      MIX_REQUIRES_VOICE_PLUS_DATA,
+      MIX_GROUPS_REQUIRE_VOICE,
     )
   })
 

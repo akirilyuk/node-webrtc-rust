@@ -10,6 +10,7 @@ import type {
   AnswerEvent,
   IceCandidateEvent,
   OfferEvent,
+  PeerJoinedInfo,
   SignalingClientOptions,
   SignalingMessage,
 } from './types'
@@ -38,10 +39,14 @@ export class SignalingClient extends EventEmitter {
   /** Room this client joined. */
   readonly room: string
   private readonly url: string
+  private readonly participantKind: SignalingClientOptions['participantKind']
+  private readonly resume: boolean
 
   constructor(options: SignalingClientOptions) {
     super()
     this.url = options.url
+    this.participantKind = options.participantKind
+    this.resume = options.resume === true
     this.room = options.room
     this.peerId = options.peerId ?? randomPeerId()
   }
@@ -74,7 +79,13 @@ export class SignalingClient extends EventEmitter {
     ws.once('open', () => {
       connectPending = false
       debugEvent('signaling::SignalingClient', 'connected')
-      this.send({ type: 'join', room: this.room, peerId: this.peerId })
+      this.send({
+        type: 'join',
+        room: this.room,
+        peerId: this.peerId,
+        ...(this.participantKind ? { participantKind: this.participantKind } : {}),
+        ...(this.resume ? { resume: true as const } : {}),
+      })
       this.emit('connected')
       connectHandlers?.onResolved?.()
     })
@@ -180,7 +191,10 @@ export class SignalingClient extends EventEmitter {
 
     switch (message.type) {
       case 'peer-joined':
-        this.emit('peer-joined', message.peerId)
+        this.emit('peer-joined', message.peerId, {
+          ...(message.participantKind ? { participantKind: message.participantKind } : {}),
+          ...(message.resume === true ? { resume: true } : {}),
+        } satisfies PeerJoinedInfo)
         break
       case 'peer-left':
         this.emit('peer-left', message.peerId)

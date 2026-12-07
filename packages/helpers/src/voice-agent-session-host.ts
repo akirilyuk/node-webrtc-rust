@@ -33,7 +33,7 @@ import {
   type VoiceAgentConfig,
   type VoiceSessionContext as VoiceAgentStartContext,
 } from '@node-webrtc-rust/sdk/voice'
-import type { SignalingClient } from '@node-webrtc-rust/signaling'
+import type { ParticipantKind, PeerJoinedInfo, SignalingClient } from '@node-webrtc-rust/signaling'
 
 import { createOfferGatherWithIceCredentials } from './offer-ice-gather.js'
 import { resolveIceTransportPolicy, type IceTransportPolicy } from './ice-transport-policy.js'
@@ -314,6 +314,10 @@ function componentOk(status: TeardownComponentStatus): boolean {
 export const MIX_REQUIRES_VOICE_PLUS_DATA =
   "Mix APIs require sessionMode 'voice+data' (voice tracks and a sync data channel)"
 
+export const MIX_GROUPS_REQUIRE_VOICE = 'Mix groups require voice or voice+data (not data-only)'
+
+export const TTS_BROADCAST_REQUIRES_OPTION = 'setTtsSource requires the ttsBroadcast host option'
+
 export const TTS_POSE_REQUIRES_VOICE = 'TTS pose APIs require voice or voice+data (not data-only)'
 
 export const AUDIO_PLAY_REQUIRES_VOICE = 'playAudio requires voice or voice+data (not data-only)'
@@ -382,6 +386,11 @@ interface ClientSession {
   transportDisconnectTimer?: ReturnType<typeof setTimeout>
   /** Set on peer-left; the host does not re-offer to a client that left signaling. */
   signalingLeft?: boolean
+  /**
+   * The peer's signaling `participantKind` from its latest `peer-joined` (absent from older
+   * servers). A `phone` peer is never re-offered after a transport loss.
+   */
+  participantKind?: ParticipantKind
   /** Armed with the disconnect timer; see `transportReofferAfterMs`. */
   transportReofferTimer?: ReturnType<typeof setTimeout>
   /** Wall-clock ms when the transport last went down; cleared on restore or close. */
@@ -481,6 +490,21 @@ export interface VoiceAgentSessionHostOptions {
    */
   clientMixerWarn?: ClientMixerWarn
   /**
+   * Shared agent voice for a multi-party session (voice or voice+data; default `false`). The TTS
+   * of the peer chosen with {@link VoiceAgentSessionHost.setTtsSource} is mixed into every peer's
+   * outbound; every other peer's agent TTS is dropped. Each peer's mix pump stays the only writer
+   * of its track. Until a source is set, no agent TTS is heard.
+   */
+  ttsBroadcast?: boolean
+  /**
+   * Mix group every voice peer joins when it registers (voice or voice+data): the explicit way to
+   * give a session one group whose peers hear each other (never themselves) plus the agent.
+   * Default: no group. A peer never placed in a group is in the open mix: it hears every other
+   * peer on the graph except itself. Once a peer is placed in a group (or removed from one) it
+   * hears only its group's members (removed: nobody).
+   */
+  defaultMixGroupId?: string
+  /**
    * Map orchestrator session ids (or other client aliases) to WebRTC mix peer ids.
    * {@link SessionPod} supplies cross-slot lookup; defaults to identity / `client-` passthrough.
    */
@@ -556,6 +580,8 @@ export class VoiceAgentSessionHost {
   private readonly closingPeers = new Map<string, Promise<PeerCloseOutcome>>()
   /** In-flight connects (counted for host close / idle teardown). */
   private readonly connectingPeers = new Map<string, Promise<void>>()
+  /** `participantKind` from the latest `peer-joined`, consumed when that join's session is built. */
+  private readonly joinedPeerKinds = new Map<string, ParticipantKind>()
   private readonly audioClips = new AudioClipController()
   /**
    * Per-peer FIFO queue of connect/close work. Public signaling events enqueue;
@@ -601,16 +627,22 @@ export class VoiceAgentSessionHost {
       this.sessionMode === 'data-only'
         ? undefined
         : options.clientMixGraph
-          ? new ClientAudioMixer({ graph: options.clientMixGraph, warn: options.clientMixerWarn })
+          ? new ClientAudioMixer({
+              graph: options.clientMixGraph,
+              warn: options.clientMixerWarn,
+              ttsBroadcast: options.ttsBroadcast,
+            })
           : undefined
     this.audioClips.bindMixer(() => this.clientMixer)
 
-    this.signaling.on('peer-joined', (peerId) => {
+    this.signaling.on('peer-joined', (peerId: string, info?: PeerJoinedInfo) => {
       if (peerId === VOICE_AGENT_SERVER_PEER_ID) return
       if (!peerId.startsWith(this.clientPeerIdPrefix)) return
       this.log(
         `[voice ${peerId}] peer-joined — connectClient starting (activeClients=${this.activeClientCount}, mode=${this.sessionMode})`,
       )
+      if (info?.participantKind) this.joinedPeerKinds.set(peerId, info.participantKind)
+      else this.joinedPeerKinds.delete(peerId)
       // Queued: close-during-connect runs after connect; reconnect-during-close waits then acquires a new lease.
       void this.enqueuePeerOp(peerId, async () => {
         if (this.hostClosing) {
@@ -618,6 +650,7 @@ export class VoiceAgentSessionHost {
           return
         }
         const stale = this.sessions.get(peerId)
+        if (stale && this.reattachSignalingOnResume(peerId, stale, info)) return
         if (stale) {
           this.noteTransportRestored(peerId, stale, 'rejoin')
           this.log(`[voice ${peerId}] peer re-joined — replacing stale session`)
@@ -994,6 +1027,7 @@ export class VoiceAgentSessionHost {
       peerTransportReadyNotified: false,
       peerConnectedNotified: false,
       peerSignalingJoined: true,
+      participantKind: this.takeJoinedPeerKind(peerId),
       remoteDescriptionSet: false,
       offerSent: false,
       pendingAnswer: null,
@@ -1324,7 +1358,7 @@ export class VoiceAgentSessionHost {
       let agentOutbound = session.agentOut
 
       const mixer = this.ensureClientMixer()
-      if (mixer) mixer.registerPeer(peerId)
+      if (mixer) this.registerMixPeer(mixer, peerId)
 
       if (this.options.wrapAudioTracks && pcOutbound) {
         const wrapped = await this.options.wrapAudioTracks({
@@ -1861,6 +1895,52 @@ export class VoiceAgentSessionHost {
     session.transportDownSince = undefined
   }
 
+  /**
+   * Opt-in signaling-only resume. A phone peer (`participantKind: "phone"`) whose signaling
+   * socket dropped while media kept flowing re-joins with `resume: true`: keep the PC,
+   * VoiceAgent, mixer membership and tracks, send no new offer and fire no disconnect/connect
+   * handlers, so the app does not see a leave/join.
+   *
+   * Opt-in because a browser client re-joins with the same peerId and a NEW peer connection and
+   * waits for a fresh offer; for every join without `resume` (or from a browser) the caller
+   * replaces the session as before.
+   *
+   * ICE `disconnected` is kept too: the transport-loss timers already armed for it stay armed
+   * (`transportDisconnectGraceMs` closes, `transportReofferAfterMs` re-offers now that signaling
+   * is back). No new timer: `peer-left` never tears down a connected peer, it only sets
+   * `signalingLeft`.
+   */
+  private reattachSignalingOnResume(
+    peerId: string,
+    session: ClientSession,
+    info: PeerJoinedInfo | undefined,
+  ): boolean {
+    if (info?.resume !== true || info.participantKind !== 'phone') return false
+    if (session.clientHangup || session.closingLocally) return false
+    const pc = session.pc
+    const ice = pc.iceConnectionState
+    if (
+      pc.connectionState !== 'connected' ||
+      (ice !== 'connected' && ice !== 'completed' && ice !== 'disconnected')
+    ) {
+      return false
+    }
+    const wasLeft = session.signalingLeft === true
+    session.signalingLeft = false
+    session.participantKind = this.takeJoinedPeerKind(peerId)
+    const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
+    this.log(
+      `[${tag} ${peerId}] peer resumed signaling with transport up (ice=${ice}) — re-attached, keeping peer connection (signaling ${wasLeft ? 'had left' : 'was still joined'})`,
+    )
+    return true
+  }
+
+  private takeJoinedPeerKind(peerId: string): ParticipantKind | undefined {
+    const kind = this.joinedPeerKinds.get(peerId)
+    this.joinedPeerKinds.delete(peerId)
+    return kind
+  }
+
   /** Clears the pending disconnect timer and logs recovery when the transport had been down. */
   private noteTransportRestored(
     peerId: string,
@@ -1940,6 +2020,14 @@ export class VoiceAgentSessionHost {
     const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
     if (session.signalingLeft) {
       this.log(`[${tag} ${peerId}] transport down — not re-offering (client left signaling)`)
+      return
+    }
+    if (session.participantKind === 'phone') {
+      // A phone (SIP) leg cannot accept a re-offer: the gateway ends the call on one. The
+      // transport-disconnect grace bounds recovery and closes the peer if ICE does not return.
+      this.log(
+        `[${tag} ${peerId}] transport down — not re-offering a phone peer (waiting up to ${this.transportDisconnectGraceMs}ms for ICE to recover)`,
+      )
       return
     }
     const pc = session.pc
@@ -2284,8 +2372,12 @@ export class VoiceAgentSessionHost {
         ? new ClientAudioMixer({
             graph: this.options.clientMixGraph,
             warn: this.options.clientMixerWarn,
+            ttsBroadcast: this.options.ttsBroadcast,
           })
-        : new ClientAudioMixer({ warn: this.options.clientMixerWarn })
+        : new ClientAudioMixer({
+            warn: this.options.clientMixerWarn,
+            ttsBroadcast: this.options.ttsBroadcast,
+          })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (/not a constructor|JsMixGraph/i.test(message)) {
@@ -2301,6 +2393,33 @@ export class VoiceAgentSessionHost {
     if (this.sessionMode !== 'voice+data' || !this.clientMixer) {
       throw new Error(MIX_REQUIRES_VOICE_PLUS_DATA)
     }
+  }
+
+  /** Registers a voice peer with the mixer and, with `defaultMixGroupId`, joins it to that group. */
+  private registerMixPeer(mixer: ClientAudioMixer, peerId: string): void {
+    mixer.registerPeer(peerId)
+    if (this.options.defaultMixGroupId) {
+      mixer.moveToGroup(peerId, this.options.defaultMixGroupId)
+    }
+  }
+
+  /** Mix-group membership works in voice and voice+data (not data-only). */
+  private assertMixGroupCapable(): void {
+    this.ensureClientMixer()
+    if (this.sessionMode === 'data-only' || !this.clientMixer) {
+      throw new Error(MIX_GROUPS_REQUIRE_VOICE)
+    }
+  }
+
+  /**
+   * `ttsBroadcast` only: the peer whose agent TTS every peer of the session hears (`null` =
+   * nobody). Set by the embedder (e.g. the first client); throws without `ttsBroadcast`.
+   */
+  setTtsSource(clientId: string | null): void {
+    if (!this.options.ttsBroadcast) throw new Error(TTS_BROADCAST_REQUIRES_OPTION)
+    const mixer = this.ensureClientMixer()
+    if (!mixer) throw new Error(TTS_POSE_REQUIRES_VOICE)
+    mixer.setTtsSource(clientId == null ? null : this.resolveParticipantId(clientId))
   }
 
   private assertTtsPoseCapable(): void {
@@ -2426,22 +2545,28 @@ export class VoiceAgentSessionHost {
     }
   }
 
-  /** Creates a mix group with exclusive listener routes (Voice+Data only). */
+  /**
+   * Creates a mix group with exclusive listener routes (voice or voice+data). Members hear only
+   * each other; peers never placed in a group stay in the open mix (hear everyone but themselves).
+   */
   createMixGroup(options: CreateMixGroupOptions): void {
-    this.assertMixCapable()
+    this.assertMixGroupCapable()
     const clientIds = options.clientIds.map((clientId) => this.resolveParticipantId(clientId))
     this.clientMixer!.setGroupMembers(options.id, clientIds)
   }
 
   /** Moves a client into a mix group (exclusive; next 20 ms tick). */
   addClientToMix(groupId: string, clientId: string): void {
-    this.assertMixCapable()
+    this.assertMixGroupCapable()
     this.clientMixer!.moveToGroup(this.resolveParticipantId(clientId), groupId)
   }
 
-  /** Removes a client from their mix group (ungrouped — hears nobody). */
+  /**
+   * Removes a client from their mix group. It then hears nobody (an empty route); this is not the
+   * open mix of a peer that was never placed in a group.
+   */
   removeClientFromMix(_groupId: string, clientId: string): void {
-    this.assertMixCapable()
+    this.assertMixGroupCapable()
     this.clientMixer!.removeFromGroup(this.resolveParticipantId(clientId))
   }
 

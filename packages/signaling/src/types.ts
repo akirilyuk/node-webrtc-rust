@@ -46,6 +46,22 @@ export interface SignalingClientOptions {
   room: string
   /** Stable peer id; a random id is generated when omitted. */
   peerId?: string
+  /** Sent as the `join` frame's `participantKind` (omitted when unset; the server assumes `"browser"`). */
+  participantKind?: ParticipantKind
+  /**
+   * Sent as `resume: true` on the `join` frame: this join re-attaches signaling to a peer
+   * connection that is still up (signaling-only drop), so the far side may keep it instead of
+   * re-offering. Omit for a join with a new peer connection.
+   */
+  resume?: boolean
+}
+
+/** Second argument of the client `peer-joined` event (fields the server announced for that peer). */
+export type PeerJoinedInfo = {
+  /** The joined peer's validated kind; absent from older servers. */
+  participantKind?: ParticipantKind
+  /** True only when the joined peer sent `resume: true` on its `join` frame. */
+  resume?: boolean
 }
 
 /** Arguments for {@link autoNegotiate}. */
@@ -88,7 +104,14 @@ export type JoinEvent = {
 
 /** Wire protocol messages exchanged over the signaling WebSocket. */
 export type SignalingMessage =
-  | { type: 'join'; room: string; peerId: string; participantKind?: ParticipantKind }
+  | {
+      type: 'join'
+      room: string
+      peerId: string
+      participantKind?: ParticipantKind
+      /** Optional; only `true` is kept by the validator (anything else is treated as absent). */
+      resume?: true
+    }
   | {
       type: 'offer'
       room: string
@@ -110,7 +133,7 @@ export type SignalingMessage =
       targetPeerId: string
       candidate: RTCIceCandidateInit
     }
-  | { type: 'peer-joined'; peerId: string }
+  | { type: 'peer-joined'; peerId: string; participantKind?: ParticipantKind; resume?: true }
   | { type: 'peer-left'; peerId: string }
 
 /** Payload for the `offer` client event. */

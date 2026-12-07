@@ -4,8 +4,9 @@ import { SignalingServer } from '@node-webrtc-rust/signaling'
 
 import type { ClientMixGraph } from '../src/client-audio-mixer.js'
 import { PCM_FULL_FRAME_BYTES } from '../src/pcm.js'
-import { SessionPod } from '../src/session-pod.js'
+import { SessionPod, sessionMixGroupId } from '../src/session-pod.js'
 import * as hostModule from '../src/voice-agent-session-host.js'
+import { TTS_BROADCAST_REQUIRES_OPTION } from '../src/voice-agent-session-host.js'
 import type {
   VoiceAgentSessionHost,
   VoiceAgentSessionHostOptions,
@@ -155,5 +156,62 @@ describe('SessionPod shared client mix graph', () => {
     await podVoice.close().catch(() => undefined)
 
     server = undefined
+  })
+
+  describe('multi-party options', () => {
+    type SlotAccess = {
+      slots: Map<
+        string,
+        {
+          host: VoiceAgentSessionHost & {
+            registerMixPeer(mixer: unknown, peerId: string): void
+          }
+        }
+      >
+    }
+
+    it('passes ttsBroadcast and a per-session defaultMixGroupId to every host', async () => {
+      const graph = createMockMixGraph()
+      const pod = await createPod({
+        sessionMode: 'voice',
+        clientMixGraph: graph,
+        ttsBroadcast: true,
+        defaultMixGroupId: 'session',
+      })
+      await pod.ensureSession('session-a')
+      await pod.ensureSession('session-b')
+
+      expect(hostOptions.map((o) => o.ttsBroadcast)).toEqual([true, true])
+      expect(hostOptions.map((o) => o.defaultMixGroupId)).toEqual([
+        sessionMixGroupId('session', 'session-a'),
+        sessionMixGroupId('session', 'session-b'),
+      ])
+
+      // A registered peer joins its own session's group, never another session's.
+      const hostA = (pod as unknown as SlotAccess).slots.get('session-a')!.host
+      hostA.registerMixPeer(hostA.getClientMixer()!, 'client-a')
+      expect(graph.moveToGroup).toHaveBeenCalledWith('client-a', 'session:session-a')
+
+      pod.setTtsSource('session-a', 'client-a')
+      expect(hostA.getClientMixer()!.ttsBroadcastStats().source).toBe('client-a')
+      const hostB = (pod as unknown as SlotAccess).slots.get('session-b')!.host
+      expect(hostB.getClientMixer()!.ttsBroadcastStats().source).toBeNull()
+      pod.setTtsSource('session-a', null)
+      expect(hostA.getClientMixer()!.ttsBroadcastStats().source).toBeNull()
+
+      await pod.close().catch(() => undefined)
+      server = undefined
+    })
+
+    it('setTtsSource throws without ttsBroadcast and for an unknown session', async () => {
+      const pod = await createPod({ sessionMode: 'voice', clientMixGraph: createMockMixGraph() })
+      await pod.ensureSession('session-a')
+      expect(hostOptions[0]?.defaultMixGroupId).toBeUndefined()
+      expect(() => pod.setTtsSource('session-a', 'client-a')).toThrow(TTS_BROADCAST_REQUIRES_OPTION)
+      expect(() => pod.setTtsSource('nope', 'client-a')).toThrow(/unknown session nope/)
+
+      await pod.close().catch(() => undefined)
+      server = undefined
+    })
   })
 })

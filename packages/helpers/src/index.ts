@@ -31,7 +31,9 @@ export {
   DEFAULT_CONNECT_TIMEOUT_MS,
   type ConnectPhaseTimeout,
   CLIENT_HANGUP_MESSAGE_TYPE,
+  MIX_GROUPS_REQUIRE_VOICE,
   MIX_REQUIRES_VOICE_PLUS_DATA,
+  TTS_BROADCAST_REQUIRES_OPTION,
   TTS_POSE_REQUIRES_VOICE,
   AUDIO_PLAY_REQUIRES_VOICE,
   type VoiceAgentSessionHostOptions,
@@ -96,6 +98,7 @@ export {
 
 export {
   SessionPod,
+  sessionMixGroupId,
   type SessionPodChangeEvent,
   type SessionPodCloseOutcome,
   type IceServersOption,

@@ -26,6 +26,7 @@ export type {
   AutoNegotiateOptions,
   SignalingMessage,
   ParticipantKind,
+  PeerJoinedInfo,
   JoinEvent,
   OfferEvent,
   AnswerEvent,

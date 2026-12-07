@@ -28,6 +28,7 @@ import {
 import {
   VOICE_AGENT_SERVER_PEER_ID,
   VoiceAgentSessionHost,
+  type TtsSourceLostFields,
   type VoiceAgentSessionHostOptions,
 } from './voice-agent-session-host.js'
 import type { VoiceSessionHandler } from './voice-session-handler.js'
@@ -116,6 +117,11 @@ export interface SessionPodOptions {
    * every peer of that session. Pick the speaker with {@link SessionPod.setTtsSource}.
    */
   ttsBroadcast?: boolean
+  /**
+   * `ttsBroadcast` only: the speaker peer of `sessionId` left (its queued reply is already
+   * discarded). Pick a remaining peer with {@link SessionPod.setTtsSource}.
+   */
+  onTtsSourceLost?: (sessionId: string, fields: TtsSourceLostFields) => void
   /**
    * Session mix group prefix. Each room's host gets `defaultMixGroupId: "<prefix>:<sessionId>"`, so
    * the peers of one session hear each other (never themselves) plus the agent. Scoped per session
@@ -419,6 +425,9 @@ export class SessionPod {
       clientMixGraph,
       clientMixerWarn: this.options.clientMixerWarn,
       ttsBroadcast: this.options.ttsBroadcast,
+      onTtsSourceLost: this.options.onTtsSourceLost
+        ? (fields) => this.options.onTtsSourceLost?.(sessionId, fields)
+        : undefined,
       defaultMixGroupId: this.options.defaultMixGroupId
         ? sessionMixGroupId(this.options.defaultMixGroupId, sessionId)
         : undefined,
@@ -677,10 +686,10 @@ export class SessionPod {
    * (`null` = nobody). Throws for an unknown session, or `TTS_BROADCAST_REQUIRES_OPTION` without
    * `ttsBroadcast`.
    */
-  setTtsSource(sessionId: string, clientId: string | null): void {
+  setTtsSource(sessionId: string, clientId: string | null): number {
     const slot = this.slots.get(sessionId)
     if (!slot) throw new Error(`SessionPod.setTtsSource: unknown session ${sessionId}`)
-    slot.host.setTtsSource(clientId)
+    return slot.host.setTtsSource(clientId)
   }
 
   /** Per-listener mute via the shared pod mix graph. */

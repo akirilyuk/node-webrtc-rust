@@ -893,6 +893,11 @@ export declare class JsVoiceAgent {
   /** Forget the enrolled caller voice (speaker gate); the next utterances enroll again. */
   resetSpeakerEnrollment(): void
   /**
+   * Multi-party listener: another agent's reply is (or is no longer) playing to this client;
+   * barge-in gates treat it as this agent speaking.
+   */
+  setSharedReplyActive(active: boolean): Promise<void>
+  /**
    * Cancels every `sendTextToTts` called before this call (queued or on its way to the
    * queue); the cut is taken synchronously at call time.
    */

@@ -390,6 +390,11 @@ export class ClientAudioMixer {
   private ttsSource: string | null = null
   /** `ttsBroadcast`: full sidecar frames from peers that are not the TTS source (dropped). */
   private ttsBroadcastDropped = 0
+  /**
+   * `ttsBroadcast`: queued frames of an old speaker's reply discarded from every listener queue
+   * because the speaker left or the embedder moved the source (hand-over).
+   */
+  private ttsHandoverDiscarded = 0
 
   constructor(options?: ClientAudioMixerOptions) {
     this.graph = options?.graph ?? new AudioMixGraph()
@@ -461,8 +466,9 @@ export class ClientAudioMixer {
   unregisterPeer(peerId: string): void {
     if (!this.registered.has(peerId)) return
     this.stopMixPump(peerId)
-    // The speaker left: nobody is heard until the embedder picks a new source.
-    if (this.ttsSource === peerId) this.ttsSource = null
+    // The speaker left: its in-flight reply is cancelled in every listener queue (counted), and
+    // nobody is heard until the embedder picks a new source.
+    if (this.ttsBroadcast && this.ttsSource === peerId) this.dropSourceReply()
     this.graph.removeInput(peerId)
     this.queueWatch.delete(peerId)
     this.graph.removeFromGroup(peerId)
@@ -477,22 +483,48 @@ export class ClientAudioMixer {
 
   /**
    * `ttsBroadcast` only: chooses the peer whose sidecar TTS every listener's pump plays
-   * (`null` = nobody). Frames queued before the change keep playing; later frames from any
-   * other peer are dropped and counted. Throws when the mixer was built without `ttsBroadcast`.
+   * (`null` = nobody). Moving the source to another peer (hand-over) discards the old speaker's
+   * reply still queued in every listener queue, so it never overlaps the new speaker's reply;
+   * the discarded frames are counted (`handoverDiscardedFrames`) and returned. Later frames from
+   * any non-source peer are dropped and counted. Setting the current source again is a no-op.
+   * Throws when the mixer was built without `ttsBroadcast`.
    */
-  setTtsSource(peerId: string | null): void {
+  setTtsSource(peerId: string | null): number {
     if (!this.ttsBroadcast) {
       throw new Error('ClientAudioMixer.setTtsSource requires the ttsBroadcast option')
     }
+    if (peerId === this.ttsSource) return 0
+    const discarded = this.dropSourceReply()
     this.ttsSource = peerId
+    return discarded
+  }
+
+  /** Cancels the current source's queued reply everywhere and clears the source. Returns frames discarded. */
+  private dropSourceReply(): number {
+    const source = this.ttsSource
+    if (source == null) return 0
+    let n = 0
+    for (const [listenerId, listener] of this.peers)
+      n += this.discardListenerTts(listenerId, listener)
+    const sourceState = this.peers.get(source)
+    if (sourceState) sourceState.sidecarLeftover = Buffer.alloc(0)
+    this.ttsHandoverDiscarded += n
+    this.ttsSource = null
+    return n
   }
 
   /** Broadcast state: current TTS source and sidecar frames dropped from non-source peers. */
-  ttsBroadcastStats(): { enabled: boolean; source: string | null; droppedFrames: number } {
+  ttsBroadcastStats(): {
+    enabled: boolean
+    source: string | null
+    droppedFrames: number
+    handoverDiscardedFrames: number
+  } {
     return {
       enabled: this.ttsBroadcast,
       source: this.ttsSource,
       droppedFrames: this.ttsBroadcastDropped,
+      handoverDiscardedFrames: this.ttsHandoverDiscarded,
     }
   }
 

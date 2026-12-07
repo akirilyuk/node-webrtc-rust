@@ -113,6 +113,38 @@ describe.skipIf(!nativeAvailable())('ClientAudioMixer ttsBroadcast (native pump)
     }
   })
 
+  it('N3: the speaker unregistering mid-reply stops every feed within a bound; heard + discarded = reply', async () => {
+    const graph = new AudioMixGraph()
+    const mixer = new ClientAudioMixer({ graph, ttsBroadcast: true })
+    const a = addPeer(mixer, graph, 'a')
+    const b = addPeer(mixer, graph, 'b')
+    const c = addPeer(mixer, graph, 'c')
+    cleanups.push(() => {
+      for (const id of ['a', 'b', 'c']) mixer.unregisterPeer(id)
+      for (const p of [a, b, c]) p.pcOut.setWriteSampleTee(null)
+    })
+    mixer.setTtsSource('a')
+    const REPLY = 100
+    for (let i = 0; i < REPLY; i++) a.drain(tagged(1_000 + i))
+    expect(await until(() => b.nonSilent().length >= 10 && c.nonSilent().length >= 10, 5_000)).toBe(
+      true,
+    )
+    mixer.unregisterPeer('a')
+    const atLeave = [b.nonSilent().length, c.nonSilent().length]
+    await sleep(500)
+    const final = [b.nonSilent().length, c.nonSilent().length]
+    // At most the frame already inside each pump's write when the queue was emptied.
+    for (let i = 0; i < 2; i++) expect(final[i] - atLeave[i]).toBeLessThanOrEqual(1)
+    for (const p of [b, c]) {
+      const h = p.nonSilent()
+      expect(h).toEqual(Array.from({ length: h.length }, (_, i) => 1_000 + i))
+    }
+    const stats = mixer.ttsBroadcastStats()
+    expect(stats.source).toBeNull()
+    // Every frame of the reply is heard or discarded, per listener; none lost, none replayed.
+    expect(final[0] + final[1] + stats.handoverDiscardedFrames).toBe(2 * REPLY)
+  })
+
   it('a non-speaker TTS reaches nobody', async () => {
     const { mixer, a, b } = setup()
     for (let i = 0; i < 20; i++) b.drain(tagged(7_000))

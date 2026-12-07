@@ -3,6 +3,13 @@ import type { JsMediaStreamTrack } from '@node-webrtc-rust/bindings'
 import { debugFn } from './debug'
 import { MediaStreamTrack } from './MediaStreamTrack'
 
+/** One received DTMF tone. */
+export interface DtmfEvent {
+  trackId: string
+  /** `0-9`, `*`, `#` or `A`-`D`. */
+  digit: string
+}
+
 /**
  * Remote audio track with Opus → PCM decode via {@link readSample}.
  *
@@ -28,6 +35,23 @@ export class RemoteAudioTrack extends MediaStreamTrack {
    */
   setReadSampleTee(callback: ((data: Buffer, durationMs: number) => void) | null): void {
     this.remoteNative.setReadSampleTee(callback ?? undefined)
+  }
+
+  /**
+   * Registers a listener for RFC 4733 DTMF digits received on this track: one call per tone
+   * with `{ trackId, digit }` (`digit` is one of `0-9*#A-D`). Digits are detected while the
+   * track is being read ({@link readSample} or the native inbound loop). Pass `null` to
+   * clear.
+   */
+  onDtmf(listener: ((event: DtmfEvent) => void) | null): void {
+    if (listener === null) {
+      this.remoteNative.setDtmfListener(undefined)
+      return
+    }
+    const trackId = this.id
+    this.remoteNative.setDtmfListener((digit: string) => {
+      listener({ trackId, digit })
+    })
   }
 
   /**

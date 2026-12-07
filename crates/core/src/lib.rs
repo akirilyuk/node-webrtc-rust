@@ -5,6 +5,7 @@
 pub mod config;
 pub mod data_channel;
 pub mod debug;
+pub mod dtmf;
 pub mod error;
 pub mod events;
 pub(crate) mod ice_resolve;
@@ -20,6 +21,7 @@ pub mod rtp_transceiver;
 pub use config::*;
 pub use data_channel::*;
 pub use debug::{debug_event, debug_fn, is_debug_enabled, set_debug_enabled};
+pub use dtmf::{DtmfDigit, DtmfOptions, DtmfSendResult};
 pub use error::CoreError;
 pub use events::*;
 pub use ice_resolve::prewarm_ice_servers;

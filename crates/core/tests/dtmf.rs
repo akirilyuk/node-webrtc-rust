@@ -635,8 +635,8 @@ async fn cancelled_send_dtmf_resumes_audio() {
             .timestamp
             .wrapping_sub(got[last_event].timestamp);
         assert!(
-            delta >= duration && delta < u32::MAX / 2,
-            "first audio ts is {delta} after the event start, event duration {duration}"
+            delta >= duration && delta <= duration + 160,
+            "first audio ts is {delta} after the event start, event duration {duration} (expected duration, or +160 if the last stamped packet was cut mid-write)"
         );
     }
     // The gate is free again: a new send is not blocked.

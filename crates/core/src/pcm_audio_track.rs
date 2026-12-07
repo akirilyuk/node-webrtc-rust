@@ -315,7 +315,7 @@ impl PcmAudioTrackLocal {
 
     /// One tone: a packet every 20 ms with the duration so far, the last one repeated
     /// [`DTMF_END_PACKETS`] times with the end bit. All packets carry the event's start
-    /// timestamp; the media clock moves by one packet interval per packet sent
+    /// timestamp; the media clock moves by one packet interval per packet stamped
     /// (`dtmf_pending_samples`), also when the send is cancelled part-way.
     async fn send_event(&self, event: u8, duration_ms: u32) -> Result<(), CoreError> {
         let packets = duration_ms.div_ceil(20);
@@ -380,6 +380,10 @@ impl PcmAudioTrackLocal {
                 .map_err(|e| CoreError::Track(e.to_string()))?
                 .pop()
                 .ok_or_else(|| CoreError::Track("empty DTMF packet".to_owned()))?;
+            // The packet owns its sequence number from here; count its interval now so a cancel
+            // during write_rtp can never leave the clock behind what is on the wire.
+            self.dtmf_pending_samples
+                .fetch_add(DTMF_SAMPLES_PER_PACKET, Ordering::SeqCst);
             packet.header.payload_type = pt;
             packet.header.ssrc = ssrc;
             packet.header.marker = marker;
@@ -389,8 +393,6 @@ impl PcmAudioTrackLocal {
             .write_rtp(&packet)
             .await
             .map_err(|e| CoreError::Track(e.to_string()))?;
-        self.dtmf_pending_samples
-            .fetch_add(DTMF_SAMPLES_PER_PACKET, Ordering::SeqCst);
         Ok(())
     }
 

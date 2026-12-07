@@ -1,0 +1,3 @@
+### Added
+
+- **sdk:** `transcribePcm(config, pcm, sampleRate, options?)` in `@node-webrtc-rust/sdk/voice` transcribes a recorded clip (a voice note, up to 10 minutes) in one call, with the same STT settings as `VoiceAgent`. The clip is resampled, sent without real-time pacing and finalized so the last word is never cut. Works with local Sherpa, OpenAI file transcription models, Groq and Azure (clips up to 60 s); vendors that only offer a realtime streaming socket reject with `unsupported_vendor`. Failures are a typed `TranscribePcmError` (`invalid_input`, `vendor_rate_limited`, `vendor_key_invalid`, `vendor_timeout`, `vendor_error`, `unsupported_vendor`) whose message never contains the API key.

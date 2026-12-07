@@ -41,11 +41,11 @@ pub use rtp_receiver::JsRtpReceiver;
 pub use rtp_sender::JsRtpSender;
 pub use rtp_transceiver::{JsRTCRtpTransceiverInit, JsRtpTransceiver};
 pub use speech::{
-    decode_ogg_opus, encode_ogg_opus, preload_language_id, synthesize_tts, tts_engine_text,
-    JsBargeInConfig, JsEventDeliveryMode, JsOggOpusDecoded, JsSessionAudioFormat,
+    decode_ogg_opus, encode_ogg_opus, preload_language_id, synthesize_tts, transcribe_pcm,
+    tts_engine_text, JsBargeInConfig, JsEventDeliveryMode, JsOggOpusDecoded, JsSessionAudioFormat,
     JsSessionFinalizeResult, JsSessionRecorder, JsSpeechEvent, JsSpeechEventType, JsSttConfig,
-    JsSttVendor, JsTtsConfig, JsTtsEngineText, JsTtsSynthesis, JsTtsVendor, JsVadConfig,
-    JsVadSampleRate, JsVoiceAgent, JsVoiceAgentConfig,
+    JsSttVendor, JsTranscribeOptions, JsTranscription, JsTtsConfig, JsTtsEngineText,
+    JsTtsSynthesis, JsTtsVendor, JsVadConfig, JsVadSampleRate, JsVoiceAgent, JsVoiceAgentConfig,
 };
 
 #[napi]

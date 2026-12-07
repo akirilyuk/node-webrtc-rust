@@ -90,15 +90,6 @@ async fn build_peer(codecs: Vec<RTCRtpCodecParameters>, defaults: bool) -> Arc<R
     for c in codecs {
         engine.register_codec(c, RTPCodecType::Audio).unwrap();
     }
-    engine
-        .register_header_extension(
-            webrtc::rtp_transceiver::rtp_codec::RTCRtpHeaderExtensionCapability {
-                uri: webrtc::sdp::extmap::SDES_MID_URI.to_owned(),
-            },
-            RTPCodecType::Audio,
-            None,
-        )
-        .unwrap();
     let registry = register_default_interceptors(Registry::new(), &mut engine).unwrap();
     let mut setting = SettingEngine::default();
     setting.set_include_loopback_candidate(true);
@@ -313,7 +304,7 @@ async fn send_dtmf_produces_rfc4733_packets_in_the_audio_sequence_space() {
     // Every packet on the SSRC carries the same SDES MID extension (id and value).
     let mid_of = |p: &Received| p.mid.clone();
     let audio_mid = mid_of(audio_pkts[0]);
-    assert!(audio_mid.is_some(), "audio packets carry no MID extension");
+    // Parity: default peers negotiate no MID (both absent); when negotiated, same value.
     for e in &events {
         assert_eq!(
             mid_of(e),

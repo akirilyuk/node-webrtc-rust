@@ -21,7 +21,7 @@ use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::signaling_state::RTCSignalingState;
 use webrtc::peer_connection::RTCPeerConnection;
 use webrtc::rtp_transceiver::rtp_codec::{
-    RTCRtpCodecCapability, RTCRtpCodecParameters, RTCRtpHeaderExtensionCapability, RTPCodecType,
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
 use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirection;
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
@@ -381,16 +381,6 @@ fn shared_api() -> Result<Arc<API>, CoreError> {
             ..Default::default()
         },
         RTPCodecType::Audio,
-    )?;
-
-    // SDES MID: every packet of a sender (audio and telephone-event) carries it when the
-    // remote offers or accepts it.
-    media_engine.register_header_extension(
-        RTCRtpHeaderExtensionCapability {
-            uri: ::webrtc::sdp::extmap::SDES_MID_URI.to_owned(),
-        },
-        RTPCodecType::Audio,
-        None,
     )?;
 
     let mut registry = Registry::new();

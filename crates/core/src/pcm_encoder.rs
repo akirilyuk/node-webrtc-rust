@@ -6,6 +6,7 @@ use std::time::Duration;
 use audiopus::coder::Encoder;
 use audiopus::{Application, Bitrate, Channels, SampleRate};
 use bytes::Bytes;
+use node_webrtc_rust_mixer::{AudioCodec, Frame, G711Encoder, G711Law};
 use webrtc::api::media_engine::MIME_TYPE_OPUS;
 use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecParameters;
 
@@ -176,6 +177,15 @@ impl NegotiatedAudioFormat {
     fn is_opus(&self) -> bool {
         self.mime_type.to_ascii_lowercase().contains("opus")
     }
+
+    /// G.711 law when the negotiated codec is PCMU or PCMA.
+    pub fn g711_law(&self) -> Option<G711Law> {
+        match AudioCodec::from_mime(&self.mime_type) {
+            Some(AudioCodec::Pcmu) => Some(G711Law::Mu),
+            Some(AudioCodec::Pcma) => Some(G711Law::A),
+            _ => None,
+        }
+    }
 }
 
 /// Encode bitrate for a packet of `duration_ms`, capped so the payload stays within
@@ -239,6 +249,8 @@ impl PcmEncoder {
     ) -> Result<(Bytes, Duration), CoreError> {
         if format.is_opus() {
             self.encode_opus(format, pcm, duration)
+        } else if let Some(law) = format.g711_law() {
+            encode_g711(law, format, pcm, duration)
         } else {
             Err(CoreError::Track(format!(
                 "PCM writeSample does not support negotiated codec {} yet",
@@ -313,6 +325,38 @@ impl PcmEncoder {
 
         Ok((Bytes::copy_from_slice(&state.opus_scratch[..len]), duration))
     }
+}
+
+/// 48 kHz stereo PCM to G.711: downmix, decimate by 6, companding (mixer `G711Encoder`).
+/// 20 ms yields 160 bytes (RTP timestamp step 160 at 8 kHz).
+fn encode_g711(
+    law: G711Law,
+    format: &NegotiatedAudioFormat,
+    pcm: &[u8],
+    duration: Duration,
+) -> Result<(Bytes, Duration), CoreError> {
+    if format.clock_rate != 8_000 {
+        return Err(CoreError::Track(format!(
+            "G.711 encoder supports 8 kHz only (negotiated {} Hz)",
+            format.clock_rate
+        )));
+    }
+    let samples_per_channel = samples_per_channel_for_duration(duration, pcm.len())?;
+    if pcm.len() != samples_per_channel * 4
+        || samples_per_channel == 0
+        || samples_per_channel % 6 != 0
+    {
+        return Err(CoreError::Track(format!(
+            "PCM length {} is not a whole number of 8 kHz G.711 samples (6 input samples each)",
+            pcm.len()
+        )));
+    }
+    let frame = Frame {
+        pcm: Bytes::copy_from_slice(pcm),
+        timestamp_us: None,
+    };
+    let payload = G711Encoder::new(law).encode_frame(&frame);
+    Ok((Bytes::from(payload), duration))
 }
 
 fn samples_per_channel_for_duration(
@@ -573,7 +617,7 @@ a=fmtp:111 minptime=10;useinbandfec=1;sprop-stereo=1\r\n\
     fn encode_rejects_unsupported_codec() {
         let encoder = PcmEncoder::new().unwrap();
         let format = NegotiatedAudioFormat {
-            mime_type: "audio/pcmu".to_owned(),
+            mime_type: "audio/G722".to_owned(),
             clock_rate: 8_000,
             channels: 1,
         };
@@ -667,5 +711,65 @@ a=fmtp:111 minptime=10;useinbandfec=1;sprop-stereo=1\r\n\
             .unwrap();
 
         assert_ne!(silent_opus, tone_opus);
+    }
+
+    fn g711_format(mime: &str) -> NegotiatedAudioFormat {
+        NegotiatedAudioFormat {
+            mime_type: mime.to_owned(),
+            clock_rate: 8_000,
+            channels: 0,
+        }
+    }
+
+    fn tone_20ms() -> Vec<u8> {
+        let mut pcm = Vec::with_capacity(3_840);
+        for i in 0..960 {
+            let s =
+                (10_000.0 * (std::f64::consts::TAU * 1000.0 * i as f64 / 48_000.0).sin()) as i16;
+            pcm.extend_from_slice(&s.to_le_bytes());
+            pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        pcm
+    }
+
+    #[test]
+    fn g711_encodes_20ms_to_160_bytes_and_matches_mixer_encoder() {
+        let encoder = PcmEncoder::new().unwrap();
+        let pcm = tone_20ms();
+        for (mime, law) in [("audio/PCMU", G711Law::Mu), ("audio/PCMA", G711Law::A)] {
+            let (payload, duration) = encoder
+                .encode(&g711_format(mime), &pcm, Duration::from_millis(20))
+                .unwrap();
+            assert_eq!(payload.len(), 160, "{mime}");
+            assert_eq!(duration, Duration::from_millis(20));
+            let frame = Frame {
+                pcm: Bytes::from(pcm.clone()),
+                timestamp_us: None,
+            };
+            assert_eq!(payload.as_ref(), G711Encoder::new(law).encode_frame(&frame));
+        }
+    }
+
+    #[test]
+    fn g711_rejects_non_8khz_and_bad_lengths() {
+        let encoder = PcmEncoder::new().unwrap();
+        let mut bad = g711_format("audio/PCMU");
+        bad.clock_rate = 48_000;
+        assert!(encoder
+            .encode(&bad, &tone_20ms(), Duration::from_millis(20))
+            .is_err());
+        // 5 ms = 240 samples per channel = 40 G.711 samples: valid.
+        let (p, _) = encoder
+            .encode(
+                &g711_format("audio/PCMA"),
+                &tone_20ms()[..960],
+                Duration::from_millis(5),
+            )
+            .unwrap();
+        assert_eq!(p.len(), 40);
+        // Length that is not a multiple of 6 samples per channel.
+        assert!(encoder
+            .encode(&g711_format("audio/PCMU"), &[0u8; 20], Duration::ZERO)
+            .is_err());
     }
 }

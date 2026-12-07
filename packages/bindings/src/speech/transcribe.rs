@@ -740,14 +740,22 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sherpa_keeps_every_word_at_every_cut_after_speech_end() {
-        let Ok(model_path) = std::env::var("SHERPA_STT_MODEL_PATH") else {
-            eprintln!("skip: SHERPA_STT_MODEL_PATH is not set");
-            return;
+        // Locally the test skips without a model; in CI a skip would pass without proof.
+        let in_ci = std::env::var("CI").is_ok_and(|v| v == "true");
+        let model_path = std::env::var("SHERPA_STT_MODEL_PATH").ok();
+        let missing = match &model_path {
+            None => Some("SHERPA_STT_MODEL_PATH is not set".to_string()),
+            Some(p) if !std::path::Path::new(p).is_dir() => {
+                Some(format!("SHERPA_STT_MODEL_PATH is not a directory: {p}"))
+            }
+            Some(_) => None,
         };
-        if !std::path::Path::new(&model_path).is_dir() {
-            eprintln!("skip: SHERPA_STT_MODEL_PATH is not a directory: {model_path}");
+        if let Some(why) = missing {
+            assert!(!in_ci, "CI=true needs the Sherpa STT model: {why}");
+            eprintln!("skip: {why}");
             return;
         }
+        let model_path = model_path.unwrap();
         assert_eq!(FOUR_FIVE_SIX.len(), 85_760, "unexpected fixture size");
         let mut cfg = config(SttVendor::LocalSherpa);
         cfg.model_path = Some(model_path);

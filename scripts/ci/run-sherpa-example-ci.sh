@@ -224,11 +224,11 @@ run_rust_ignored() {
     "sherpa rust stt_finalize_last_word_test" -- \
     cargo test -p node-webrtc-rust-vendor-sherpa-onnx --test stt_finalize_last_word_test -- \
       --nocapture --test-threads=1
-  # transcribePcm on the real model: every word kept at each cut after speech end (16k + 48k).
+  # transcribePcm unit tests, including the real model: every word kept at each cut after speech
+  # end (16k + 48k). Under CI=true the real-model test fails (not skips) without the model.
   bash "$CI_STEP" --timeout "$DEFAULT_SHERPA_RUST_IGNORED_TIMEOUT_SEC" \
-    "bindings transcribe_pcm sherpa cuts" -- \
-    cargo test -p node-webrtc-rust-bindings --lib \
-      speech::transcribe::tests::sherpa_keeps_every_word_at_every_cut_after_speech_end -- \
+    "bindings transcribe_pcm tests (incl. sherpa cuts)" -- \
+    cargo test -p node-webrtc-rust-bindings --lib speech::transcribe::tests -- \
       --nocapture --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_SHERPA_RUST_IGNORED_TIMEOUT_SEC" \
     "sherpa rust stt_concurrent_equals_serial_test --ignored" -- \

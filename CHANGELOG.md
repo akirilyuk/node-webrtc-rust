@@ -8,6 +8,25 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-08
+
+### Added
+
+- **helpers:** answer mode. `VoiceAgentSessionHost.acceptOffer(peerId, offerSdp, { dtlsRole, gatherTimeoutMs })` (and `SessionPod.acceptOffer(sessionId, …)`) answers a remote SDP offer, for example a telephony gateway's call, with no signaling and no data channels. ICE is gathered fully (bounded, default 5 s) and the answer SDP is returned, so the caller sends one non-trickle answer. The agent starts on `connected` once the outbound gate is open: answer-mode peers start with the gate closed (no RTP is sent and the agent produces nothing, so the greeting is not lost) until `setOutboundEnabled(peerId, true)`. An answer-mode peer is never re-offered; a transport loss past `transportDisconnectGraceMs` closes it. `hangup(peerId)` ends it with reason `hangup`. Failures throw a typed `AcceptOfferError` (`host_closing`, `peer_exists`, `data_only`, `rejected`, `gather_timeout`) after closing anything half-built. Offer-mode peers are unchanged.
+- **sdk / bindings / core:** `RTCConfiguration.dtlsRole` (`auto` | `client` | `server`, default `auto`) sets the DTLS role used when the peer answers (`a=setup:active` for `client`, `passive` for `server`; `auto` keeps the stack default, `passive` to an ICE-lite offer). An unknown value throws `InvalidDtlsRoleError` in the SDK and an `InvalidArg` error at the native boundary.
+- **examples:** `voice-agent-echo-pod` `start:answer-mode` shows `acceptOffer`, the outbound gate and `hangup` against a local peer that plays the gateway.
+- **helpers:** `AGENT_START_SETTLE_TIMEOUT_MS` export.
+
+### Changed
+
+- **sdk:** `RTCPeerConnection.gatheringComplete()` on a local **answer** without ICE credentials throws `AnswerIceCredentialsMissingError` instead of retrying with an ICE restart (an answerer cannot restart ICE). Offers still retry as before.
+- **examples:** The sherpa roundtrip test phrases were requalified against the recognizer with two independent 3000-synthesis sweeps each, using exactly the criterion their record declares (similarity threshold, and `--keyword` only where the record used it). The record `stt-phrase-qualification.json` now lists each sweep in `sweepResults`, and `stt-phrase-qualification.test.ts` fails a judged phrase that missed in any of them.
+- **examples:** The concurrent roundtrip leg "bravo four five six" (keyword `four`) is replaced by "just a moment please" (keyword `moment`), because "bravo" missed its keyword once in 3000 in one of the two sweeps. "wait a moment please" (keyword `wait`, 3 misses in 6000) left the record, and "just a moment please" had no miss in 2 x 3000.
+
+### Fixed
+
+- **helpers:** a peer that disconnects or hangs up while `VoiceAgent.start` is still running (offer mode and answer mode) no longer quarantines the session lease or asks for a pod recycle. Teardown waits for start to settle, bounded by `AGENT_START_SETTLE_TIMEOUT_MS` (30 s), then stops the agent; a start that failed counts as a clean release. Only a stop that fails, or a start that hangs past the bound, still quarantines, and a start that settles late clears that quarantine once the agent is stopped.
+
 ## [0.26.0] - 2026-12-08
 
 ### Added

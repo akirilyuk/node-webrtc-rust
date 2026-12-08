@@ -471,13 +471,20 @@ describe.skipIf(!nativeAvailable())(
       })
       await hostSignaling.connect()
       const lost: Array<{ peerId: string; discardedFrames: number; at: number }> = []
+      // B's server writes, in write order (one tee queue per track); lossIdx = writes seen when
+      // the source loss reached JS.
+      const serverWrites: number[] = []
+      let lossIdx = -1
       host = new VoiceAgentSessionHost(hostSignaling, defaultIceConfig.iceServers, {
         voiceConfig: { stt: { provider: 'mock' }, tts: { provider: 'mock' } },
         sessionMode: 'voice',
         sessionBudget: new VoiceSessionBudget(4),
         ttsBroadcast: true,
         defaultMixGroupId: SESSION_ID,
-        onTtsSourceLost: (fields) => lost.push({ ...fields, at: Date.now() }),
+        onTtsSourceLost: (fields) => {
+          lost.push({ ...fields, at: Date.now() })
+          if (lossIdx < 0) lossIdx = serverWrites.length
+        },
       }) as HostAccess
 
       const a = await connectClient(wsUrl, PEER_A)
@@ -509,27 +516,34 @@ describe.skipIf(!nativeAvailable())(
           peers: Map<string, { pcOutbound?: LocalAudioTrack }>
         }
       ).peers.get(PEER_B)!
-      const serverWrites: Array<{ t: number; p: number }> = []
       bState.pcOutbound!.setWriteSampleTee((data) => {
         const l: number[] = []
         const r: number[] = []
         appendStereoChannels(l, r, Buffer.from(data as Uint8Array))
-        serverWrites.push({ t: Date.now(), p: goertzelPower(Int16Array.from(l), MOCK_TTS_HZ) })
+        serverWrites.push(goertzelPower(Int16Array.from(l), MOCK_TTS_HZ))
       })
       clients.splice(clients.indexOf(a), 1)
       closeClient(a)
       await waitUntil('source lost', () => lost.length >= 1, 15_000)
       expect(lost.map((f) => f.peerId)).toEqual([PEER_A])
-      const lostAt = lost[0]!.at
-      // Product oracle: from the loss on, B's pump writes silence (at most the frame in flight).
+      // Product oracle, by write order (tee calls arrive in write order; their arrival time is not
+      // the write time): once B's pump has written its first all-zero frame after the loss, it
+      // writes no reply frame again.
       await waitUntil(
         '50 server frames after loss',
-        () => serverWrites.filter((w) => w.t >= lostAt).length >= 50,
+        () => lossIdx >= 0 && serverWrites.length - lossIdx >= 50,
         5_000,
       )
       bState.pcOutbound!.setWriteSampleTee(null)
-      const toneWrites = serverWrites.filter((w) => w.t >= lostAt && w.p > TTS_ENERGY_POWER_MIN)
-      expect(toneWrites.length).toBeLessThanOrEqual(1)
+      const firstZero = serverWrites.findIndex((p, i) => i >= lossIdx && p === 0)
+      const writesLog = serverWrites
+        .slice(Math.max(0, lossIdx - 3), lossIdx + 50)
+        .map((p) => (p > TTS_ENERGY_POWER_MIN ? 'T' : p === 0 ? '0' : '~'))
+        .join('')
+      expect(firstZero, `no all-zero write after the loss: ${writesLog}`).toBeGreaterThanOrEqual(0)
+      const toneAfterZero = serverWrites.slice(firstZero).filter((p) => p > TTS_ENERGY_POWER_MIN)
+      expect(toneAfterZero.length, `reply written after the loss: ${writesLog}`).toBe(0)
+      console.log(`[n3] B writes from loss-3 (T tone, 0 zero, ~ other): ${writesLog}`)
       // Client side: the frames already on the wire and the Opus decoder's tail leave a low
       // residue (measured: <= RESIDUE_SETTLE_MAX_FRAMES); it must end, then stay absent.
       await settleResidue(rxB, 'B after loss')

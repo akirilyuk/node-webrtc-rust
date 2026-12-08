@@ -100,6 +100,7 @@ async function packetsFromServer(pc: RTCPeerConnection): Promise<number> {
 describe.skipIf(typeof RTCPeerConnection !== 'function')('session host answer mode', () => {
   let server: SignalingServer
   let pod: SessionPod
+  const budget = new VoiceSessionBudget(4)
   const connected: string[] = []
   const transportReady: string[] = []
   const disconnected: Array<{ peerId: string; reason: PeerDisconnectReason }> = []
@@ -120,7 +121,7 @@ describe.skipIf(typeof RTCPeerConnection !== 'function')('session host answer mo
       sessionMode: 'voice',
       teardownIdleSessions: false,
       voiceConfig: { stt: { provider: 'mock' }, tts: { provider: 'mock' } },
-      sessionBudget: new VoiceSessionBudget(4),
+      sessionBudget: budget,
       log: (line) => {
         logs.push(line)
       },
@@ -227,7 +228,9 @@ describe.skipIf(typeof RTCPeerConnection !== 'function')('session host answer mo
   it('a bad offer SDP closes everything and frees the budget slot', async () => {
     const sessionId = 'session-answer-bad-sdp'
     await pod.ensureSession(sessionId)
+    const before = budget.snapshot().active
     await expect(pod.acceptOffer(sessionId, 'bad-peer', 'not an sdp')).rejects.toBeTruthy()
+    await waitFor(() => budget.snapshot().active === before, 5_000, 'budget lease released')
     // The slot is free again: a valid offer for the same peer id is answered.
     const caller = new RTCPeerConnection(defaultIceConfig)
     try {
@@ -322,6 +325,7 @@ describe.skipIf(typeof RTCPeerConnection !== 'function')('session host answer mo
     const sessionId = 'session-answer-race'
     const peerId = 'wa-call-race'
     await pod.ensureSession(sessionId)
+    const before = budget.snapshot().active
     const first = await makeCaller('race-1')
     const second = await makeCaller('race-2')
     try {
@@ -337,6 +341,7 @@ describe.skipIf(typeof RTCPeerConnection !== 'function')('session host answer mo
         'hangup',
       ])
 
+      await waitFor(() => budget.snapshot().active === before, 5_000, 'budget lease released')
       const again = await pod.acceptOffer(sessionId, peerId, second.offerSdp)
       expect(again).toMatch(/^m=audio /m)
       await pod.hangup(sessionId, peerId)
@@ -350,6 +355,7 @@ describe.skipIf(typeof RTCPeerConnection !== 'function')('session host answer mo
     const sessionId = 'session-answer-gather'
     const peerId = 'wa-call-gather'
     await pod.ensureSession(sessionId)
+    const before = budget.snapshot().active
     const first = await makeCaller('gather-1')
     const second = await makeCaller('gather-2')
     const stuck = vi
@@ -362,6 +368,7 @@ describe.skipIf(typeof RTCPeerConnection !== 'function')('session host answer mo
       ).rejects.toMatchObject({ name: 'AcceptOfferError', code: 'gather_timeout' })
       expect(Date.now() - startedAt).toBeLessThan(1_000)
       stuck.mockRestore()
+      await waitFor(() => budget.snapshot().active === before, 5_000, 'budget lease released')
 
       const answer = await pod.acceptOffer(sessionId, peerId, second.offerSdp)
       expect(answer).toMatch(/^m=audio /m)

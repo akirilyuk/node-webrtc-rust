@@ -116,7 +116,7 @@ fn status_of(message: &str) -> Option<u16> {
 }
 
 /// Class of a vendor failure from the HTTP status in the vendor's own error text.
-fn classify_vendor_message(message: &str) -> SynthesizeCode {
+pub(crate) fn classify_vendor_message(message: &str) -> SynthesizeCode {
     match status_of(message) {
         Some(429) => SynthesizeCode::VendorRateLimited,
         Some(401 | 403) => SynthesizeCode::VendorKeyInvalid,

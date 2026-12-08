@@ -24,12 +24,12 @@ apk add --no-cache \
   tar
 
 # actions/cache invokes /bin/tar; replace BusyBox applet when needed.
-if ! /bin/tar --version 2>/dev/null | head -n 1 | grep -qi 'gnu tar'; then
-  if [[ -x /usr/bin/tar ]] && /usr/bin/tar --version 2>/dev/null | head -n 1 | grep -qi 'gnu tar'; then
+if ! grep -qi 'gnu tar' <<<"$(/bin/tar --version 2>/dev/null | head -n 1)"; then
+  if [[ -x /usr/bin/tar ]] && grep -qi 'gnu tar' <<<"$(/usr/bin/tar --version 2>/dev/null | head -n 1)"; then
     ln -sfn /usr/bin/tar /bin/tar
   fi
 fi
-if ! /bin/tar --version 2>/dev/null | head -n 1 | grep -qi 'gnu tar'; then
+if ! grep -qi 'gnu tar' <<<"$(/bin/tar --version 2>/dev/null | head -n 1)"; then
   echo "install-alpine-native-toolchain: /bin/tar must be GNU tar for Actions cache" >&2
   /bin/tar --version 2>&1 | head -n 5 >&2 || true
   exit 1

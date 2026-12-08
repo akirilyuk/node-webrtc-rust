@@ -75,7 +75,11 @@ function createHost(
   sessionMode: 'voice' | 'voice+data' | 'data-only',
   clientMixGraph?: ClientMixGraph,
   clientMixerWarn?: ClientMixerWarn,
-  extra?: { ttsBroadcast?: boolean; defaultMixGroupId?: string },
+  extra?: {
+    ttsBroadcast?: boolean
+    defaultMixGroupId?: string
+    onTtsSourceLost?: (fields: { peerId: string; discardedFrames: number }) => void
+  },
 ): HostTestAccess {
   const host = new VoiceAgentSessionHost(createStubSignaling() as never, [], {
     voiceConfig: { stt: { provider: 'mock' }, tts: { provider: 'mock' } } as never,
@@ -159,9 +163,209 @@ describe('VoiceAgentSessionHost mix APIs', () => {
       enabled: true,
       source: 'A',
       droppedFrames: 0,
+      handoverDiscardedFrames: 0,
     })
     host.setTtsSource(null)
     expect(host.getClientMixer()!.ttsBroadcastStats().source).toBeNull()
+  })
+
+  it('N3: the speaker leaving reports onTtsSourceLost once; a non-speaker leaving does not', () => {
+    const lost: Array<{ peerId: string; discardedFrames: number }> = []
+    const host = createHost('voice', createMockMixGraph(), undefined, {
+      ttsBroadcast: true,
+      onTtsSourceLost: (fields) => lost.push(fields),
+    })
+    const mixer = host.getClientMixer()!
+    for (const id of ['A', 'B', 'C']) mixer.registerPeer(id)
+    host.setTtsSource('A')
+    const unregister = (id: string): void =>
+      (host as unknown as { unregisterMixPeer: (m: unknown, p: string) => void }).unregisterMixPeer(
+        mixer,
+        id,
+      )
+    unregister('B')
+    expect(lost).toEqual([])
+    unregister('A')
+    expect(lost).toEqual([{ peerId: 'A', discardedFrames: 0 }])
+    expect(mixer.ttsBroadcastStats().source).toBeNull()
+    // Hand-over: the embedder picks the remaining peer; its leave is reported too.
+    host.setTtsSource('C')
+    unregister('C')
+    expect(lost.map((f) => f.peerId)).toEqual(['A', 'C'])
+  })
+
+  describe('N4 shared barge-in (ttsBroadcast)', () => {
+    const bargeIn = { type: 'barge_in' } as never
+    /** Speech events pushed by the test, consumed by the host's forward loop. */
+    function pushStream(): { push: (e: unknown) => void; iterate: () => AsyncGenerator<unknown> } {
+      const queue: unknown[] = []
+      let wake: (() => void) | undefined
+      return {
+        push: (e) => {
+          queue.push(e)
+          wake?.()
+        },
+        iterate: async function* () {
+          for (;;) {
+            while (queue.length > 0) yield queue.shift()
+            await new Promise<void>((r) => (wake = r))
+          }
+        },
+      }
+    }
+    const tick = (): Promise<void> => new Promise((r) => setTimeout(r, 5))
+
+    function setup() {
+      const onSpeechEvent = vi.fn()
+      const host = new VoiceAgentSessionHost(createStubSignaling() as never, [], {
+        voiceConfig: { stt: { provider: 'mock' }, tts: { provider: 'mock' } } as never,
+        sessionMode: 'voice',
+        clientMixGraph: createMockMixGraph(),
+        ttsBroadcast: true,
+        voiceHandler: { onSpeechEvent } as never,
+        sessionBudget: {
+          tryAcquire: () => 'lease-test',
+          release: () => undefined,
+          snapshot: () => ({ active: 0, max: 0, available: 0, rejectedTotal: 0 }),
+        },
+      })
+      const access = host as unknown as {
+        sessions: Map<string, unknown>
+        wireSpeechEvents: (peerId: string, session: unknown) => () => void
+      }
+      const mixer = host.getClientMixer()!
+      const peers = ['A', 'B', 'C'].map((id) => {
+        mixer.registerPeer(id)
+        const stream = pushStream()
+        const agent = {
+          speechEvents: stream.iterate,
+          setSharedReplyActive: vi.fn(async () => undefined),
+          // A flush with `bargeIn.useVad: false` emits barge_in (native behaviour).
+          flushTts: vi.fn(async () => {
+            stream.push(bargeIn)
+          }),
+        }
+        const send = vi.fn()
+        const session = {
+          agent,
+          controlChannel: { readyState: 'open', send },
+          syncChannel: undefined,
+          pc: undefined,
+          bargeFlushesTts: true,
+        }
+        access.sessions.set(id, session)
+        const unwire = access.wireSpeechEvents(id, session)
+        return { id, stream, agent, send, unwire }
+      })
+      host.setTtsSource('A')
+      const [a, b, c] = peers as [(typeof peers)[0], (typeof peers)[0], (typeof peers)[0]]
+      const bargeSends = (p: typeof a): number =>
+        p.send.mock.calls.filter(([m]) => String(m).includes('"barge_in"')).length
+      return { host, mixer, a, b, c, onSpeechEvent, bargeSends }
+    }
+
+    it('listener flags follow the speaker playback; a listener barge flushes the speaker once, one interrupt event', async () => {
+      const { mixer, a, b, onSpeechEvent, bargeSends } = setup()
+      const discard = vi.spyOn(mixer, 'discardQueuedTts')
+      a.stream.push({ type: 'agent_speaking_start' })
+      await tick()
+      expect(b.agent.setSharedReplyActive).toHaveBeenLastCalledWith(true)
+      expect(a.agent.setSharedReplyActive).not.toHaveBeenCalledWith(true)
+
+      b.stream.push(bargeIn)
+      await tick()
+      expect(discard).toHaveBeenCalledWith('A')
+      expect(a.agent.flushTts).toHaveBeenCalledTimes(1)
+      a.stream.push({ type: 'agent_speaking_end' })
+      await tick()
+      expect(b.agent.setSharedReplyActive).toHaveBeenLastCalledWith(false)
+      // One interrupt: B's. The speaker's flush-caused barge_in is not forwarded anywhere.
+      expect(bargeSends(b)).toBe(1)
+      expect(bargeSends(a)).toBe(0)
+      const barges = onSpeechEvent.mock.calls.filter(
+        ([, e]) => (e as { type: string }).type === 'barge_in',
+      )
+      expect(barges).toHaveLength(1)
+      a.unwire()
+      b.unwire()
+    })
+
+    it('two listeners barge on one shared reply → one flush, one interrupt', async () => {
+      const { a, b, c, onSpeechEvent, bargeSends } = setup()
+      a.stream.push({ type: 'agent_speaking_start' })
+      await tick()
+      b.stream.push(bargeIn)
+      await tick()
+      c.stream.push(bargeIn)
+      await tick()
+      expect(a.agent.flushTts).toHaveBeenCalledTimes(1)
+      const bargeCount = (): number =>
+        onSpeechEvent.mock.calls.filter(([, e]) => (e as { type: string }).type === 'barge_in')
+          .length
+      expect(bargeCount()).toBe(1)
+      expect(bargeSends(b) + bargeSends(c)).toBe(1)
+      // The next reply can be interrupted again.
+      a.stream.push({ type: 'agent_speaking_start' })
+      await tick()
+      c.stream.push(bargeIn)
+      await tick()
+      expect(a.agent.flushTts).toHaveBeenCalledTimes(2)
+      expect(bargeCount()).toBe(2)
+      for (const p of [a, b, c]) p.unwire()
+    })
+
+    it('shared-reply flags apply in issue order', async () => {
+      const { a, b, c } = setup()
+      // Let setup()'s chained `false` (setTtsSource) reach the agent first.
+      await tick()
+      let release!: () => void
+      const first = new Promise<undefined>((r) => (release = () => r(undefined)))
+      b.agent.setSharedReplyActive.mockImplementationOnce(() => first)
+      a.stream.push({ type: 'agent_speaking_start' })
+      await tick()
+      a.stream.push({ type: 'agent_speaking_end' })
+      await tick()
+      // setup()'s setTtsSource('A') issued one `false`; of start/end only `true` has reached the
+      // agent: `false` waits behind it, so it can never land first.
+      const callsAfterSetup = b.agent.setSharedReplyActive.mock.calls.length
+      expect(callsAfterSetup).toBe(2)
+      expect(b.agent.setSharedReplyActive.mock.calls.at(-1)).toEqual([true])
+      release()
+      await tick()
+      expect(b.agent.setSharedReplyActive.mock.calls.length).toBe(callsAfterSetup + 1)
+      expect(b.agent.setSharedReplyActive.mock.calls.at(-1)).toEqual([false])
+      for (const p of [a, b, c]) p.unwire()
+    })
+
+    it("the speaker's own user barge is still forwarded once; flags clear on hand-over", async () => {
+      const { host, a, b, bargeSends } = setup()
+      a.stream.push({ type: 'agent_speaking_start' })
+      await tick()
+      a.stream.push(bargeIn)
+      await tick()
+      expect(bargeSends(a)).toBe(1)
+      expect(a.agent.flushTts).not.toHaveBeenCalled()
+      host.setTtsSource('B')
+      await tick()
+      expect(b.agent.setSharedReplyActive).toHaveBeenLastCalledWith(false)
+      expect(a.agent.setSharedReplyActive).toHaveBeenLastCalledWith(false)
+      a.unwire()
+      b.unwire()
+    })
+  })
+
+  it('N3: without ttsBroadcast no source-lost event fires', () => {
+    const lost: unknown[] = []
+    const host = createHost('voice', createMockMixGraph(), undefined, {
+      onTtsSourceLost: (fields) => lost.push(fields),
+    })
+    const mixer = host.getClientMixer()!
+    mixer.registerPeer('A')
+    ;(host as unknown as { unregisterMixPeer: (m: unknown, p: string) => void }).unregisterMixPeer(
+      mixer,
+      'A',
+    )
+    expect(lost).toEqual([])
   })
 
   it('host passes clientMixerWarn to its client mixer', async () => {

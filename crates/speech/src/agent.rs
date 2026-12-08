@@ -396,6 +396,10 @@ struct AgentInner {
     /// True while agent TTS is synthesizing or playing outbound audio.
     agent_speaking: bool,
     agent_speaking_since: Option<Instant>,
+    /// Multi-party listener: another agent's reply is playing to this client (set by the host
+    /// with `set_shared_reply_active`). Barge-in gates treat it as this agent speaking.
+    shared_reply_active: bool,
+    shared_reply_since: Option<Instant>,
     /// Timing for the reply that will start playback; taken when `agent_speaking_start` is emitted.
     pending_first_audio: Option<FirstAudioTiming>,
     /// Turn latency (speech end to first reply audio) bookkeeping for OTel.
@@ -860,6 +864,8 @@ impl VoiceAgent {
                 stt_endpoint_closing_started: false,
                 agent_speaking: false,
                 agent_speaking_since: None,
+                shared_reply_active: false,
+                shared_reply_since: None,
                 pending_first_audio: None,
                 turn_latency: TurnLatencyTracker::new(),
                 stt_listen_deadline_ms: 0,
@@ -3425,6 +3431,32 @@ impl VoiceAgent {
         }
     }
 
+    /// Multi-party listener: another agent's reply is (or is no longer) playing to this client.
+    /// While set, every barge-in gate (VAD barge, STT-partial barge with its token rule, the
+    /// playback guard from the moment it was set, speaker-gate held barges) treats it as this
+    /// agent speaking; the resulting `barge_in` is this agent's only interrupt event, and the
+    /// embedder flushes the speaking agent. A barge clears it. Idempotent.
+    pub async fn set_shared_reply_active(&self, active: bool) {
+        let mut inner = self.inner.lock().await;
+        if inner.shared_reply_active == active {
+            return;
+        }
+        inner.shared_reply_active = active;
+        if active {
+            if !inner.agent_speaking {
+                inner.playback_epoch += 1;
+            }
+            inner.shared_reply_since = Some(Instant::now());
+            inner.stt_barge_fired_this_agent_playback = false;
+            inner.barge_awaiting_stt_partial = false;
+        } else {
+            inner.shared_reply_since = None;
+            if !inner.agent_speaking {
+                inner.barge_awaiting_stt_partial = false;
+            }
+        }
+    }
+
     /// Clears pending outbound TTS (manual cancel or barge-in when `flush_tts` is enabled).
     ///
     /// Cancels every send called before this call, queued or still on its way to the queue.
@@ -4266,7 +4298,7 @@ impl VoiceAgent {
         };
         let (speaking, current) = {
             let inner = self.inner.lock().await;
-            (inner.agent_speaking, inner.playback_epoch)
+            (Self::reply_playing(&inner), inner.playback_epoch)
         };
         let reason = if !allow {
             Some("outcome")
@@ -4434,6 +4466,12 @@ impl VoiceAgent {
         if !barge_in.enabled {
             return;
         }
+        {
+            // The barge ends the shared reply for this listener: no second barge on it.
+            let mut inner = self.inner.lock().await;
+            inner.shared_reply_active = false;
+            inner.shared_reply_since = None;
+        }
         let ended = if barge_in.flush_tts {
             self.end_agent_speaking(false).await
         } else {
@@ -4455,11 +4493,22 @@ impl VoiceAgent {
         }
     }
 
+    /// A reply this client hears is playing: this agent's own, or a shared reply
+    /// ([`set_shared_reply_active`](Self::set_shared_reply_active)). Every barge-in gate reads this.
+    fn reply_playing(inner: &AgentInner) -> bool {
+        inner.agent_speaking || inner.shared_reply_active
+    }
+
     fn agent_playback_guard_active(inner: &AgentInner) -> bool {
-        if !inner.agent_speaking {
+        if !Self::reply_playing(inner) {
             return false;
         }
-        let Some(since) = inner.agent_speaking_since else {
+        let since = if inner.agent_speaking {
+            inner.agent_speaking_since
+        } else {
+            inner.shared_reply_since
+        };
+        let Some(since) = since else {
             return false;
         };
         let guard_ms = inner.config.vad.barge_in.agent_playback_guard_ms;
@@ -4492,7 +4541,7 @@ impl VoiceAgent {
             {
                 return Ok(());
             }
-            if !inner.agent_speaking {
+            if !Self::reply_playing(&inner) {
                 return Ok(());
             }
             // Only the live utterance can barge in (stt-gated barge-in, D10). A closing (or
@@ -4586,7 +4635,7 @@ impl VoiceAgent {
             (
                 inner.config.vad.barge_in.clone(),
                 Self::agent_playback_guard_active(&inner),
-                inner.agent_speaking,
+                Self::reply_playing(&inner),
                 Self::stt_pipeline_active(&inner),
                 inner.config.vad.enabled,
             )

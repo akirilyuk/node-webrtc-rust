@@ -1,0 +1,3 @@
+### Added
+
+- **helpers:** `ttsBroadcast` speaker hand-over. When the speaker peer leaves, its in-flight reply is discarded from every listener queue (counted in `ClientAudioMixer.ttsBroadcastStats().handoverDiscardedFrames`), no source is set, and the new host option `onTtsSourceLost({ peerId, discardedFrames })` (SessionPod: `onTtsSourceLost(sessionId, fields)`) tells the embedder to pick a remaining peer with `setTtsSource`. The host never picks one itself. `setTtsSource` to a different peer now discards the old speaker's queued reply everywhere and returns the number of frames discarded, so two replies never overlap; setting the current source again is a no-op.

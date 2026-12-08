@@ -583,6 +583,17 @@ export class VoiceAgent {
   }
 
   /**
+   * Multi-party listener: another agent's reply is (or is no longer) playing to this client.
+   * While active, this agent's barge-in gates (VAD barge, STT-partial token rule, playback
+   * guard, speaker gate) treat it as this agent speaking, so the listener's `barge_in` is the
+   * single interrupt event; the embedder then flushes the speaking agent. A barge clears it.
+   */
+  async setSharedReplyActive(active: boolean): Promise<void> {
+    debugFn(MODULE, 'setSharedReplyActive', String(active))
+    await this.native.setSharedReplyActive(active)
+  }
+
+  /**
    * Clears pending TTS PCM (manual interrupt).
    * Also used internally when barge-in runs with `bargeIn.flushTts: true`.
    *

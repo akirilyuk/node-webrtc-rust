@@ -18,7 +18,7 @@ count() { grep -c -E "$1" "$2" || true; }
 # Both variables are applied on the one command that runs the helpers integration step.
 step="$(grep -n -E '^[[:space:]]*if WNR_LOG_FILE=.*RUST_LOG=' "$SCRIPT" | cut -d: -f1)"
 [[ -n "$step" ]] || fail "WNR_LOG_FILE and RUST_LOG must prefix the helpers integration command"
-sed -n "$((step)),$((step + 2))p" "$SCRIPT" | grep -q '"helpers integration"' \
+grep -q '"helpers integration"' <<<"$(sed -n "$((step)),$((step + 2))p" "$SCRIPT")" \
   || fail "the env prefix is not on the helpers integration step"
 grep -q 'test:integration --workspace=@node-webrtc-rust/helpers; then' "$SCRIPT" \
   || fail "helpers integration must be the if-condition (trace kept only on failure)"
@@ -41,7 +41,7 @@ grep -q 'actions/upload-artifact@v4' "$WORKFLOW" || fail "upload-artifact@v4 mis
 # Anchor on the native-trace artifact name: the workflow has more than one upload step.
 up="$(grep -n 'name: native-trace-' "$WORKFLOW" | head -n 1 | cut -d: -f1)"
 [[ -n "$up" ]] || fail "native-trace upload step missing"
-sed -n "$((up - 4)),$((up))p" "$WORKFLOW" | grep -q 'if: failure()' || fail "upload must be if: failure()"
+grep -q 'if: failure()' <<<"$(sed -n "$((up - 4)),$((up))p" "$WORKFLOW")" || fail "upload must be if: failure()"
 grep -q 'name: native-trace-\${{ github.run_id }}' "$WORKFLOW" || fail "artifact name must be native-trace-<run_id>"
 grep -q 'path: .test-logs/native-trace' "$WORKFLOW" || fail "artifact path"
 grep -q 'retention-days: 7' "$WORKFLOW" || fail "retention-days: 7 missing"
@@ -50,6 +50,6 @@ grep -q 'retention-days: 7' "$WORKFLOW" || fail "retention-days: 7 missing"
 grep -q 'path: .test-logs/sherpa-e2e/audio-tap' "$WORKFLOW" || fail "audio tap upload path missing"
 tap="$(grep -n 'name: sherpa-audio-tap-' "$WORKFLOW" | cut -d: -f1)"
 [[ -n "$tap" ]] || fail "audio tap artifact name must be sherpa-audio-tap-<run_id>-<attempt>"
-sed -n "$((tap - 4)),$((tap))p" "$WORKFLOW" | grep -q 'if: failure()' || fail "audio tap upload must be if: failure()"
+grep -q 'if: failure()' <<<"$(sed -n "$((tap - 4)),$((tap))p" "$WORKFLOW")" || fail "audio tap upload must be if: failure()"
 
 echo "native-trace-wiring.test.sh: OK"

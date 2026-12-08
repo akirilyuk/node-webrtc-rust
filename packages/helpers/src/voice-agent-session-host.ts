@@ -115,6 +115,14 @@ export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000
 /** Phase a {@link VoiceAgentSessionHostOptions.answerTimeoutMs} / `connectTimeoutMs` bound expired in. */
 export type ConnectPhaseTimeout = 'answer-timeout' | 'connect-timeout'
 
+/** Fields passed to {@link VoiceAgentSessionHostOptions.onTtsSourceLost}. */
+export interface TtsSourceLostFields {
+  /** The speaker peer that left. */
+  peerId: string
+  /** Frames of its in-flight reply discarded from every listener queue. */
+  discardedFrames: number
+}
+
 /** Fields passed to {@link VoiceAgentSessionHostOptions.onConnectStall}. */
 export interface ConnectStallFields {
   peerId: string
@@ -357,6 +365,20 @@ interface ClientSession {
   agent?: VoiceAgent
   /** False when `vad.bargeIn.flushTts` is false: barge_in does not stop the agent reply. */
   bargeFlushesTts: boolean
+  /**
+   * `ttsBroadcast` source only: flushes the host started because a listener barged in. A
+   * `barge_in` this agent emits for such a flush is not forwarded (the listener's is the one
+   * interrupt event). Reset when this agent starts speaking again (a real barge needs speech).
+   */
+  hostFlushesPending?: number
+  /**
+   * `ttsBroadcast` source only: a listener already barged in on the current reply. Further
+   * listener barges on the same reply are neither forwarded nor flushed again. Reset at the
+   * speaker's next `agent_speaking_start`.
+   */
+  sharedBargeTaken?: boolean
+  /** Shared-reply flag calls to this agent, chained so they apply in issue order. */
+  sharedReplyChain?: Promise<void>
   agentOut?: LocalAudioTrack
   /** Voice+Data: TTS sidecar — not on PC; VoiceAgent attaches here. */
   agentTtsOut?: LocalAudioTrack
@@ -496,6 +518,13 @@ export interface VoiceAgentSessionHostOptions {
    * of its track. Until a source is set, no agent TTS is heard.
    */
   ttsBroadcast?: boolean
+  /**
+   * `ttsBroadcast` only: called synchronously when the speaker peer leaves. Its in-flight reply is
+   * already cancelled in every listener queue and no source is set: nobody hears agent TTS until
+   * the embedder picks a remaining peer with {@link VoiceAgentSessionHost.setTtsSource} and
+   * routes the agent's replies to that peer's VoiceAgent. The host never picks one itself.
+   */
+  onTtsSourceLost?: (fields: TtsSourceLostFields) => void
   /**
    * Mix group every voice peer joins when it registers (voice or voice+data): the explicit way to
    * give a session one group whose peers hear each other (never themselves) plus the agent.
@@ -1561,6 +1590,9 @@ export class VoiceAgentSessionHost {
     const forward = async (): Promise<void> => {
       for await (const event of agent.speechEvents()) {
         if (!active) break
+        if (this.options.ttsBroadcast && !this.onBroadcastSpeechEvent(peerId, session, event)) {
+          continue
+        }
         if (event.type === SPEECH_EVENT_TYPE.bargeIn && session.bargeFlushesTts) {
           this.discardMixerTts(peerId)
         }
@@ -1580,6 +1612,72 @@ export class VoiceAgentSessionHost {
 
     return () => {
       active = false
+    }
+  }
+
+  /** Current `ttsBroadcast` speaker peer, or `null`. */
+  private ttsSourcePeer(): string | null {
+    return this.clientMixer?.ttsBroadcastStats().source ?? null
+  }
+
+  /**
+   * `ttsBroadcast` (N4): keeps listeners' shared-reply flags in step with the speaker's playback,
+   * and turns a listener's `barge_in` into a flush of the speaker's reply for everyone. Returns
+   * `false` when the event must not be forwarded (a `barge_in` of the speaker caused by that
+   * host flush), so each interrupt is reported once, by the listener that barged in.
+   */
+  private onBroadcastSpeechEvent(
+    peerId: string,
+    session: ClientSession,
+    event: SpeechEvent,
+  ): boolean {
+    const source = this.ttsSourcePeer()
+    if (source == null) return true
+    if (peerId === source) {
+      if (event.type === SPEECH_EVENT_TYPE.agentSpeakingStart) {
+        session.hostFlushesPending = 0
+        session.sharedBargeTaken = false
+        this.setListenersSharedReply(source, true)
+      } else if (event.type === SPEECH_EVENT_TYPE.agentSpeakingEnd) {
+        this.setListenersSharedReply(source, false)
+      } else if (
+        event.type === SPEECH_EVENT_TYPE.bargeIn &&
+        (session.hostFlushesPending ?? 0) > 0
+      ) {
+        session.hostFlushesPending = (session.hostFlushesPending ?? 0) - 1
+        return false
+      }
+      return true
+    }
+    if (event.type === SPEECH_EVENT_TYPE.bargeIn && session.bargeFlushesTts) {
+      const speaker = this.sessions.get(source)
+      // One interrupt per shared reply: a second listener's barge on it is dropped.
+      if (speaker?.sharedBargeTaken) return false
+      if (speaker) speaker.sharedBargeTaken = true
+      this.setListenersSharedReply(source, false)
+      // Stop what every listener hears now; then cancel the speaker's pending synthesis.
+      this.clientMixer?.discardQueuedTts(source)
+      if (speaker?.agent) {
+        speaker.hostFlushesPending = (speaker.hostFlushesPending ?? 0) + 1
+        void speaker.agent.flushTts().catch((error: unknown) => {
+          console.error(`[voice ${source}] shared barge flush failed:`, error)
+        })
+      }
+    }
+    return true
+  }
+
+  /** Sets the shared-reply flag on every voice agent of this host except `except` (`null` = all). */
+  private setListenersSharedReply(except: string | null, active: boolean): void {
+    for (const [id, other] of this.sessions) {
+      const agent = other.agent
+      if (id === except || !agent) continue
+      // Each native call is its own task: chain per agent so start/end never land reversed.
+      other.sharedReplyChain = (other.sharedReplyChain ?? Promise.resolve())
+        .then(() => agent.setSharedReplyActive(active))
+        .catch((error: unknown) => {
+          console.error(`[voice ${id}] setSharedReplyActive failed:`, error)
+        })
     }
   }
 
@@ -2315,7 +2413,7 @@ export class VoiceAgentSessionHost {
     }
 
     if (this.clientMixer) {
-      this.clientMixer.unregisterPeer(peerId)
+      this.unregisterMixPeer(this.clientMixer, peerId)
     }
     this.audioClips.onPeerDisconnected(peerId, {
       listRegisteredPeers: () => this.listMixRegisteredPeers(),
@@ -2403,6 +2501,21 @@ export class VoiceAgentSessionHost {
     }
   }
 
+  /** Unregisters a mix peer; when it was the `ttsBroadcast` speaker, reports the lost source once. */
+  private unregisterMixPeer(mixer: ClientAudioMixer, peerId: string): void {
+    const before = mixer.ttsBroadcastStats()
+    mixer.unregisterPeer(peerId)
+    if (!before.enabled || before.source !== peerId) return
+    this.setListenersSharedReply(null, false)
+    const discardedFrames =
+      mixer.ttsBroadcastStats().handoverDiscardedFrames - before.handoverDiscardedFrames
+    try {
+      this.options.onTtsSourceLost?.({ peerId, discardedFrames })
+    } catch (error: unknown) {
+      console.error(`[voice ${peerId}] onTtsSourceLost failed:`, error)
+    }
+  }
+
   /** Mix-group membership works in voice and voice+data (not data-only). */
   private assertMixGroupCapable(): void {
     this.ensureClientMixer()
@@ -2413,13 +2526,18 @@ export class VoiceAgentSessionHost {
 
   /**
    * `ttsBroadcast` only: the peer whose agent TTS every peer of the session hears (`null` =
-   * nobody). Set by the embedder (e.g. the first client); throws without `ttsBroadcast`.
+   * nobody). Set by the embedder (e.g. the first client, or a remaining peer after
+   * {@link VoiceAgentSessionHostOptions.onTtsSourceLost}); throws without `ttsBroadcast`. Moving
+   * the source discards the old speaker's queued reply in every listener queue and returns the
+   * number of frames discarded, so the two replies never overlap.
    */
-  setTtsSource(clientId: string | null): void {
+  setTtsSource(clientId: string | null): number {
     if (!this.options.ttsBroadcast) throw new Error(TTS_BROADCAST_REQUIRES_OPTION)
     const mixer = this.ensureClientMixer()
     if (!mixer) throw new Error(TTS_POSE_REQUIRES_VOICE)
-    mixer.setTtsSource(clientId == null ? null : this.resolveParticipantId(clientId))
+    const peerId = clientId == null ? null : this.resolveParticipantId(clientId)
+    if (peerId !== mixer.ttsBroadcastStats().source) this.setListenersSharedReply(null, false)
+    return mixer.setTtsSource(peerId)
   }
 
   private assertTtsPoseCapable(): void {

@@ -41,6 +41,39 @@ const MOCK_TTS_HZ = 440 + 'mock'.length * 10
 const MIC_TONE_HZ = 700
 const MIC_FRAMES = 75
 const TTS_ENERGY_POWER_MIN = 1e6
+/**
+ * Bound on the client-side residue after the speaker's reply is cut (frames already on the wire +
+ * the Opus decoder tail): frames until 3 tone-free frames in a row. Measured 2026-12-08 over 20
+ * runs (N3 leave, N4 barge on A and B, 60 samples): 3-13 frames, max 13; bound = 2x with margin.
+ * The server-side oracle (B's pump writes no reply frame after the cut) is asserted separately.
+ */
+const RESIDUE_SETTLE_MAX_FRAMES = 30
+
+/**
+ * Reads until 3 tone-free frames in a row (the residue ended), bounded by
+ * {@link RESIDUE_SETTLE_MAX_FRAMES}; fails when the tone has not ended inside that bound.
+ */
+async function settleResidue(reader: LiveInboundReader, label: string): Promise<number> {
+  let quietRun = 0
+  for (let i = 0; i < RESIDUE_SETTLE_MAX_FRAMES; i++) {
+    const f = await collect(reader, 1, `${label} residue`)
+    quietRun = toneAbsent(f) ? quietRun + 1 : 0
+    if (quietRun >= 3) {
+      console.log(`[residue] ${label} settled after ${i + 1} frames`)
+      return i + 1
+    }
+  }
+  throw new Error(`${label}: TTS tone did not end within ${RESIDUE_SETTLE_MAX_FRAMES} frames`)
+}
+
+function toneAbsent(frame: { left: Int16Array; right: Int16Array }): boolean {
+  try {
+    assertToneAbsentStereo(frame.left, frame.right, MOCK_TTS_HZ, 'frame')
+    return true
+  } catch {
+    return false
+  }
+}
 
 type HostAccess = VoiceAgentSessionHost & {
   sessions: Map<string, { agent?: { sendTextToTTS(text: string): Promise<void> } }>
@@ -267,6 +300,168 @@ describe.skipIf(!nativeAvailable())(
       const [framesA, framesB] = await Promise.all([countA, countB])
       expect(framesA).toBeGreaterThan(10)
       expect(Math.abs(framesA - framesB)).toBeLessThanOrEqual(Math.max(3, framesB * 0.2))
+    }, 120_000)
+
+    it('N3: speaker A leaves mid-reply → B stops hearing it, one source-lost event; hand-over to B, B reply heard once', async () => {
+      resetProcessVoiceSessionBudget()
+      server = new SignalingServer({ port: 0 })
+      await server.listen(0, '127.0.0.1')
+      const wsUrl = `ws://127.0.0.1:${server.port}`
+      hostSignaling = new SignalingClient({
+        url: wsUrl,
+        room: SESSION_ID,
+        peerId: VOICE_AGENT_SERVER_PEER_ID,
+      })
+      await hostSignaling.connect()
+      const lost: Array<{ peerId: string; discardedFrames: number; at: number }> = []
+      host = new VoiceAgentSessionHost(hostSignaling, defaultIceConfig.iceServers, {
+        voiceConfig: { stt: { provider: 'mock' }, tts: { provider: 'mock' } },
+        sessionMode: 'voice',
+        sessionBudget: new VoiceSessionBudget(4),
+        ttsBroadcast: true,
+        defaultMixGroupId: SESSION_ID,
+        onTtsSourceLost: (fields) => lost.push({ ...fields, at: Date.now() }),
+      }) as HostAccess
+
+      const a = await connectClient(wsUrl, PEER_A)
+      clients.push(a)
+      await waitUntil('A active', () => host!.isVoiceClientActive(PEER_A))
+      const b = await connectClient(wsUrl, PEER_B)
+      clients.push(b)
+      await waitUntil('B active', () => host!.isVoiceClientActive(PEER_B))
+      host.setTtsSource(PEER_A)
+      const rxB = createLiveInboundReader(b.agentAudio)
+      readers.push(rxB)
+
+      // Baseline: one short reply from the speaker, as B hears it.
+      const baselineCount = countTtsFrames(rxB, 'B baseline')
+      await host.sessions.get(PEER_A)!.agent!.sendTextToTTS('hello')
+      const baseline = await baselineCount
+      expect(baseline).toBeGreaterThan(10)
+
+      // A long reply starts; A leaves while B is hearing it.
+      const heard = collectTts(rxB, 10, 'B hears A long reply')
+      void host.sessions
+        .get(PEER_A)!
+        .agent!.sendTextToTTS('hello '.repeat(40).trim())
+        .catch(() => undefined)
+      await heard
+      // Server side: tone power of every frame B's pump writes to B's PC track.
+      const bState = (
+        host.getClientMixer() as unknown as {
+          peers: Map<string, { pcOutbound?: LocalAudioTrack }>
+        }
+      ).peers.get(PEER_B)!
+      const serverWrites: Array<{ t: number; p: number }> = []
+      bState.pcOutbound!.setWriteSampleTee((data) => {
+        const l: number[] = []
+        const r: number[] = []
+        appendStereoChannels(l, r, Buffer.from(data as Uint8Array))
+        serverWrites.push({ t: Date.now(), p: goertzelPower(Int16Array.from(l), MOCK_TTS_HZ) })
+      })
+      clients.splice(clients.indexOf(a), 1)
+      closeClient(a)
+      await waitUntil('source lost', () => lost.length >= 1, 15_000)
+      expect(lost.map((f) => f.peerId)).toEqual([PEER_A])
+      const lostAt = lost[0]!.at
+      // Product oracle: from the loss on, B's pump writes silence (at most the frame in flight).
+      await waitUntil(
+        '50 server frames after loss',
+        () => serverWrites.filter((w) => w.t >= lostAt).length >= 50,
+        5_000,
+      )
+      bState.pcOutbound!.setWriteSampleTee(null)
+      const toneWrites = serverWrites.filter((w) => w.t >= lostAt && w.p > TTS_ENERGY_POWER_MIN)
+      expect(toneWrites.length).toBeLessThanOrEqual(1)
+      // Client side: the frames already on the wire and the Opus decoder's tail leave a low
+      // residue (measured: <= RESIDUE_SETTLE_MAX_FRAMES); it must end, then stay absent.
+      await settleResidue(rxB, 'B after loss')
+      const after = await collect(rxB, 50, 'B after loss')
+      assertToneAbsentStereo(after.left, after.right, MOCK_TTS_HZ, 'B no longer hears A reply')
+      expect(host.getClientMixer()!.ttsBroadcastStats().source).toBeNull()
+      expect(lost).toHaveLength(1)
+
+      // Hand-over: B's next reply is heard once (same length as the baseline reply).
+      host.setTtsSource(PEER_B)
+      const handedCount = countTtsFrames(rxB, 'B after hand-over')
+      await host.sessions.get(PEER_B)!.agent!.sendTextToTTS('hello')
+      const handed = await handedCount
+      expect(Math.abs(handed - baseline)).toBeLessThanOrEqual(Math.max(3, baseline * 0.2))
+      expect(lost).toHaveLength(1)
+    }, 120_000)
+
+    it('N4: B barges in during A-speaker TTS → TTS stops for A and B, one barge_in', async () => {
+      resetProcessVoiceSessionBudget()
+      server = new SignalingServer({ port: 0 })
+      await server.listen(0, '127.0.0.1')
+      const wsUrl = `ws://127.0.0.1:${server.port}`
+      hostSignaling = new SignalingClient({
+        url: wsUrl,
+        room: SESSION_ID,
+        peerId: VOICE_AGENT_SERVER_PEER_ID,
+      })
+      await hostSignaling.connect()
+      const barges: number[] = []
+      host = new VoiceAgentSessionHost(hostSignaling, defaultIceConfig.iceServers, {
+        voiceConfig: {
+          stt: { provider: 'mock' },
+          tts: { provider: 'mock' },
+          vad: {
+            bargeIn: {
+              enabled: true,
+              useVad: true,
+              flushTts: true,
+              requireSttPartial: false,
+              agentPlaybackGuardMs: 0,
+            },
+          },
+        } as never,
+        sessionMode: 'voice',
+        sessionBudget: new VoiceSessionBudget(4),
+        ttsBroadcast: true,
+        defaultMixGroupId: SESSION_ID,
+        voiceHandler: {
+          onSpeechEvent: (_ctx: unknown, event: { type: string }) => {
+            if (event.type === 'barge_in') barges.push(Date.now())
+          },
+        } as never,
+      }) as HostAccess
+
+      const a = await connectClient(wsUrl, PEER_A)
+      clients.push(a)
+      await waitUntil('A active', () => host!.isVoiceClientActive(PEER_A))
+      const b = await connectClient(wsUrl, PEER_B)
+      clients.push(b)
+      await waitUntil('B active', () => host!.isVoiceClientActive(PEER_B))
+      host.setTtsSource(PEER_A)
+      const rxA = createLiveInboundReader(a.agentAudio)
+      const rxB = createLiveInboundReader(b.agentAudio)
+      readers.push(rxA, rxB)
+
+      const heardA = collectTts(rxA, 10, 'A hears long reply')
+      const heardB = collectTts(rxB, 10, 'B hears long reply')
+      void host.sessions
+        .get(PEER_A)!
+        .agent!.sendTextToTTS('hello '.repeat(40).trim())
+        .catch(() => undefined)
+      await Promise.all([heardA, heardB])
+
+      // B talks: its agent (shared-reply flag set) barges in.
+      const talking = pumpMicTone(b.mic, 25)
+      await waitUntil('barge_in', () => barges.length >= 1, 5_000)
+      await Promise.all([
+        settleResidue(rxA, 'A after barge'),
+        settleResidue(rxB, 'B after barge'),
+        talking,
+      ])
+      const [afterA, afterB] = await Promise.all([
+        collect(rxA, 50, 'A after barge'),
+        collect(rxB, 50, 'B after barge'),
+      ])
+      assertToneAbsentStereo(afterA.left, afterA.right, MOCK_TTS_HZ, 'A: reply stopped')
+      assertToneAbsentStereo(afterB.left, afterB.right, MOCK_TTS_HZ, 'B: reply stopped')
+      // One interrupt event (B's); the speaker's flush adds none.
+      expect(barges).toHaveLength(1)
     }, 120_000)
   },
 )

@@ -129,7 +129,7 @@ export function criterionDefect(
  */
 export function requalificationDefect(e: QualifiedPhrase, minN: number): string | null {
   const results = e.sweepResults
-  if (!results) return null
+  if (!results) return 'no requalification sweepResults (need 2 independent sweeps)'
   const c = e.criterion
   if (!c) return 'no criterion recorded'
   if (new Set(results.map((r) => r.leadSeed)).size !== results.length)
@@ -190,7 +190,7 @@ const JUDGED: Judged[] = [
     keyword: TTS_STREAM_REQUIRED_WORDS.join(','),
   },
   // The 3 legs CI runs in the concurrent multi-client roundtrip: judged by keyword only.
-  ...LEG_CATALOG.slice(0, 3).map(({ phrase, keyword }) => ({ phrase, keyword })),
+  ...LEG_CATALOG.map(({ phrase, keyword }) => ({ phrase, keyword })),
 ]
 
 /**
@@ -383,6 +383,9 @@ describe('STT phrase qualification', () => {
       sweepResults: [sweep(20261201, 0), sweep(20261202, 0)],
     }
     expect(requalificationDefect(base, 3000)).toBeNull()
+    expect(requalificationDefect({ ...base, sweepResults: undefined }, 3000)).toContain(
+      'no requalification sweepResults',
+    )
     // The 2026-12 "bravo four five six": 1 miss in one sweep, 0 in the other.
     expect(
       requalificationDefect(
@@ -423,6 +426,14 @@ describe('STT phrase qualification', () => {
         3000,
       ),
     ).toContain('scored 0.5 < 0.75')
+  })
+
+  it('every LEG_CATALOG leg is judged', () => {
+    expect(
+      LEG_CATALOG.every((l) =>
+        JUDGED.some((j) => j.phrase === l.phrase && j.keyword === l.keyword),
+      ),
+    ).toBe(true)
   })
 
   it('the checked-in bravo and wait phrases are not qualified clean', () => {

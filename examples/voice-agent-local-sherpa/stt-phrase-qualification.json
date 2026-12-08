@@ -2,7 +2,7 @@
   "stt": "sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06",
   "tts": "vits-piper-en_US-amy-low",
   "tool": "cargo run --release -p node-webrtc-rust-vendor-sherpa-onnx --example phrase_sweep",
-  "date": "2026-11-26",
+  "date": "2026-12-08",
   "criterionNote": "Each record names the criterion it was swept with: criterion.keywords are the --keyword flags (keywordFlag: whether any was given), criterion.threshold the similarity the judging test applies (null: judged by keyword only, or not judged), criterion.sweeps the number of independent sweeps of n syntheses each that had zero misses; a babble entry has its own babble.criterion (threshold 0.75, the scene oracle). Requalify with phrase_sweep --record <this file> so the sweep uses the record's criterion. sweepResults lists the independent requalification sweeps (2026-12), each of n syntheses with its own leadSeed; criterion.sweeps counts the ones with zero misses under the criterion (a babble entry's babble.sweepResults likewise, one per babble sweep). The other top-level fields and babble.levels are the earlier baseline sweep and are not counted in criterion.sweeps. An entry with a missing sweep in sweepResults does not qualify the phrase.",
   "seedNote": "--seed (leadSeed, babble.seed) fixes only phrase_sweep's own draws (clean lead, babble voices, sentences and phase). Piper samples its VITS noise from an unseeded RNG on every call, so every sweep renders new audio: two sweeps with the same seed are independent samples, not a paired comparison, and counts at the same seed differ between runs of the same binary.",
   "phrases": [

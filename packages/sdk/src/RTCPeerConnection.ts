@@ -52,6 +52,24 @@ export class InvalidDtlsRoleError extends TypeError {
   }
 }
 
+/**
+ * Thrown by {@link RTCPeerConnection.setConfiguration} when `dtlsRole` differs from the role the
+ * peer was created with. The answering DTLS role is fixed at creation.
+ */
+export class DtlsRoleChangeError extends TypeError {
+  readonly code = 'ERR_DTLS_ROLE_CHANGE' as const
+
+  constructor(
+    readonly current: 'auto' | 'client' | 'server',
+    readonly requested: unknown,
+  ) {
+    super(
+      `dtlsRole is fixed at creation (${current}); setConfiguration asked for ${JSON.stringify(requested)}`,
+    )
+    this.name = 'DtlsRoleChangeError'
+  }
+}
+
 const DTLS_ROLES: ReadonlySet<unknown> = new Set(['auto', 'client', 'server'])
 
 function toNativeConfig(config?: RTCConfiguration): JsRtcConfiguration {
@@ -102,6 +120,8 @@ function fromNativeDescription(desc: JsRtcSessionDescription): RTCSessionDescrip
  */
 export class RTCPeerConnection extends EventEmitter {
   private readonly native: NativePeerConnection
+  /** Answering DTLS role fixed at creation. */
+  private readonly dtlsRole: 'auto' | 'client' | 'server'
   /** Shared in-flight native close; makes close()/closeAsync() idempotent and single-flight. */
   private closePromise: Promise<void> | null = null
   private _localDescription: RTCSessionDescription | null = null
@@ -146,6 +166,7 @@ export class RTCPeerConnection extends EventEmitter {
       config?.debug !== undefined ? `debug=${config.debug}` : '',
     )
     this.native = new NativePeerConnection(toNativeConfig(config))
+    this.dtlsRole = config?.dtlsRole ?? 'auto'
 
     this.native.setOnIceCandidate((_err, candidate) => {
       debugEvent('sdk::RTCPeerConnection', 'icecandidate', candidate ? 'present' : 'null')
@@ -457,7 +478,11 @@ export class RTCPeerConnection extends EventEmitter {
    */
   async setConfiguration(config: RTCConfiguration): Promise<void> {
     debugFn('sdk::RTCPeerConnection', 'setConfiguration')
-    await this.native.setConfiguration(toNativeConfig(config))
+    const nativeConfig = toNativeConfig(config)
+    if (config.dtlsRole !== undefined && config.dtlsRole !== this.dtlsRole) {
+      throw new DtlsRoleChangeError(this.dtlsRole, config.dtlsRole)
+    }
+    await this.native.setConfiguration(nativeConfig)
     this._configuration = cloneConfiguration(config)
   }
 

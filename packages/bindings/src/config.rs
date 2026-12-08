@@ -78,6 +78,26 @@ pub fn parse_dtls_role(value: Option<&str>) -> Result<DtlsRole> {
     }
 }
 
+/// Prefix of the error message when `setConfiguration` asks for a different `dtlsRole`.
+pub const DTLS_ROLE_CHANGE_PREFIX: &str = "DtlsRoleChange";
+
+/// The answering DTLS role is fixed at creation: an explicit different role is `InvalidArg`.
+pub fn check_dtls_role_unchanged(
+    explicit: bool,
+    requested: DtlsRole,
+    current: DtlsRole,
+) -> Result<()> {
+    if explicit && requested != current {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!(
+                "{DTLS_ROLE_CHANGE_PREFIX}: dtlsRole is fixed at creation ({current:?}); setConfiguration asked for {requested:?}"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Peer connection configuration exposed to JavaScript.
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
@@ -275,6 +295,19 @@ mod dtls_role_tests {
         assert_eq!(parse_dtls_role(Some("auto")).unwrap(), DtlsRole::Auto);
         assert_eq!(parse_dtls_role(Some("client")).unwrap(), DtlsRole::Client);
         assert_eq!(parse_dtls_role(Some("server")).unwrap(), DtlsRole::Server);
+    }
+
+    #[test]
+    fn rejects_changed_role_only_when_explicit() {
+        assert!(check_dtls_role_unchanged(false, DtlsRole::Auto, DtlsRole::Client).is_ok());
+        assert!(check_dtls_role_unchanged(true, DtlsRole::Client, DtlsRole::Client).is_ok());
+        let err = check_dtls_role_unchanged(true, DtlsRole::Server, DtlsRole::Client).unwrap_err();
+        assert_eq!(err.status, napi::Status::InvalidArg);
+        assert!(
+            err.reason.starts_with(DTLS_ROLE_CHANGE_PREFIX),
+            "{}",
+            err.reason
+        );
     }
 
     #[test]

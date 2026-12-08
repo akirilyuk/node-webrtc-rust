@@ -230,6 +230,10 @@ run_rust_ignored() {
     "bindings transcribe_pcm tests (incl. sherpa cuts)" -- \
     cargo test -p node-webrtc-rust-bindings --lib speech::transcribe::tests -- \
       --nocapture --test-threads=1
+  # dtlsRole parsing at the NAPI boundary: unknown values are InvalidArg, never a silent `auto`.
+  bash "$CI_STEP" --timeout "$DEFAULT_SHERPA_RUST_IGNORED_TIMEOUT_SEC" \
+    "bindings dtls_role tests" -- \
+    cargo test -p node-webrtc-rust-bindings --lib config::dtls_role_tests -- --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_SHERPA_RUST_IGNORED_TIMEOUT_SEC" \
     "sherpa rust stt_concurrent_equals_serial_test --ignored" -- \
     cargo test -p node-webrtc-rust-vendor-sherpa-onnx --test stt_concurrent_equals_serial_test -- \

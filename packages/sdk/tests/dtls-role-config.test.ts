@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest'
 
-import { InvalidDtlsRoleError, RTCPeerConnection } from '../src'
+import { DtlsRoleChangeError, InvalidDtlsRoleError, RTCPeerConnection } from '../src'
 
 describe('RTCConfiguration.dtlsRole', () => {
   it.each(['auto', 'client', 'server'] as const)('accepts %s', async (dtlsRole) => {
@@ -36,5 +36,28 @@ describe('RTCConfiguration.dtlsRole', () => {
       JsPeerConnection: new (config?: { dtlsRole?: string }) => unknown
     }
     expect(() => new JsPeerConnection({ dtlsRole: 'active' })).toThrow(/InvalidDtlsRole/)
+  })
+
+  it('setConfiguration rejects a changed dtlsRole and keeps the creation role when omitted', async () => {
+    const pc = new RTCPeerConnection({ dtlsRole: 'client' })
+    const err = await pc.setConfiguration({ dtlsRole: 'server' }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(DtlsRoleChangeError)
+    expect((err as DtlsRoleChangeError).code).toBe('ERR_DTLS_ROLE_CHANGE')
+    await pc.setConfiguration({ dtlsRole: 'client' })
+    await pc.setConfiguration({ iceServers: [] })
+    await pc.close()
+  })
+
+  it('the native binding rejects a changed dtlsRole on setConfiguration', async () => {
+    const { JsPeerConnection } = (await import('@node-webrtc-rust/bindings')) as {
+      JsPeerConnection: new (config?: { dtlsRole?: string }) => {
+        setConfiguration(config: { dtlsRole?: string }): Promise<void>
+        close(): Promise<void>
+      }
+    }
+    const pc = new JsPeerConnection({ dtlsRole: 'server' })
+    await expect(pc.setConfiguration({ dtlsRole: 'client' })).rejects.toThrow(/DtlsRoleChange/)
+    await pc.setConfiguration({})
+    await pc.close()
   })
 })

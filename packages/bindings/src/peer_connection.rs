@@ -312,9 +312,14 @@ impl JsPeerConnection {
     #[napi]
     pub async fn set_configuration(&self, config: JsRTCConfiguration) -> Result<()> {
         debug_call!("bindings::peer_connection", "set_configuration");
-        crate::config::parse_dtls_role(config.dtls_role.as_deref())?;
+        let requested = crate::config::parse_dtls_role(config.dtls_role.as_deref())?;
+        let current = self.inner.get_configuration().await.dtls_role;
+        crate::config::check_dtls_role_unchanged(config.dtls_role.is_some(), requested, current)?;
+        let mut core_config: node_webrtc_rust_core::PeerConnectionConfig = config.into();
+        // The role is fixed at creation: an omitted dtlsRole keeps it.
+        core_config.dtls_role = current;
         self.inner
-            .set_configuration(config.into())
+            .set_configuration(core_config)
             .await
             .map_err(core_err)
     }

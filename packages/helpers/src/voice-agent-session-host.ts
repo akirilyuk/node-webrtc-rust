@@ -373,6 +373,13 @@ interface ClientSession {
    * and nothing is produced or queued; the agent's turn start (greeting) waits for the gate.
    */
   outboundGateClosed?: boolean
+  /** Answer mode: `speak` calls dropped while the outbound gate was closed. */
+  ttsDroppedBeforeGate?: number
+  /**
+   * Answer mode: reads caller audio while the outbound gate is closed and discards it, so the
+   * agent's STT never gets a burst of pre-gate audio when it attaches. Stopped at gate open.
+   */
+  inboundDiscard?: { stop: () => Promise<number> }
   syncChannel?: RTCDataChannel
   agent?: VoiceAgent
   /** False when `vad.bargeIn.flushTts` is false: barge_in does not stop the agent reply. */
@@ -452,6 +459,9 @@ interface ClientSession {
   /** Held until PC connected + control DC open; consumed by {@link maybeStartAgentWhenTransportReady}. */
   inboundPromise?: Promise<RemoteAudioTrack>
 }
+
+/** Bound on waiting for the pre-gate inbound discard reader's in-flight read at gate open. */
+const INBOUND_DISCARD_STOP_WAIT_MS = 200
 
 /** Default bound on full ICE gathering for {@link VoiceAgentSessionHost.acceptOffer}. */
 export const ACCEPT_OFFER_GATHER_TIMEOUT_MS = 5_000
@@ -895,9 +905,60 @@ export class VoiceAgentSessionHost {
     }
     if (!session.outboundGateClosed) return true
     session.outboundGateClosed = false
-    this.log(`[voice ${peerId}] outbound gate open`)
-    this.maybeStartAgentWhenTransportReady(peerId, session)
+    void this.openOutboundGate(peerId, session)
     return true
+  }
+
+  /** Gate open: stop and drain the pre-gate inbound reader, log the counters, start the agent. */
+  private async openOutboundGate(peerId: string, session: ClientSession): Promise<void> {
+    const discard = session.inboundDiscard
+    session.inboundDiscard = undefined
+    const droppedInbound = discard ? await discard.stop() : 0
+    this.log(
+      `[voice ${peerId}] outbound gate open droppedTtsBeforeGate=${session.ttsDroppedBeforeGate ?? 0} droppedInboundBeforeGate=${droppedInbound}`,
+    )
+    if (this.sessions.get(peerId) !== session) return
+    this.maybeStartAgentWhenTransportReady(peerId, session)
+  }
+
+  /**
+   * Answer mode, gate closed: reads and discards caller audio so it does not queue up for STT.
+   * One reader at a time: `stop` waits (bounded) for the in-flight read before the agent attaches.
+   */
+  private startInboundDiscard(session: ClientSession, track: RemoteAudioTrack): void {
+    let stopped = false
+    let dropped = 0
+    let inflight: Promise<void> | undefined
+    const loop = async () => {
+      while (!stopped) {
+        inflight = track.readSample().then(
+          () => {
+            dropped += 1
+          },
+          () => {
+            stopped = true
+          },
+        )
+        await inflight
+      }
+    }
+    void loop()
+    session.inboundDiscard = {
+      stop: async () => {
+        stopped = true
+        if (inflight) {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          await Promise.race([
+            inflight,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, INBOUND_DISCARD_STOP_WAIT_MS)
+            }),
+          ])
+          if (timer) clearTimeout(timer)
+        }
+        return dropped
+      },
+    }
   }
 
   /**
@@ -908,7 +969,13 @@ export class VoiceAgentSessionHost {
   async hangup(peerId: string): Promise<PeerCloseOutcome> {
     const session = this.sessions.get(peerId)
     if (session) session.clientHangup = true
-    return this.enqueuePeerOp(peerId, () => this.closeClientInner(peerId))
+    // Set again inside the queued op: a session registered by an acceptOffer still queued ahead
+    // of this hangup did not exist when the line above ran.
+    return this.enqueuePeerOp(peerId, () => {
+      const queued = this.sessions.get(peerId)
+      if (queued) queued.clientHangup = true
+      return this.closeClientInner(peerId)
+    })
   }
 
   /** Current process session budget plus host quarantine / recycle signal. */
@@ -1247,6 +1314,9 @@ export class VoiceAgentSessionHost {
       pc.ontrack = (event) => {
         if (event.track.kind !== 'audio') return
         this.clearMicTrackTimer(session)
+        if (session.answerMode && session.outboundGateClosed && !session.inboundDiscard) {
+          this.startInboundDiscard(session, event.track as RemoteAudioTrack)
+        }
         session.resolveMicTrack?.(event.track as RemoteAudioTrack)
         session.resolveMicTrack = undefined
         session.rejectMicTrack = undefined
@@ -1483,6 +1553,8 @@ export class VoiceAgentSessionHost {
       new RTCSessionDescription({ type: 'offer', sdp: answer.offerSdp }),
     )
     session.remoteDescriptionSet = true
+    // Same as offer mode's applyAnswer: the remote description says whether it decodes stereo.
+    this.clientMixer?.setListenerReceivesStereo(peerId, opusStereoPreference(answer.offerSdp))
     const local = await pc.createAnswer()
     await pc.setLocalDescription(local)
     const timeoutMs = answer.gatherTimeoutMs ?? ACCEPT_OFFER_GATHER_TIMEOUT_MS
@@ -1739,6 +1811,12 @@ export class VoiceAgentSessionHost {
       agent,
       speak: (text: string, options?) => {
         if (!agent) return Promise.resolve()
+        const live = this.sessions.get(peerId)
+        if (live?.answerMode && live.outboundGateClosed) {
+          live.ttsDroppedBeforeGate = (live.ttsDroppedBeforeGate ?? 0) + 1
+          this.log(`[voice ${peerId}] tts dropped before outbound gate`)
+          return Promise.resolve()
+        }
         const trimmed = text.trim()
         if (trimmed.length > 0 && controlChannel?.readyState === 'open') {
           controlChannel.send(
@@ -2639,7 +2717,9 @@ export class VoiceAgentSessionHost {
         .catch((error: unknown) => {
           console.error(`[session ${peerId}] voiceHandler.onPeerDisconnected failed:`, error)
         })
-    } else if (session.peerSignalingJoined) {
+    } else if (session.peerSignalingJoined || session.answerMode) {
+      // Answer mode has no signaling join; a peer closed before transport-ready still reports
+      // its reason here, so the embedder learns why the call ended.
       const ctx = this.createSessionContext(
         peerId,
         session.agent,

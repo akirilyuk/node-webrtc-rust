@@ -321,6 +321,7 @@ POOL_PIDS=()
 POOL_NAMES=()
 POOL_DONE=()
 POOL_FAILED=()
+POOL_INCONCLUSIVE=0
 POOL_RUNNING=0
 POOL_LOG_DIR=""
 
@@ -344,6 +345,8 @@ pool_report_finished() {
     cat "$POOL_LOG_DIR/$name.log" 2>/dev/null || true
     if [[ "$status" != "0" ]]; then
       POOL_FAILED+=("$name (exit $status)")
+      # 75 = INCONCLUSIVE (host load, host-load-guard.sh); kept apart from a real failure.
+      if [[ "$status" == "75" ]]; then POOL_INCONCLUSIVE=$((POOL_INCONCLUSIVE + 1)); fi
     fi
   done
 }
@@ -378,6 +381,7 @@ run_roundtrips_parallel() {
   POOL_NAMES=()
   POOL_DONE=()
   POOL_FAILED=()
+  POOL_INCONCLUSIVE=0
   POOL_RUNNING=0
   trap pool_cleanup EXIT
 
@@ -409,6 +413,8 @@ run_roundtrips_parallel() {
 
   if [[ ${#POOL_FAILED[@]} -gt 0 ]]; then
     echo "==> [sherpa e2e parallel] FAILED (${#POOL_FAILED[@]}/${#scripts[@]}): ${POOL_FAILED[*]}" >&2
+    # Only when every failure is INCONCLUSIVE does the group exit 75; a real failure wins.
+    if [[ "$POOL_INCONCLUSIVE" -eq "${#POOL_FAILED[@]}" ]]; then return 75; fi
     return 1
   fi
   return 0
@@ -439,7 +445,7 @@ run_roundtrips() {
   if [[ ${#parallel[@]} -gt 0 ]]; then
     if [[ "$width" -gt 1 ]]; then
       echo "==> Sherpa roundtrips, parallel group (${#parallel[@]} scripts, up to $width at a time)"
-      run_roundtrips_parallel "$width" 0 "$total" "${parallel[@]}" || return 1
+      run_roundtrips_parallel "$width" 0 "$total" "${parallel[@]}" || return $?
     else
       echo "==> Sherpa roundtrips, parallel group run serially (SHERPA_E2E_PARALLEL=1)"
       for script in "${parallel[@]}"; do

@@ -90,9 +90,13 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 only_parallel="$(IFS=,; echo "${parallel[*]}")"
 # Run the roundtrip phase with the dry hook. Usage: pool <width> <only> <dry command> <out file>; echoes the exit code.
+# HOST_LOAD_GUARD=0: every member first waits in host-load-guard.sh for headroom (load1 below
+# 0.7 x ncpu, polled every 5 s). On a loaded host (the local release gate next to a cargo build)
+# that wait delayed members by whole poll periods, so this test measured the guard, not the pool.
+# The guard has its own test (host-load-guard.test.sh).
 pool() {
   local width="$1" only="$2" dry="$3" out="$4" rc=0
-  SHERPA_E2E_PARALLEL="$width" SHERPA_E2E_ONLY="$only" SHERPA_E2E_DRY_COMMAND="$dry" \
+  HOST_LOAD_GUARD=0 SHERPA_E2E_PARALLEL="$width" SHERPA_E2E_ONLY="$only" SHERPA_E2E_DRY_COMMAND="$dry" \
     SHERPA_E2E_LOG_DIR="$tmp/logs" CI_STEP_TIMEOUT_DISABLE=1 \
     bash "$CI_SCRIPT" roundtrips >"$out" 2>&1 || rc=$?
   echo "$rc"
@@ -228,14 +232,39 @@ if ! bash -c '(( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO
   exit 0
 fi
 
-# Width 3: ten one-second entries take about four seconds (not ten, not one), every entry has a log.
+# Width 3: the pool runs exactly 3 members at a time, every entry has a log. Asserted on concurrency,
+# not wall-clock (a loaded host stretches any timing). Each member appends "start <name>" to an event
+# file, then waits at a barrier until its batch of 3 (by its rank among the "start" lines; the last
+# batch: all entries) has started, then
+# appends "end <name>" and exits. A pool that runs fewer than 3 at a time never fills a batch: the
+# member gives up after a bound that only a broken pool reaches and records "barrier <name>". The
+# appends are ordered (O_APPEND), and the pool starts a member only after another exited, so the
+# running count replayed from the file never exceeds the pool's real concurrency.
 rm -rf "$tmp/logs"
-start=$SECONDS
-rc="$(pool 3 "$only_parallel" 'echo "ran $1"; sleep 1' "$tmp/w3.out")"
-elapsed=$((SECONDS - start))
+ev="$tmp/w3.events"
+: >"$ev"
+n_par=${#parallel[@]}
+w3_dry="echo \"start \$1\" >>'$ev'
+i=\$(grep '^start ' '$ev' | grep -nx \"start \$1\" | head -n 1 | cut -d: -f1)
+target=\$(( (i + 2) / 3 * 3 )); (( target > $n_par )) && target=$n_par
+ok=0
+for _ in \$(seq 1 400); do
+  if [[ \$(grep -c '^start ' '$ev') -ge \$target ]]; then ok=1; break; fi
+  sleep 0.05
+done
+[[ \$ok == 1 ]] || echo \"barrier \$1\" >>'$ev'
+echo \"ran \$1\"
+echo \"end \$1\" >>'$ev'"
+rc="$(pool 3 "$only_parallel" "$w3_dry" "$tmp/w3.out")"
 [[ "$rc" == 0 ]] || { cat "$tmp/w3.out" >&2; fail "width 3 run failed (exit $rc)"; }
-[[ "$elapsed" -le 8 ]] || fail "width 3 took ${elapsed}s for ${#parallel[@]} one-second entries (expected about 4s)"
-[[ "$elapsed" -ge 3 ]] || fail "width 3 took only ${elapsed}s: the pool ran more than 3 at a time"
+max_running="$(awk '$1 == "start" {r++; if (r > m) m = r} $1 == "end" {r--} END {print m + 0}' "$ev")"
+[[ "$max_running" -le 3 ]] || fail "width 3 ran up to $max_running members at a time (expected at most 3)"
+if grep -q '^barrier ' "$ev"; then
+  fail "width 3: the pool never had 3 members running at once (barrier not reached: $(grep '^barrier ' "$ev" | tr '\n' ' '))"
+fi
+[[ "$max_running" == 3 ]] || fail "width 3 ran at most $max_running members at a time (expected exactly 3)"
+[[ "$(grep -c '^start ' "$ev")" == "$n_par" && "$(grep -c '^end ' "$ev")" == "$n_par" ]] \
+  || fail "width 3: expected $n_par starts and ends, got: $(tr '\n' ' ' <"$ev")"
 for name in "${parallel[@]}"; do
   [[ -s "$tmp/logs/$name.log" ]] || fail "no log for $name"
   grep -Fq "==> [sherpa e2e parallel] $name (exit 0)" "$tmp/w3.out" || fail "no header for $name"
@@ -273,7 +302,7 @@ if pgrep -f "$marker" >/dev/null 2>&1; then fail "background processes left afte
 if command -v pgrep >/dev/null 2>&1; then
   rm -rf "$tmp/logs"
   marker="sherpa-e2e-groups-kill-$$"
-  SHERPA_E2E_PARALLEL=3 SHERPA_E2E_ONLY="$only_parallel" SHERPA_E2E_DRY_COMMAND="# $marker
+  HOST_LOAD_GUARD=0 SHERPA_E2E_PARALLEL=3 SHERPA_E2E_ONLY="$only_parallel" SHERPA_E2E_DRY_COMMAND="# $marker
 sleep 30" SHERPA_E2E_LOG_DIR="$tmp/logs" CI_STEP_TIMEOUT_DISABLE=1 \
     bash "$CI_SCRIPT" roundtrips >"$tmp/kill.out" 2>&1 &
   runner=$!

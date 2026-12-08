@@ -265,6 +265,23 @@ export function formatQueuePressureLine(message: string, fields: Record<string, 
   )
 }
 
+/** Who hears the `ttsBroadcast` source's reply: every listener (`'all'`) or only the source peer (`'self'`). */
+export type TtsAudience = 'all' | 'self'
+
+export type TtsSourceOptions = {
+  /** Default `'all'`. */
+  audience?: TtsAudience
+}
+
+/** Throws for a value that is not a known audience; `undefined` is `'all'`. */
+export function normalizeTtsAudience(audience: unknown): TtsAudience {
+  if (audience === undefined || audience === 'all') return 'all'
+  if (audience === 'self') return 'self'
+  throw new Error(
+    `setTtsSource: invalid audience ${JSON.stringify(audience)} (expected 'all' or 'self')`,
+  )
+}
+
 export type ClientAudioMixerOptions = {
   /** Inject a mock graph in unit tests; defaults to a new {@link AudioMixGraph}. */
   graph?: ClientMixGraph
@@ -388,6 +405,7 @@ export class ClientAudioMixer {
   private readonly ttsBroadcast: boolean
   /** `ttsBroadcast`: the peer whose sidecar TTS every listener hears (`null` = nobody). */
   private ttsSource: string | null = null
+  private ttsAudience: TtsAudience = 'all'
   /** `ttsBroadcast`: full sidecar frames from peers that are not the TTS source (dropped). */
   private ttsBroadcastDropped = 0
   /**
@@ -489,13 +507,19 @@ export class ClientAudioMixer {
    * any non-source peer are dropped and counted. Setting the current source again is a no-op.
    * Throws when the mixer was built without `ttsBroadcast`.
    */
-  setTtsSource(peerId: string | null): number {
+  setTtsSource(peerId: string | null, options?: TtsSourceOptions): number {
     if (!this.ttsBroadcast) {
       throw new Error('ClientAudioMixer.setTtsSource requires the ttsBroadcast option')
     }
-    if (peerId === this.ttsSource) return 0
+    const audience = normalizeTtsAudience(options?.audience)
+    // Nobody is the source: the audience has no meaning and resets to 'all'.
+    const nextAudience: TtsAudience = peerId == null ? 'all' : audience
+    if (peerId === this.ttsSource && nextAudience === this.ttsAudience) return 0
+    // A new peer, or the same peer with another audience, is a source change: the old reply
+    // still queued would reach the wrong listeners, so it is discarded (counted).
     const discarded = this.dropSourceReply()
     this.ttsSource = peerId
+    this.ttsAudience = nextAudience
     return discarded
   }
 
@@ -510,6 +534,7 @@ export class ClientAudioMixer {
     if (sourceState) sourceState.sidecarLeftover = Buffer.alloc(0)
     this.ttsHandoverDiscarded += n
     this.ttsSource = null
+    this.ttsAudience = 'all'
     return n
   }
 
@@ -517,12 +542,14 @@ export class ClientAudioMixer {
   ttsBroadcastStats(): {
     enabled: boolean
     source: string | null
+    audience: TtsAudience
     droppedFrames: number
     handoverDiscardedFrames: number
   } {
     return {
       enabled: this.ttsBroadcast,
       source: this.ttsSource,
+      audience: this.ttsAudience,
       droppedFrames: this.ttsBroadcastDropped,
       handoverDiscardedFrames: this.ttsHandoverDiscarded,
     }
@@ -850,6 +877,8 @@ export class ClientAudioMixer {
       return
     }
     for (const [listenerId, listener] of this.peers) {
+      // 'self': only the source's own pump hears its reply; every other listener gets no frame.
+      if (this.ttsAudience === 'self' && listenerId !== peerId) continue
       if (listener.nativePump && listener.ttsFeed) {
         listener.ttsFeed.native.pushTtsSinkPcm(frame)
       } else if (listener.pumpInterval) {

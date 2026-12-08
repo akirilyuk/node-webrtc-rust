@@ -67,6 +67,8 @@ export {
   type ClientMixSnapshot,
   type ClientMixStatus,
   type MixPumpOutboundTrack,
+  type TtsAudience,
+  type TtsSourceOptions,
   type TtsSidecarTrack,
 } from './client-audio-mixer.js'
 

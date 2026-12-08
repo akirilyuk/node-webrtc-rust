@@ -40,10 +40,13 @@ import { resolveIceTransportPolicy, type IceTransportPolicy } from './ice-transp
 import { createKickFrame, PCM_KICK_DURATION_MS } from './pcm.js'
 import {
   ClientAudioMixer,
+  normalizeTtsAudience,
   type ClientMixerWarn,
   type ClientMixGraph,
   type ClientMixStatus,
   type MixPumpOutboundTrack,
+  type TtsAudience,
+  type TtsSourceOptions,
 } from './client-audio-mixer.js'
 import { AudioClipController, type PlayAudioRequest } from './audio-clip-controller.js'
 import type { ClipPlayerStatus } from '@node-webrtc-rust/sdk/player'
@@ -1620,6 +1623,11 @@ export class VoiceAgentSessionHost {
     return this.clientMixer?.ttsBroadcastStats().source ?? null
   }
 
+  /** Current `ttsBroadcast` audience (`'all'` when there is no source). */
+  private ttsAudience(): TtsAudience {
+    return this.clientMixer?.ttsBroadcastStats().audience ?? 'all'
+  }
+
   /**
    * `ttsBroadcast` (N4): keeps listeners' shared-reply flags in step with the speaker's playback,
    * and turns a listener's `barge_in` into a flush of the speaker's reply for everyone. Returns
@@ -1633,11 +1641,14 @@ export class VoiceAgentSessionHost {
   ): boolean {
     const source = this.ttsSourcePeer()
     if (source == null) return true
+    // 'self' audience: the reply is private to the source. No listener carries the shared-reply
+    // flag and no listener's barge flushes it; only the source's own native barge-in can.
+    const sharedWithListeners = this.ttsAudience() === 'all'
     if (peerId === source) {
       if (event.type === SPEECH_EVENT_TYPE.agentSpeakingStart) {
         session.hostFlushesPending = 0
         session.sharedBargeTaken = false
-        this.setListenersSharedReply(source, true)
+        if (sharedWithListeners) this.setListenersSharedReply(source, true)
       } else if (event.type === SPEECH_EVENT_TYPE.agentSpeakingEnd) {
         this.setListenersSharedReply(source, false)
       } else if (
@@ -1649,7 +1660,11 @@ export class VoiceAgentSessionHost {
       }
       return true
     }
-    if (event.type === SPEECH_EVENT_TYPE.bargeIn && session.bargeFlushesTts) {
+    if (
+      sharedWithListeners &&
+      event.type === SPEECH_EVENT_TYPE.bargeIn &&
+      session.bargeFlushesTts
+    ) {
       const speaker = this.sessions.get(source)
       // One interrupt per shared reply: a second listener's barge on it is dropped.
       if (speaker?.sharedBargeTaken) return false
@@ -2529,15 +2544,25 @@ export class VoiceAgentSessionHost {
    * nobody). Set by the embedder (e.g. the first client, or a remaining peer after
    * {@link VoiceAgentSessionHostOptions.onTtsSourceLost}); throws without `ttsBroadcast`. Moving
    * the source discards the old speaker's queued reply in every listener queue and returns the
-   * number of frames discarded, so the two replies never overlap.
+   * number of frames discarded, so the two replies never overlap. `options.audience` is `'all'`
+   * (default: every peer hears the reply) or `'self'` (only `clientId` hears it; other peers get
+   * no frames and cannot interrupt it). The same client with a changed audience is a source
+   * change: the queued reply is dropped and counted.
    */
-  setTtsSource(clientId: string | null): number {
+  setTtsSource(clientId: string | null, options?: TtsSourceOptions): number {
     if (!this.options.ttsBroadcast) throw new Error(TTS_BROADCAST_REQUIRES_OPTION)
     const mixer = this.ensureClientMixer()
     if (!mixer) throw new Error(TTS_POSE_REQUIRES_VOICE)
+    // Validate before any state changes.
+    const requested = normalizeTtsAudience(options?.audience)
+    const audience = clientId == null ? 'all' : requested
     const peerId = clientId == null ? null : this.resolveParticipantId(clientId)
-    if (peerId !== mixer.ttsBroadcastStats().source) this.setListenersSharedReply(null, false)
-    return mixer.setTtsSource(peerId)
+    const before = mixer.ttsBroadcastStats()
+    // A changed peer or audience drops the old reply, so the listeners' shared-reply flags reset.
+    if (peerId !== before.source || audience !== before.audience) {
+      this.setListenersSharedReply(null, false)
+    }
+    return mixer.setTtsSource(peerId, { audience })
   }
 
   private assertTtsPoseCapable(): void {

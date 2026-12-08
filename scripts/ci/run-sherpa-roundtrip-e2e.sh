@@ -94,7 +94,8 @@ run_pass() {
 # Wait for headroom first; a host that never calms down is INCONCLUSIVE (75), not a result. The wait
 # runs before STARTED_AT so it never eats the debug re-run's share of the step cap (run-sherpa-example-ci.sh
 # also waits before starting the capped step).
-host_load wait "$SCRIPT" || exit $?
+# run-sherpa-example-ci.sh already waited (outside the step cap) and sets HOST_LOAD_WAIT_DONE=1.
+if [[ "${HOST_LOAD_WAIT_DONE:-0}" != "1" ]]; then host_load wait "$SCRIPT" || exit $?; fi
 STARTED_AT=$SECONDS
 PEAK_FILE="$(mktemp)"
 PASS_OUT="$(mktemp)"

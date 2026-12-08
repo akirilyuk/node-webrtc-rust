@@ -105,6 +105,9 @@ printf '5\n60\n' >"$TMP/rseq"
 rc=0; HOST_LOAD_SAMPLE_CMD="$(seq_cmd "$TMP/rseq")" run_rt || rc=$?
 [[ "$rc" -eq 75 ]] || fail "failure under high load must exit 75 (got $rc)"
 grep -q '^INCONCLUSIVE: host load (peak load1=60' "$TMP/rt.out" || fail "INCONCLUSIVE line missing: $(cat "$TMP/rt.out")"
+rc=0; HOST_LOAD_WAIT_DONE=1 HOST_LOAD_SAMPLE_CMD='echo 60' HOST_LOAD_WAIT_MAX_S=1 run_rt || rc=$?
+[[ "$rc" -eq 75 ]] || fail "WAIT_DONE run under high load must exit 75 via the verdict (got $rc)"
+if grep -q 'waiting before' "$TMP/rt.out"; then fail "HOST_LOAD_WAIT_DONE=1 must skip the inner wait"; fi
 echo "ok: roundtrip step: low-load failure is 1, high-load failure is INCONCLUSIVE 75"
 
 # 10. self-allowance: wait threshold 5.6 (ncpu 8), verdict threshold 9.6

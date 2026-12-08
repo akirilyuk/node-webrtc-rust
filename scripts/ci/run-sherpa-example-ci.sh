@@ -297,12 +297,12 @@ run_one_roundtrip() {
   if [[ -n "${SHERPA_E2E_DRY_COMMAND:-}" ]]; then
     cmd=(bash -c "$SHERPA_E2E_DRY_COMMAND" sherpa-e2e-dry "$script")
   fi
-  SHERPA_ROUNDTRIP_STEP_TIMEOUT_SEC="$step_timeout" CI_STEP_INDEX=$idx CI_STEP_TOTAL=$total \
+  HOST_LOAD_WAIT_DONE=1 SHERPA_ROUNDTRIP_STEP_TIMEOUT_SEC="$step_timeout" CI_STEP_INDEX=$idx CI_STEP_TOTAL=$total \
     bash "$CI_STEP" --timeout "$step_timeout" \
       "sherpa e2e $script" -- "${cmd[@]}" || return $?
   # Barge-in also runs with the opt-in adaptive VAD (same assertions, same step budget).
   if [[ "$script" == "start:roundtrip-barge-in" ]]; then
-    SHERPA_VAD_PROVIDER=adaptive SHERPA_ROUNDTRIP_STEP_TIMEOUT_SEC="$step_timeout" \
+    SHERPA_VAD_PROVIDER=adaptive HOST_LOAD_WAIT_DONE=1 SHERPA_ROUNDTRIP_STEP_TIMEOUT_SEC="$step_timeout" \
       CI_STEP_INDEX=$idx CI_STEP_TOTAL=$total \
       bash "$CI_STEP" --timeout "$step_timeout" \
         "sherpa e2e $script (adaptive VAD)" -- "${cmd[@]}"

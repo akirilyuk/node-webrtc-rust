@@ -289,6 +289,10 @@ run_one_roundtrip() {
   local script="$1" idx="$2" total="$3"
   local step_timeout
   step_timeout="$(sherpa_roundtrip_timeout_sec "$script")"
+  # Headroom wait runs outside the step cap: a starved host is INCONCLUSIVE (75), not a 124 timeout.
+  if [[ -f "$ROOT/scripts/ci/host-load-guard.sh" ]]; then
+    bash "$ROOT/scripts/ci/host-load-guard.sh" wait "$script" || return $?
+  fi
   local cmd=(bash "$ROOT/scripts/ci/run-sherpa-roundtrip-e2e.sh" "$script")
   if [[ -n "${SHERPA_E2E_DRY_COMMAND:-}" ]]; then
     cmd=(bash -c "$SHERPA_E2E_DRY_COMMAND" sherpa-e2e-dry "$script")

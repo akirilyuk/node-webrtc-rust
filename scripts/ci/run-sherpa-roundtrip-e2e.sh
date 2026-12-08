@@ -53,7 +53,7 @@ host_load() {
 report_scan_bound() {
   local out="${1:?}" n
   n="$(grep -c 'scan total bound' "$out" 2>/dev/null || true)"
-  echo "[sherpa-e2e] $SCRIPT: 'scan total bound' warnings in the failed pass: ${n:-0}" >&2
+  echo "[sherpa-e2e] $SCRIPT: 'scan total bound' warnings in pass1: ${n:-0}" >&2
   if [[ "${n:-0}" -gt 0 ]]; then
     grep 'scan total bound' "$out" | head -n 5 >&2 || true
   fi
@@ -91,27 +91,33 @@ run_pass() {
   return "$rc"
 }
 
-STARTED_AT=$SECONDS
-
-# Wait for headroom first; a host that never calms down is INCONCLUSIVE (75), not a result.
+# Wait for headroom first; a host that never calms down is INCONCLUSIVE (75), not a result. The wait
+# runs before STARTED_AT so it never eats the debug re-run's share of the step cap (run-sherpa-example-ci.sh
+# also waits before starting the capped step).
 host_load wait "$SCRIPT" || exit $?
+STARTED_AT=$SECONDS
 PEAK_FILE="$(mktemp)"
 PASS_OUT="$(mktemp)"
 export PASS_OUT
-host_load monitor "$PEAK_FILE" "${HOST_LOAD_SAMPLE_S:-3}" &
-MONITOR_PID=$!
-cleanup_guard() { kill "$MONITOR_PID" 2>/dev/null || true; rm -f "$PEAK_FILE" "$PASS_OUT"; }
+# Background the script itself (not a function): `$!` must be the monitor, or bash 3.2 orphans it.
+MONITOR_PID=""
+if [[ -f "$HOST_LOAD_GUARD_SH" ]]; then
+  bash "$HOST_LOAD_GUARD_SH" monitor "$PEAK_FILE" "${HOST_LOAD_SAMPLE_S:-3}" &
+  MONITOR_PID=$!
+fi
+stop_monitor() { if [[ -n "$MONITOR_PID" ]]; then kill "$MONITOR_PID" 2>/dev/null || true; fi; }
+cleanup_guard() { stop_monitor; rm -f "$PEAK_FILE" "$PASS_OUT"; }
 trap cleanup_guard EXIT
 
 # SHERPA_ROUNDTRIP_FIRST_PASS_VOICE_DEBUG=1: the first pass already runs with VOICE_DEBUG=1, so a
 # failing pass has [voice-debug] internals (stress investigations; CI keeps the quiet first pass).
 pass1_rc=0
 run_pass "${SHERPA_ROUNDTRIP_FIRST_PASS_VOICE_DEBUG:-0}" pass1 || pass1_rc=$?
+report_scan_bound "$PASS_OUT"
 if [[ "$pass1_rc" -eq 0 ]]; then
   exit 0
 fi
-report_scan_bound "$PASS_OUT"
-kill "$MONITOR_PID" 2>/dev/null || true
+stop_monitor
 verdict_rc=0
 host_load verdict "$(cat "$PEAK_FILE" 2>/dev/null || echo 0)" "$pass1_rc" || verdict_rc=$?
 if [[ "$verdict_rc" -eq 75 ]]; then

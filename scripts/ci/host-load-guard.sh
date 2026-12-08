@@ -15,6 +15,9 @@
 # Env:
 #   HOST_LOAD_MAX_RATIO     threshold = ratio * ncpu (default 0.7)
 #   HOST_LOAD_WAIT_MAX_S    bound of `wait` (default 1800); on timeout exit 75 (INCONCLUSIVE)
+#   HOST_LOAD_SELF_ALLOWANCE  added to the threshold for `verdict` (default 4): the peak includes the step's
+#                           own load and its parallel siblings, so only a peak above wait threshold + allowance
+#                           makes a failure INCONCLUSIVE
 #   HOST_LOAD_POLL_S        poll interval of `wait` (default 5)
 #   HOST_LOAD_GUARD         0 disables, 1 forces on. Default: off under GitHub Actions (shared runners
 #                           report their own test load), on elsewhere.
@@ -120,7 +123,9 @@ case "$MODE" in
     [[ "$rc" -eq 0 ]] && exit 0
     guard_enabled || exit "$rc"
     is_number "$peak" || exit "$rc"
-    thr="$(threshold)"
+    wthr="$(threshold)"
+    thr="$(awk -v t="$wthr" -v a="${HOST_LOAD_SELF_ALLOWANCE:-4}" 'BEGIN { printf "%.2f", t + a }')"
+    echo "[host-load] verdict: peak load1=$peak, wait threshold=$wthr, verdict threshold=$thr (self allowance ${HOST_LOAD_SELF_ALLOWANCE:-4})" >&2
     if ge "$peak" "$thr"; then
       echo "INCONCLUSIVE: host load (peak load1=$peak, threshold=$thr)" >&2
       exit "$INCONCLUSIVE_RC"

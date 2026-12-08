@@ -44,7 +44,7 @@ echo "ok: always above times out with 75"
 rc=0
 bash "$G" verdict 60 1 >"$TMP/4.out" 2>&1 || rc=$?
 [[ "$rc" -eq 75 ]] || fail "verdict high-peak rc $rc != 75"
-grep -q '^INCONCLUSIVE: host load (peak load1=60, threshold=7.00)$' "$TMP/4.out" || fail "verdict text: $(cat "$TMP/4.out")"
+grep -q '^INCONCLUSIVE: host load (peak load1=60, threshold=11.00)$' "$TMP/4.out" || fail "verdict text: $(cat "$TMP/4.out")"
 echo "ok: failure under high load is INCONCLUSIVE"
 
 # 5. failure with peak below threshold: normal failure; a pass under load stays a pass
@@ -89,12 +89,16 @@ exit 1
 STUB
 chmod +x "$fr/bin/npm"
 run_rt() {
+  local rrc=0
   PATH="$fr/bin:$PATH" SHERPA_E2E_AUDIO_TAP=0 SHERPA_ROUNDTRIP_E2E_RETRIES=0 HOST_LOAD_SAMPLE_S=1 \
-    bash "$fr/scripts/ci/run-sherpa-roundtrip-e2e.sh" start:roundtrip-counting >"$TMP/rt.out" 2>&1
+    /bin/bash "$fr/scripts/ci/run-sherpa-roundtrip-e2e.sh" start:roundtrip-counting >"$TMP/rt.out" 2>&1 || rrc=$?
+  sleep 2
+  if pgrep -f "$fr/scripts/ci/host-load-guard.sh monitor" >/dev/null; then fail "monitor left running after the step"; fi
+  return "$rrc"
 }
 rc=0; HOST_LOAD_SAMPLE_CMD='echo 5' run_rt || rc=$?
 [[ "$rc" -eq 1 ]] || fail "failure under low load must exit 1 (got $rc)"
-grep -q "'scan total bound' warnings in the failed pass: 1" "$TMP/rt.out" || fail "scan-bound count missing"
+grep -q "'scan total bound' warnings in pass1: 1" "$TMP/rt.out" || fail "scan-bound count missing"
 if grep -q INCONCLUSIVE "$TMP/rt.out"; then fail "low-load failure must not be INCONCLUSIVE"; fi
 # load rises after the wait check: first sample 5 (passes the wait), later samples 60
 printf '5\n60\n' >"$TMP/rseq"
@@ -102,3 +106,22 @@ rc=0; HOST_LOAD_SAMPLE_CMD="$(seq_cmd "$TMP/rseq")" run_rt || rc=$?
 [[ "$rc" -eq 75 ]] || fail "failure under high load must exit 75 (got $rc)"
 grep -q '^INCONCLUSIVE: host load (peak load1=60' "$TMP/rt.out" || fail "INCONCLUSIVE line missing: $(cat "$TMP/rt.out")"
 echo "ok: roundtrip step: low-load failure is 1, high-load failure is INCONCLUSIVE 75"
+
+# 10. self-allowance: wait threshold 5.6 (ncpu 8), verdict threshold 9.6
+rc=0; HOST_LOAD_NCPU=8 bash "$G" verdict 8 1 >"$TMP/10a.out" 2>&1 || rc=$?
+[[ "$rc" -eq 1 ]] || fail "peak 8 under 9.6 must be a normal failure (got $rc)"
+grep -q 'wait threshold=5.60, verdict threshold=9.60' "$TMP/10a.out" || fail "verdict must log both thresholds: $(cat "$TMP/10a.out")"
+rc=0; HOST_LOAD_NCPU=8 bash "$G" verdict 12 1 >/dev/null 2>&1 || rc=$?
+[[ "$rc" -eq 75 ]] || fail "peak 12 must be INCONCLUSIVE (got $rc)"
+echo "ok: self-allowance widens the verdict threshold, both numbers logged"
+
+# 9. the headroom wait runs outside the step cap (run_one_roundtrip, dry command, 2 s cap)
+printf '20\n20\n20\n2\n' >"$TMP/wseq"
+rc=0
+SHERPA_E2E_ONLY=start:roundtrip-counting CI_SHERPA_COUNTING_ROUNDTRIP_TIMEOUT_SEC=2 SHERPA_E2E_DRY_COMMAND='exit 0'   HOST_LOAD_SAMPLE_CMD="$(seq_cmd "$TMP/wseq")" HOST_LOAD_WAIT_MAX_S=30   bash "$ROOT/scripts/ci/run-sherpa-example-ci.sh" roundtrips >"$TMP/9a.out" 2>&1 || rc=$?
+[[ "$rc" -eq 0 ]] || fail "wait beyond the step cap must still pass (rc $rc): $(tail -5 "$TMP/9a.out")"
+grep -q 'proceeding with start:roundtrip-counting' "$TMP/9a.out" || fail "proceeding line missing"
+rc=0
+SHERPA_E2E_ONLY=start:roundtrip-counting CI_SHERPA_COUNTING_ROUNDTRIP_TIMEOUT_SEC=2 SHERPA_E2E_DRY_COMMAND='exit 0'   HOST_LOAD_SAMPLE_CMD='echo 50' HOST_LOAD_WAIT_MAX_S=2   bash "$ROOT/scripts/ci/run-sherpa-example-ci.sh" roundtrips >"$TMP/9b.out" 2>&1 || rc=$?
+[[ "$rc" -eq 75 ]] || fail "starved wait must exit 75 (got $rc)"
+echo "ok: wait runs outside the step cap"

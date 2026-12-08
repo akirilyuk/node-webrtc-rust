@@ -94,7 +94,7 @@ if suite_enabled rust; then
   # scripts/ci/run-pr-integration.test.sh.
   cargo_test_build() {
     set -euo pipefail
-    cargo test --no-run -p node-webrtc-rust-core --lib --test peer_connection_test
+    cargo test --no-run -p node-webrtc-rust-core --lib --test peer_connection_test --test answer_dtls_role
     cargo test --no-run -p node-webrtc-rust-mixer
     cargo test --no-run -p node-webrtc-rust-conference
     cargo test --no-run -p node-webrtc-rust-speech
@@ -122,6 +122,9 @@ if suite_enabled rust; then
     cargo test -p node-webrtc-rust-core --lib
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_PEER_TEST_TIMEOUT_SEC" "cargo peer_connection_test" -- \
     cargo test -p node-webrtc-rust-core --test peer_connection_test -- --test-threads=1
+  # Answering DTLS role against an ICE-lite offerer (a=setup per option + media flows).
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_PEER_TEST_TIMEOUT_SEC" "cargo answer_dtls_role" -- \
+    env WEBRTC_INCLUDE_LOOPBACK_CANDIDATES=1 cargo test -p node-webrtc-rust-core --test answer_dtls_role -- --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo mixer" -- \
     cargo test -p node-webrtc-rust-mixer
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo conference" -- \

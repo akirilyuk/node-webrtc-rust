@@ -37,6 +37,23 @@ pub enum IceTransportPolicy {
     Relay,
 }
 
+/// DTLS role this peer takes when it **answers** a remote offer (`a=setup` in the answer).
+///
+/// `Auto` keeps the webrtc-rs default: `active` (DTLS client), or `passive` (DTLS server) when
+/// the remote offer is ICE-lite. `Client` and `Server` force the role for gateways whose offer
+/// expects the other side (for example a provider that offers `actpass` from an ICE-lite agent).
+/// Offers are unaffected: the offerer always says `actpass`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum DtlsRole {
+    /// webrtc-rs default selection (see the type docs).
+    #[default]
+    Auto,
+    /// Answer with `a=setup:active` and send the DTLS ClientHello.
+    Client,
+    /// Answer with `a=setup:passive` and wait for the remote ClientHello.
+    Server,
+}
+
 /// Configuration for creating a [`PeerConnection`](crate::PeerConnection).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PeerConnectionConfig {
@@ -46,6 +63,9 @@ pub struct PeerConnectionConfig {
     pub ice_transport_policy: IceTransportPolicy,
     /// When set, enables or disables `[webrtc-debug]` logging for this process.
     pub debug: Option<bool>,
+    /// DTLS role used when this peer answers an offer. Fixed at creation.
+    #[serde(default)]
+    pub dtls_role: DtlsRole,
 }
 
 impl PeerConnectionConfig {
@@ -95,6 +115,7 @@ impl From<RTCConfiguration> for PeerConnectionConfig {
                 _ => IceTransportPolicy::All,
             },
             debug: None,
+            dtls_role: DtlsRole::Auto,
         }
     }
 }

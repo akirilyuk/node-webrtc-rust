@@ -8,6 +8,7 @@ use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_OPUS, MIME_TYPE_TELEPHONE
 use webrtc::api::setting_engine::SettingEngine;
 use webrtc::api::APIBuilder;
 use webrtc::api::API;
+use webrtc::dtls_transport::dtls_role::DTLSRole;
 use webrtc::ice_transport::ice_candidate::RTCIceCandidateInit;
 use webrtc::ice_transport::ice_candidate_type::RTCIceCandidateType;
 use webrtc::ice_transport::ice_connection_state::RTCIceConnectionState;
@@ -27,7 +28,7 @@ use webrtc::rtp_transceiver::rtp_transceiver_direction::RTCRtpTransceiverDirecti
 use webrtc::rtp_transceiver::RTCRtpTransceiverInit;
 use webrtc::track::track_local::TrackLocal;
 
-use crate::config::PeerConnectionConfig;
+use crate::config::{DtlsRole, PeerConnectionConfig};
 use crate::data_channel::{DataChannel, DataChannelOptions};
 use crate::debug_call;
 use crate::debug_evt;
@@ -271,6 +272,10 @@ impl Clone for PeerConnection {
 }
 
 static SHARED_API: OnceLock<Arc<API>> = OnceLock::new();
+/// API with a forced answering DTLS role (`DtlsRole::Client`). Built on first use.
+static SHARED_API_DTLS_CLIENT: OnceLock<Arc<API>> = OnceLock::new();
+/// API with a forced answering DTLS role (`DtlsRole::Server`). Built on first use.
+static SHARED_API_DTLS_SERVER: OnceLock<Arc<API>> = OnceLock::new();
 
 /// `WEBRTC_NAT_1TO1_IPS=127.0.0.1` (comma-separated) advertises host candidates on those
 /// addresses — required for browser ↔ Node on the same machine when opening `http://127.0.0.1`.
@@ -343,11 +348,24 @@ fn flag_on(raw: Option<&str>) -> bool {
     matches!(raw.map(str::trim), Some("1") | Some("true"))
 }
 
-fn shared_api() -> Result<Arc<API>, CoreError> {
-    if let Some(api) = SHARED_API.get() {
+/// The cached webrtc-rs API for `dtls_role`. The answering DTLS role lives on the
+/// `SettingEngine`, which is per API, so each forced role gets its own cached API; `Auto` keeps
+/// the original shared one.
+fn shared_api(dtls_role: DtlsRole) -> Result<Arc<API>, CoreError> {
+    let cell = match dtls_role {
+        DtlsRole::Auto => &SHARED_API,
+        DtlsRole::Client => &SHARED_API_DTLS_CLIENT,
+        DtlsRole::Server => &SHARED_API_DTLS_SERVER,
+    };
+    if let Some(api) = cell.get() {
         return Ok(Arc::clone(api));
     }
+    let api = build_api(dtls_role)?;
+    let _ = cell.set(Arc::clone(&api));
+    Ok(Arc::clone(cell.get().unwrap_or(&api)))
+}
 
+fn build_api(dtls_role: DtlsRole) -> Result<Arc<API>, CoreError> {
     let mut media_engine = MediaEngine::default();
     // Register Opus first with our fmtp (stereo + FEC; optional maxaveragebitrate). Default Opus uses the
     // same PT 111 and is skipped by MediaEngine::add_codec — otherwise offer/answer SDP only
@@ -389,6 +407,11 @@ fn shared_api() -> Result<Arc<API>, CoreError> {
     let mut setting_engine = SettingEngine::default();
     apply_nat_1to1_from_env(&mut setting_engine);
     apply_loopback_candidates_from_env(&mut setting_engine);
+    match dtls_role {
+        DtlsRole::Auto => {}
+        DtlsRole::Client => setting_engine.set_answering_dtls_role(DTLSRole::Client)?,
+        DtlsRole::Server => setting_engine.set_answering_dtls_role(DTLSRole::Server)?,
+    }
 
     let api = Arc::new(
         APIBuilder::new()
@@ -397,8 +420,6 @@ fn shared_api() -> Result<Arc<API>, CoreError> {
             .with_interceptor_registry(registry)
             .build(),
     );
-
-    let _ = SHARED_API.set(Arc::clone(&api));
     Ok(api)
 }
 
@@ -414,7 +435,7 @@ impl PeerConnection {
             "ice_servers={}",
             config.ice_servers.len()
         );
-        let api = shared_api()?;
+        let api = shared_api(config.dtls_role)?;
         config.ice_servers = crate::ice_resolve::resolve_ice_servers(config.ice_servers).await;
         let rtc_config = config.into_rtc_configuration();
         let pc = Arc::new(api.new_peer_connection(rtc_config).await?);

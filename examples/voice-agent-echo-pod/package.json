@@ -7,6 +7,7 @@
   "scripts": {
     "start": "bash ../../scripts/export-sherpa-local-models.sh -- tsx src/index.ts",
     "start:debug": "bash ../../scripts/export-sherpa-local-models.sh -- env SPEECH_EVENT_LOG=1 tsx src/index.ts",
+    "start:answer-mode": "tsx src/answer-mode.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

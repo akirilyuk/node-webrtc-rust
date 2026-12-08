@@ -1,14 +1,20 @@
 //! Concurrent sessions batch on the decode thread and each keeps its own results (no equality
 //! between modes: batched decode can differ by a near-tie token).
 //!
-//! `#[ignore]` (needs STT + TTS weights). Run with `--test-threads=1`: the switch and the batch
+//! The audio is committed (`tests/fixtures/stt-phrases/*.s16le`, 16 kHz mono s16le Piper amy-low
+//! renders). Piper samples VITS noise on every call, so synthesizing at run time gave new audio each
+//! run, and about 1 in 600 renders of "kilo nineteen twenty thirty" decoded to empty text (the
+//! model's behaviour on that clip, also with no batching and one session), which failed this test.
+//! sherpa-onnx's C API replaces a `noise_scale` of 0 with its default, so the renders cannot be made
+//! deterministic from the config.
+//!
+//! `#[ignore]` (needs STT weights). Run with `--test-threads=1`: the switch and the batch
 //! counters are process-wide (own test binary, one test).
 
 use std::sync::Arc;
 
 use bytes::Bytes;
-use node_webrtc_rust_speech::config::{SttConfig, SttVendor, TtsConfig, TtsVendor};
-use node_webrtc_rust_speech::pcm::{i16_samples_to_bytes, stereo_48k_to_mono_16k};
+use node_webrtc_rust_speech::config::{SttConfig, SttVendor};
 use node_webrtc_rust_speech::pipeline::{SttTranscript, VendorFactory};
 use node_webrtc_rust_vendor_sherpa_onnx::{
     reset_sherpa_batch_counters, set_stt_batch_decode, sherpa_batch_rounds,
@@ -46,33 +52,17 @@ fn stt_config(model_path: String) -> SttConfig {
     }
 }
 
-fn tts_config(model_path: String) -> TtsConfig {
-    TtsConfig {
-        provider: TtsVendor::LocalSherpa,
-        model: None,
-        model_path: Some(model_path),
-        voice: Some("0".into()),
-        api_key: None,
-        endpoint: None,
-        sentence_case: Default::default(),
-        transport: None,
-    }
-}
-
-async fn synthesize_speech_pcm_16k(text: &str) -> Bytes {
-    let tts_path = std::env::var("SHERPA_TTS_MODEL_PATH").expect("set SHERPA_TTS_MODEL_PATH");
-    let factory = SherpaFactory;
-    let tts = factory
-        .create_tts(&tts_config(tts_path))
-        .expect("factory should create TTS");
-    let chunks = tts.synthesize(text).await.expect("piper synth");
-    let mut stereo = Vec::new();
-    for chunk in chunks {
-        stereo.extend_from_slice(chunk.pcm.as_ref());
-    }
-    let mono = stereo_48k_to_mono_16k(&stereo);
-    i16_samples_to_bytes(&mono)
-}
+/// Committed renders of `PHRASES`, same order.
+const PHRASE_PCM: [&[u8]; 8] = [
+    include_bytes!("fixtures/stt-phrases/alpha.s16le"),
+    include_bytes!("fixtures/stt-phrases/bravo.s16le"),
+    include_bytes!("fixtures/stt-phrases/delta.s16le"),
+    include_bytes!("fixtures/stt-phrases/echo.s16le"),
+    include_bytes!("fixtures/stt-phrases/foxtrot.s16le"),
+    include_bytes!("fixtures/stt-phrases/juliet.s16le"),
+    include_bytes!("fixtures/stt-phrases/kilo.s16le"),
+    include_bytes!("fixtures/stt-phrases/lima.s16le"),
+];
 
 fn take_finals(finals: &mut Vec<String>, transcripts: Vec<SttTranscript>) {
     for transcript in transcripts {
@@ -124,14 +114,14 @@ async fn run_all(cfg: &SttConfig, pcms: &[Bytes]) -> Vec<Vec<String>> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires SHERPA_STT_MODEL_PATH and SHERPA_TTS_MODEL_PATH"]
+#[ignore = "requires SHERPA_STT_MODEL_PATH"]
 async fn concurrent_sessions_batch_and_keep_their_own_results() {
     let stt_path = std::env::var("SHERPA_STT_MODEL_PATH").expect("set SHERPA_STT_MODEL_PATH");
     let cfg = stt_config(stt_path);
 
     let mut pcms: Vec<Bytes> = Vec::new();
-    for phrase in PHRASES {
-        let pcm = synthesize_speech_pcm_16k(phrase).await;
+    for (phrase, pcm) in PHRASES.iter().zip(PHRASE_PCM) {
+        let pcm = Bytes::from_static(pcm);
         assert!(
             pcm.len() >= 3200,
             "phrase {phrase:?} produced too little PCM"

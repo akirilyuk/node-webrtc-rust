@@ -62,7 +62,30 @@ export interface QualifiedPhrase {
 interface QualificationTable {
   stt: string
   tts: string
+  /** Zeros the product feeds every new STT stream before audio, when the sweep ran (ms). */
+  streamLeadInMs?: number
   phrases: QualifiedPhrase[]
+}
+
+/**
+ * `STREAM_LEAD_IN_MS` in `crates/vendor-sherpa-onnx/src/stt.rs`. The sweep decodes through
+ * `support::recognize`, which primes the stream like the product, so a record made with another
+ * lead-in qualified the phrases under conditions the product no longer has.
+ */
+export const STREAM_LEAD_IN_MS = 100
+
+/** The Rust `STREAM_LEAD_IN_MS` value, or null when the const is not found. */
+export function rustStreamLeadInMs(source: string): number | null {
+  const match = /^pub const STREAM_LEAD_IN_MS: usize = (\d+);$/m.exec(source)
+  return match ? Number(match[1]) : null
+}
+
+/** Why a qualification record does not match the product's stream lead-in, or null. */
+export function streamLeadInMismatch(record: { streamLeadInMs?: number }): string | null {
+  if (typeof record.streamLeadInMs !== 'number') return 'no streamLeadInMs recorded'
+  if (record.streamLeadInMs !== STREAM_LEAD_IN_MS)
+    return `swept with streamLeadInMs ${record.streamLeadInMs}, product uses ${STREAM_LEAD_IN_MS}; re-run phrase_sweep`
+  return null
 }
 
 /**
@@ -340,5 +363,21 @@ describe('babble qualification (noisy-bystander scene)', () => {
   it('enough babble-clean short phrases for the scene to judge', () => {
     const short = clean.filter((e) => e.phrase.split(/\s+/).length <= 12)
     expect(short.length).toBeGreaterThanOrEqual(SCENE_JUDGED_TURNS)
+  })
+})
+
+describe('STT phrase qualification stream lead-in', () => {
+  it('record matches stream lead-in', () => {
+    const source = readFileSync(
+      join(EXAMPLE_DIR, '..', '..', 'crates', 'vendor-sherpa-onnx', 'src', 'stt.rs'),
+      'utf8',
+    )
+    expect(rustStreamLeadInMs(source)).toBe(STREAM_LEAD_IN_MS)
+    expect(streamLeadInMismatch(table)).toBeNull()
+  })
+
+  it('a record made with another lead-in or none fails', () => {
+    expect(streamLeadInMismatch({ streamLeadInMs: 0 })).toMatch(/streamLeadInMs 0/)
+    expect(streamLeadInMismatch({})).toBe('no streamLeadInMs recorded')
   })
 })

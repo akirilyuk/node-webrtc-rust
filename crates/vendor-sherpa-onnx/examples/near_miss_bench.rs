@@ -1034,8 +1034,10 @@ mod straddle {
         recognize_words(a).and_then(|(w, st)| (st.len() == w.len()).then_some(st))
     }
 
-    /// Recognizer words (upper case) and their start ms (empty starts when the result has no
-    /// timestamps). Same decode as the product: 100 ms chunks, finalize tail padding.
+    /// Recognizer words (upper case) and their start ms in `a` (empty starts when the result has
+    /// no timestamps). Same decode as the product: a lead-in-primed stream, 100 ms chunks,
+    /// finalize tail padding. The recognizer's timestamps count from the stream start, which is
+    /// `STREAM_LEAD_IN_MS` before `a`, so that offset is subtracted (saturating at 0).
     fn recognize_words(a: &[f32]) -> Option<(Vec<String>, Vec<usize>)> {
         let dir = STT_DIR.get()?;
         STT.with(|c| {
@@ -1067,7 +1069,9 @@ mod straddle {
                 if new || words.is_empty() {
                     words.push(body);
                     if let Some(sec) = ts.get(i) {
-                        starts.push((sec.max(0.0) * 1000.0) as usize);
+                        starts.push(((sec.max(0.0) * 1000.0) as usize).saturating_sub(
+                            node_webrtc_rust_vendor_sherpa_onnx::STREAM_LEAD_IN_MS,
+                        ));
                     }
                 } else if let Some(last) = words.last_mut() {
                     last.push_str(&body);

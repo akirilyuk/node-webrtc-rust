@@ -3,6 +3,7 @@
   "tts": "vits-piper-en_US-amy-low",
   "tool": "cargo run --release -p node-webrtc-rust-vendor-sherpa-onnx --example phrase_sweep",
   "date": "2026-11-26",
+  "streamLeadInMs": 100,
   "phrases": [
     {
       "phrase": "good morning, this is the recovery test",

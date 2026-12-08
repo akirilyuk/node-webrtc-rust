@@ -540,14 +540,6 @@ impl SharedSttRecognizer {
         self.active_sessions.load(Ordering::SeqCst)
     }
 
-    pub fn create_stream(&self) -> sherpa_onnx::OnlineStream {
-        let guard = self
-            .recognizer
-            .lock()
-            .expect("sherpa recognizer lock poisoned");
-        guard.create_stream()
-    }
-
     pub fn with_recognizer<R>(&self, f: impl FnOnce(&OnlineRecognizer) -> R) -> R {
         let guard = self
             .recognizer

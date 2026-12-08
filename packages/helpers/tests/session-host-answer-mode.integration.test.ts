@@ -274,8 +274,8 @@ describe.skipIf(typeof RTCPeerConnection !== 'function')('session host answer mo
         5_000,
         'gate-open log with droppedTtsBeforeGate=1',
       )
-      // Hang up only after the agent started: a close while VoiceAgent.start is still running
-      // quarantines the lease (existing teardown behaviour, same in offer mode).
+      // Hang up after the agent started (a close during start is covered by
+      // session-host-stop-during-start.integration.test.ts).
       await waitFor(() => connected.includes(peerId), 10_000, 'agent started')
       await pod.hangup(sessionId, peerId)
     } finally {

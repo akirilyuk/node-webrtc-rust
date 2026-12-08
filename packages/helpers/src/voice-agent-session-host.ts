@@ -137,7 +137,20 @@ export interface ConnectStallFields {
 /** Control data-channel message type (`{ "type": "client_hangup" }`) a client sends to end its session at once. */
 export const CLIENT_HANGUP_MESSAGE_TYPE = 'client_hangup'
 /** Bound native peer cleanup so session budget release cannot hang forever. */
-const PEER_NATIVE_CLOSE_TIMEOUT_MS = 5_000
+export const PEER_NATIVE_CLOSE_TIMEOUT_MS = 5_000
+/**
+ * How long a teardown waits for an in-flight `VoiceAgent.start` to settle before it stops the
+ * agent. A stop that arrives while start is still running fails with "voice agent not running",
+ * which used to quarantine the lease. Its own bound, separate from
+ * {@link PEER_NATIVE_CLOSE_TIMEOUT_MS} (the stop itself), because a start loads the STT/TTS
+ * models and a stop does not.
+ *
+ * Measured 2026-12-08, Apple M4 Pro (14 cores, 48 GB), `VoiceAgent.start` with local Sherpa
+ * STT + Piper TTS (`start:roundtrip-barge-in`, listener agent): 1169 ms idle, 872 ms with host
+ * load1 about 60 at the start (other sessions' jobs). Worst observed 1169 ms. The bound is
+ * max(30 s, 3 x worst) = 30 s, rounded up to 5 s. The runner logs no start duration.
+ */
+export const AGENT_START_SETTLE_TIMEOUT_MS = 30_000
 /** Bound on the native data channel create finishing before the offer is built. */
 const DATA_CHANNEL_CREATE_TIMEOUT_MS = 5_000
 
@@ -245,9 +258,39 @@ async function awaitPeerConnectionClosed(
 async function awaitAgentStopped(
   agent: { stop: () => Promise<void> } | undefined,
   timeoutMs: number,
+  /** Settles when an in-flight `VoiceAgent.start` ends; never rejects. */
+  startSettled?: Promise<'ok' | 'failed'>,
+  startTimeoutMs: number = AGENT_START_SETTLE_TIMEOUT_MS,
 ): Promise<AgentStopRaceResult> {
   if (!agent) {
     return { status: 'absent' }
+  }
+  if (startSettled) {
+    // `stop` on an agent whose start is still running fails with NotRunning, so wait for start.
+    let startTimer: ReturnType<typeof setTimeout> | undefined
+    const outcome = await Promise.race([
+      startSettled,
+      new Promise<'timed_out'>((resolve) => {
+        startTimer = setTimeout(() => resolve('timed_out'), startTimeoutMs)
+      }),
+    ])
+    if (startTimer) clearTimeout(startTimer)
+    if (outcome === 'timed_out') {
+      // Start hangs: report it as a timed-out stop (quarantine). If start ever settles, the late
+      // observer stops the agent and can release the lease.
+      const pending = startSettled.then(async (late): Promise<'ok' | 'failed'> => {
+        if (late === 'failed') return 'ok'
+        try {
+          await agent.stop()
+          return 'ok'
+        } catch {
+          return 'failed'
+        }
+      })
+      return { status: 'timed_out', pending }
+    }
+    // Start failed: the agent never ran, so there is nothing to stop and the release is clean.
+    if (outcome === 'failed') return { status: 'ok' }
   }
   let timedOut = false
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -408,6 +451,8 @@ interface ClientSession {
   agentStarted: boolean
   /** Guards concurrent `startAgentSession` attempts; cleared on failure so a retry can proceed. */
   agentStartInProgress: boolean
+  /** Settles (never rejects) when the in-flight `VoiceAgent.start` ends; teardown waits on it. */
+  agentStartSettled?: Promise<'ok' | 'failed'>
   peerTransportReadyNotified: boolean
   peerConnectedNotified: boolean
   peerSignalingJoined: boolean
@@ -1756,17 +1801,21 @@ export class VoiceAgentSessionHost {
         sessionId: this.signaling.room,
         peerId,
       })
-      if (startCtx !== undefined) {
-        await session.agent.start(startCtx)
-      } else {
-        await session.agent.start()
-      }
+      // Teardown may have run while attach awaited. Starting now would leak a running agent that
+      // teardown already treated as never started. No await between this check and the call.
+      if (this.sessions.get(peerId) !== session) return
+      const startCall =
+        startCtx !== undefined ? session.agent.start(startCtx) : session.agent.start()
+      session.agentStartSettled = startCall.then(
+        () => 'ok' as const,
+        () => 'failed' as const,
+      )
+      await startCall
       agentRunning = true
 
-      if (this.sessions.get(peerId) !== session) {
-        await session.agent.stop().catch(() => undefined)
-        return
-      }
+      // Teardown removed the session while start ran. It waits for start (agentStartSettled)
+      // and stops the agent itself; a second stop here would race it into NotRunning.
+      if (this.sessions.get(peerId) !== session) return
 
       session.unwireSpeechForward?.()
       session.unwireSpeechForward = this.wireSpeechEvents(peerId, session)
@@ -2785,7 +2834,14 @@ export class VoiceAgentSessionHost {
     // Bound PC close and agent stop independently; release only when both confirm.
     const [closeResult, agentResult] = await Promise.all([
       awaitPeerConnectionClosed(session.pc, PEER_NATIVE_CLOSE_TIMEOUT_MS),
-      awaitAgentStopped(agent, PEER_NATIVE_CLOSE_TIMEOUT_MS),
+      awaitAgentStopped(
+        agent,
+        PEER_NATIVE_CLOSE_TIMEOUT_MS,
+        // Start in flight: wait for it. Start queued but not called yet: it never will be (it
+        // re-checks the session map first), so the agent never ran and a stop is a clean release.
+        session.agentStartSettled ??
+          (session.agentStartInProgress ? Promise.resolve('failed' as const) : undefined),
+      ),
     ])
     if (agentResult.status === 'failed' && agentResult.error !== undefined) {
       console.error(`[${tag} ${peerId}] VoiceAgent.stop failed:`, agentResult.error)

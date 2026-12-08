@@ -73,6 +73,13 @@ export interface RTCConfiguration {
    * Overrides `WEBRTC_DEBUG` when set; also set `WEBRTC_DEBUG=1` for process-wide logging.
    */
   debug?: boolean
+  /**
+   * DTLS role this peer takes when it **answers** a remote offer (`a=setup` in the answer).
+   * `auto` (default) keeps the stack's choice: `active`, or `passive` when the offer is ICE-lite.
+   * `client` forces `active`, `server` forces `passive`. Offers are unaffected. Fixed at creation;
+   * not part of the W3C surface.
+   */
+  dtlsRole?: 'auto' | 'client' | 'server'
 }
 
 /** Options passed to {@link RTCPeerConnection.createOffer}. */

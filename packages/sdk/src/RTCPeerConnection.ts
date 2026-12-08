@@ -42,7 +42,22 @@ import type {
   TrackKind,
 } from './types'
 
+/** Thrown when {@link RTCConfiguration.dtlsRole} is not `auto`, `client` or `server`. */
+export class InvalidDtlsRoleError extends TypeError {
+  readonly code = 'ERR_INVALID_DTLS_ROLE' as const
+
+  constructor(readonly value: unknown) {
+    super(`dtlsRole must be "auto", "client" or "server" (got ${JSON.stringify(value)})`)
+    this.name = 'InvalidDtlsRoleError'
+  }
+}
+
+const DTLS_ROLES: ReadonlySet<unknown> = new Set(['auto', 'client', 'server'])
+
 function toNativeConfig(config?: RTCConfiguration): JsRtcConfiguration {
+  if (config?.dtlsRole !== undefined && !DTLS_ROLES.has(config.dtlsRole)) {
+    throw new InvalidDtlsRoleError(config.dtlsRole)
+  }
   if (config?.debug !== undefined) {
     setDebugEnabled(config.debug)
   }
@@ -55,6 +70,7 @@ function toNativeConfig(config?: RTCConfiguration): JsRtcConfiguration {
     })),
     iceTransportPolicy: config?.iceTransportPolicy,
     debug: config?.debug,
+    dtlsRole: config?.dtlsRole,
   }
 }
 

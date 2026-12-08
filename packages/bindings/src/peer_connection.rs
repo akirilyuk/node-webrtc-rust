@@ -79,7 +79,9 @@ impl JsPeerConnection {
     #[napi(constructor)]
     pub fn new(config: Option<JsRTCConfiguration>) -> Result<Self> {
         debug_call!("bindings::peer_connection", "new");
-        let config = config.unwrap_or_default().into();
+        let config = config.unwrap_or_default();
+        crate::config::parse_dtls_role(config.dtls_role.as_deref())?;
+        let config = config.into();
         let inner = block_on(PeerConnection::new(config)).map_err(core_err)?;
         Ok(Self {
             inner: Arc::new(inner),
@@ -310,6 +312,7 @@ impl JsPeerConnection {
     #[napi]
     pub async fn set_configuration(&self, config: JsRTCConfiguration) -> Result<()> {
         debug_call!("bindings::peer_connection", "set_configuration");
+        crate::config::parse_dtls_role(config.dtls_role.as_deref())?;
         self.inner
             .set_configuration(config.into())
             .await

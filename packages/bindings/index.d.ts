@@ -83,6 +83,8 @@ export interface JsRtcConfiguration {
   iceServers?: Array<JsRtcIceServer>
   iceTransportPolicy?: string
   debug?: boolean
+  /** Answering DTLS role: `"auto"` (default), `"client"` or `"server"`. Fixed at creation. */
+  dtlsRole?: string
 }
 /** Offer options (W3C `RTCOfferOptions` subset). */
 export interface JsRtcOfferOptions {

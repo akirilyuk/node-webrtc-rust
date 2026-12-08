@@ -4,8 +4,8 @@ use napi::bindgen_prelude::{Env, FromNapiValue, Result, ToNapiValue};
 use napi::JsUnknown;
 use napi_derive::napi;
 use node_webrtc_rust_core::{
-    set_debug_enabled, AnswerOptions, IceCandidate, IceServer, IceTransportPolicy, OfferOptions,
-    PeerConnectionConfig, SdpType, SessionDescription,
+    set_debug_enabled, AnswerOptions, DtlsRole, IceCandidate, IceServer, IceTransportPolicy,
+    OfferOptions, PeerConnectionConfig, SdpType, SessionDescription,
 };
 
 /// ICE server configuration exposed to JavaScript.
@@ -59,6 +59,25 @@ pub async fn prewarm_ice_servers(ice_servers: Vec<JsRTCIceServer>) -> Vec<String
     .await
 }
 
+/// Prefix of the error message for an unknown `dtlsRole` (the SDK maps it to `InvalidDtlsRoleError`).
+pub const INVALID_DTLS_ROLE_PREFIX: &str = "InvalidDtlsRole";
+
+/// Parses the JS `dtlsRole` option. `None` and `"auto"` are `Auto`; any other string than
+/// `"client"` / `"server"` is an `InvalidArg` error (never a silent fallback to `Auto`).
+pub fn parse_dtls_role(value: Option<&str>) -> Result<DtlsRole> {
+    match value {
+        None | Some("auto") => Ok(DtlsRole::Auto),
+        Some("client") => Ok(DtlsRole::Client),
+        Some("server") => Ok(DtlsRole::Server),
+        Some(other) => Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            format!(
+                "{INVALID_DTLS_ROLE_PREFIX}: dtlsRole must be \"auto\", \"client\" or \"server\" (got {other:?})"
+            ),
+        )),
+    }
+}
+
 /// Peer connection configuration exposed to JavaScript.
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
@@ -66,6 +85,8 @@ pub struct JsRTCConfiguration {
     pub ice_servers: Option<Vec<JsRTCIceServer>>,
     pub ice_transport_policy: Option<String>,
     pub debug: Option<bool>,
+    /// Answering DTLS role: `"auto"` (default), `"client"` or `"server"`. Fixed at creation.
+    pub dtls_role: Option<String>,
 }
 
 impl From<JsRTCConfiguration> for PeerConnectionConfig {
@@ -88,6 +109,8 @@ impl From<JsRTCConfiguration> for PeerConnectionConfig {
                 .collect(),
             ice_transport_policy,
             debug: value.debug,
+            // Validated by `parse_dtls_role` at the NAPI boundary before conversion.
+            dtls_role: parse_dtls_role(value.dtls_role.as_deref()).unwrap_or_default(),
         }
     }
 }
@@ -107,6 +130,14 @@ impl From<PeerConnectionConfig> for JsRTCConfiguration {
                 IceTransportPolicy::All => "all".to_string(),
             }),
             debug: value.debug,
+            dtls_role: Some(
+                match value.dtls_role {
+                    DtlsRole::Auto => "auto",
+                    DtlsRole::Client => "client",
+                    DtlsRole::Server => "server",
+                }
+                .to_string(),
+            ),
         }
     }
 }
@@ -232,4 +263,30 @@ pub(crate) fn core_err(err: node_webrtc_rust_core::CoreError) -> napi::Error {
 
 pub(crate) fn to_js_unknown<T: ToNapiValue>(env: &Env, value: T) -> Result<JsUnknown> {
     unsafe { JsUnknown::from_napi_value(env.raw(), T::to_napi_value(env.raw(), value)?) }
+}
+
+#[cfg(test)]
+mod dtls_role_tests {
+    use super::*;
+
+    #[test]
+    fn parses_known_roles() {
+        assert_eq!(parse_dtls_role(None).unwrap(), DtlsRole::Auto);
+        assert_eq!(parse_dtls_role(Some("auto")).unwrap(), DtlsRole::Auto);
+        assert_eq!(parse_dtls_role(Some("client")).unwrap(), DtlsRole::Client);
+        assert_eq!(parse_dtls_role(Some("server")).unwrap(), DtlsRole::Server);
+    }
+
+    #[test]
+    fn rejects_unknown_role() {
+        for bad in ["", "active", "passive", "Client", "SERVER"] {
+            let err = parse_dtls_role(Some(bad)).unwrap_err();
+            assert_eq!(err.status, napi::Status::InvalidArg);
+            assert!(
+                err.reason.starts_with(INVALID_DTLS_ROLE_PREFIX),
+                "{}",
+                err.reason
+            );
+        }
+    }
 }

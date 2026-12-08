@@ -10,10 +10,28 @@ use node_webrtc_rust_speech::events::SpeechEventKind;
 use node_webrtc_rust_speech::pcm::stereo_48k_to_mono_16k;
 use node_webrtc_rust_speech::{VendorRegistry, VoiceAgent};
 use node_webrtc_rust_vendor_sherpa_onnx::SherpaFactory;
-use tokio::time::{sleep, timeout};
+use tokio::sync::broadcast;
+use tokio::time::sleep;
 
 const FRAME_MS: u32 = 20;
 const MONO_FRAME_SAMPLES: usize = 16_000 * FRAME_MS as usize / 1000; // 320 @ 16 kHz
+/// 4 s of trailing silence: covers VAD min silence (1300 ms) + STT gate hold (1000 ms).
+const TRAILING_SILENCE_FRAMES: usize = 200;
+/// Total wall-clock bound for the final after the replay, including the time the STT actor needs
+/// to work off a backlog on a loaded host. A fast host answers within ~1 s.
+const DRAIN_TOTAL_BOUND: Duration = Duration::from_secs(45);
+
+fn record_event(
+    event: node_webrtc_rust_speech::events::SpeechEvent,
+    finals: &mut Vec<String>,
+    partials: &mut Vec<String>,
+) {
+    match event.kind {
+        SpeechEventKind::UserSpeechPartial => partials.push(event.text.unwrap_or_default()),
+        SpeechEventKind::UserSpeechFinal => finals.push(event.text.unwrap_or_default()),
+        _ => {}
+    }
+}
 
 fn fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/rx-echo-onset-s5.wav")
@@ -136,50 +154,51 @@ async fn replay_rx_echo_onset_fixture_starts_with_echo_one() {
         }
     }
 
-    // Trailing silence for VAD SpeechEnd + gate hold + STT finalize.
-    let drain_result = timeout(Duration::from_secs(45), async {
-        for _ in 0..200 {
-            agent
-                .process_inbound_pcm(Bytes::from(silent.clone()), FRAME_MS)
-                .await
-                .unwrap();
-            while let Ok(event) = rx.try_recv() {
-                match event.kind {
-                    SpeechEventKind::UserSpeechPartial => {
-                        partials.push(event.text.unwrap_or_default());
-                    }
-                    SpeechEventKind::UserSpeechFinal => {
-                        finals.push(event.text.unwrap_or_default());
-                    }
-                    _ => {}
-                }
-            }
-            if finals
-                .iter()
-                .any(|t| t.to_lowercase().starts_with("echo one"))
-            {
-                return;
-            }
-            sleep(Duration::from_millis(5)).await;
+    // Trailing silence for VAD SpeechEnd + gate hold. The STT actor queues audio and never drops
+    // it: on a loaded host it can still be seconds of audio behind when the last silence frame is
+    // pushed (`stt actor behind by N ms`), and the final arrives only once it catches up. So the
+    // drain waits on the event stream for the final itself, under one total bound, instead of
+    // stopping after a fixed number of frames and falling back to an earlier partial.
+    let started = std::time::Instant::now();
+    let deadline = tokio::time::Instant::now() + DRAIN_TOTAL_BOUND;
+    for _ in 0..TRAILING_SILENCE_FRAMES {
+        agent
+            .process_inbound_pcm(Bytes::from(silent.clone()), FRAME_MS)
+            .await
+            .unwrap();
+        while let Ok(event) = rx.try_recv() {
+            record_event(event, &mut finals, &mut partials);
         }
-    })
-    .await;
-    assert!(
-        drain_result.is_ok(),
-        "timed out waiting for user_speech_final"
+        if !finals.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    while finals.is_empty() {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(event)) => record_event(event, &mut finals, &mut partials),
+            Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
+                panic!("speech event receiver lagged by {n} events; a final may be lost")
+            }
+            Ok(Err(broadcast::error::RecvError::Closed)) => {
+                panic!("speech event bus closed before user_speech_final (partials: {partials:?})")
+            }
+            Err(_) => panic!(
+                "timed out waiting for user_speech_final after {} ms (bound {} ms; partials: {partials:?})",
+                started.elapsed().as_millis(),
+                DRAIN_TOTAL_BOUND.as_millis()
+            ),
+        }
+    }
+    eprintln!(
+        "[onset-replay] first final after {} ms of drain",
+        started.elapsed().as_millis()
     );
 
     let transcript = finals
         .iter()
         .find(|t| t.to_lowercase().contains("echo"))
-        .cloned()
-        .or_else(|| {
-            partials
-                .iter()
-                .find(|t| t.to_lowercase().contains("echo"))
-                .cloned()
-        })
-        .expect("expected speech transcript containing echo from replay")
+        .unwrap_or(&finals[0])
         .to_lowercase();
     assert!(
         transcript.starts_with("echo one"),

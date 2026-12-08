@@ -1044,7 +1044,7 @@ mod straddle {
                 *c = Some(support::create_recognizer(dir).expect("create recognizer"));
             }
             let r = c.as_ref()?;
-            let stream = r.create_stream();
+            let stream = node_webrtc_rust_vendor_sherpa_onnx::new_utterance_stream(r);
             for chunk in a.chunks(1600) {
                 stream.accept_waveform(16_000, chunk);
                 while r.is_ready(&stream) {

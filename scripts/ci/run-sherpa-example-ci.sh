@@ -251,6 +251,10 @@ run_rust_ignored() {
     cargo test -p node-webrtc-rust-vendor-sherpa-onnx --test stt_batch_decode_concurrent_test -- \
       --ignored --nocapture --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_SHERPA_RUST_IGNORED_TIMEOUT_SEC" \
+    "sherpa rust stt_fresh_stream_lead_in_test --ignored" -- \
+    cargo test -p node-webrtc-rust-vendor-sherpa-onnx --test stt_fresh_stream_lead_in_test -- \
+      --ignored --nocapture --test-threads=1
+  bash "$CI_STEP" --timeout "$DEFAULT_SHERPA_RUST_IGNORED_TIMEOUT_SEC" \
     "sherpa rust stt_batch_decode_cancel_test --ignored" -- \
     cargo test -p node-webrtc-rust-vendor-sherpa-onnx --test stt_batch_decode_cancel_test -- \
       --ignored --nocapture --test-threads=1

@@ -21,10 +21,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **helpers:** `defaultMixGroupId` option on `VoiceAgentSessionHost`: every voice peer joins that mix group when it registers, so the peers of one session hear each other (never themselves) plus the agent. `createMixGroup`, `addClientToMix` and `removeClientFromMix` now work in `voice` mode as well as `voice+data` (data-only throws `MIX_GROUPS_REQUIRE_VOICE`); the other mix APIs still require `voice+data`.
 - **helpers:** `SessionPod` passes `ttsBroadcast` to each session's host and `defaultMixGroupId` as `"<prefix>:<sessionId>"` (`sessionMixGroupId`), so peers of different sessions never share a group on a pod-wide mix graph. `SessionPod.setTtsSource(sessionId, clientId | null)` picks a session's speaker.
 
+- **sdk:** `transcribePcm(config, pcm, sampleRate, options?)` in `@node-webrtc-rust/sdk/voice` transcribes a recorded clip (a voice note, up to 10 minutes) in one call, with the same STT settings as `VoiceAgent`. The clip is resampled, sent without real-time pacing and finalized so the last word is never cut. Works with local Sherpa, OpenAI file transcription models, Groq and Azure (clips up to 60 s); vendors that only offer a realtime streaming socket reject with `unsupported_vendor`. Failures are a typed `TranscribePcmError` (`invalid_input`, `vendor_rate_limited`, `vendor_key_invalid`, `vendor_timeout`, `vendor_error`, `unsupported_vendor`) whose message never contains the API key.
+
 ### Changed
 
 - **helpers:** `VoiceAgentSessionHost` resumes a phone peer after a signaling-only drop. When a peer re-joins with the same `peerId`, `participantKind: "phone"` and `resume: true` while its peer connection is still `connected` (ICE connected, completed or disconnected), the host re-attaches signaling to the existing session. It keeps the same peer connection, VoiceAgent, mix membership and tracks, sends no new offer, and does not call `onPeerDisconnected` / `onPeerConnected`. Any other re-join (no `resume`, a browser client, a transport that is down, failed or closed, a client hangup, or a peer already closing) replaces the peer with a fresh offer, as before. Browser clients that reconnect with a new peer connection keep working unchanged.
 - **helpers:** `VoiceAgentSessionHost` never re-offers a `phone` peer after a transport loss (a SIP leg cannot take a re-offer); `transportDisconnectGraceMs` bounds its recovery and closes it if ICE does not return. Browser peers are re-offered as before.
+
+### Fixed
+
+- **vendor-openai:** A failed file transcription request (connect error or non-2xx response) while `poll_transcript` was waiting is now returned as an error instead of an empty result with no text and no error.
 
 ## [0.24.0] - 2026-12-07
 

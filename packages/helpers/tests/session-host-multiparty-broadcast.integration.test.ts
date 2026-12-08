@@ -256,15 +256,43 @@ function teePumpWrites(host: HostAccess): Map<string, TrackWrites> {
   return writes
 }
 
+/** Bound for the write tee to catch up with the pump's own write counter. */
+const TEE_DRAIN_BOUND_MS = 2_000
+
 /**
- * Lets queued native callbacks run: one check phase and one timer phase. The tee is one
- * threadsafe function per track (bindings media.rs create_tee), called from the pump task after
- * each write, so its calls reach JS in write order.
+ * Waits until the write tee has delivered every frame the native pump has written so far. The
+ * pump enqueues the tee call and then increments `frames_written` (bindings mixer/mix_pump.rs
+ * L260-L261), read here through `MixGraph.nativePumpStats(listener).framesWritten` (sdk
+ * mix/AudioMixGraph.ts L270, bindings mixer/mix_graph.rs native_pump_stats). The tee is one
+ * threadsafe function per track (bindings media.rs create_tee), so its calls reach JS in write
+ * order; once `native >= framesWritten`, every frame written before the read is counted.
  */
-async function drainEventLoop(): Promise<void> {
-  await new Promise<void>((resolve) => setImmediate(resolve))
-  await new Promise<void>((resolve) => setTimeout(resolve, 0))
+async function drainTee(
+  host: HostAccess,
+  writes: Map<string, TrackWrites>,
+  peerId: string,
+): Promise<void> {
+  const graph = (
+    host.getClientMixer() as unknown as {
+      graph: { nativePumpStats?(id: string): { framesWritten: number } | null | undefined }
+    }
+  ).graph
+  const target = graph.nativePumpStats?.(peerId)?.framesWritten
+  if (target === undefined) throw new Error(`no native pump stats for ${peerId}`)
+  const deadline = Date.now() + TEE_DRAIN_BOUND_MS
+  while (trackWrites(writes, peerId).native < target) {
+    if (Date.now() > deadline) {
+      throw new Error(
+        `${peerId}: write tee at ${trackWrites(writes, peerId).native} did not reach framesWritten ` +
+          `${target} within ${TEE_DRAIN_BOUND_MS} ms`,
+      )
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
 }
+
+/** Bound for a client to receive every frame once the pumps are paused. */
+const CLIENT_CONVERGE_BOUND_MS = 5_000
 
 /** Counters for `peerId` (throws when the track was not wrapped before its pump started). */
 function trackWrites(writes: Map<string, TrackWrites>, peerId: string): TrackWrites {
@@ -330,15 +358,13 @@ describe.skipIf(!nativeAvailable())(
       readers.push(rxA, rxB)
 
       // 1) A's mic tone: B hears it, A does not. Packet counts over the same window, anchored to
-      // the server's own writes: server counters are read first at the start and last at the end,
-      // so the server window contains the client window.
+      // the writes to each client's track. The tee reaches JS asynchronously, so each write
+      // snapshot comes after the client read and after the tee has caught up with the pump's own
+      // write counter (drainTee): every frame a client had at its read is counted.
       const t0 = Date.now()
-      // The native tee reaches JS through the event loop, so a snapshot is taken after the client
-      // read and a drain: every frame a client had at its read was written (and its tee call
-      // queued) before the drain.
       const tW0 = Date.now()
       const [pktA0, pktB0] = await Promise.all([packetsReceived(a.pc), packetsReceived(b.pc)])
-      await drainEventLoop()
+      await Promise.all([drainTee(host, pumpTee, PEER_A), drainTee(host, pumpTee, PEER_B)])
       const [wA0, wB0] = [trackWrites(pumpTee, PEER_A), trackWrites(pumpTee, PEER_B)]
       const [, heardA, heardB] = await Promise.all([
         pumpMicTone(a.mic, MIC_FRAMES),
@@ -347,7 +373,7 @@ describe.skipIf(!nativeAvailable())(
       ])
       const [pktA1, pktB1] = await Promise.all([packetsReceived(a.pc), packetsReceived(b.pc)])
       const tClient1 = Date.now()
-      await drainEventLoop()
+      await Promise.all([drainTee(host, pumpTee, PEER_A), drainTee(host, pumpTee, PEER_B)])
       const [wA1, wB1] = [trackWrites(pumpTee, PEER_A), trackWrites(pumpTee, PEER_B)]
       const serverWindowMs = Date.now() - tW0
       const seconds = (tClient1 - t0) / 1_000
@@ -382,37 +408,6 @@ describe.skipIf(!nativeAvailable())(
           `client under-delivery. ${counters}`,
         ).toBeGreaterThanOrEqual(40)
       }
-      // The extra packet is the host's kick frame: exactly one JS-path write per track, after the
-      // pump started, and the native tee did not also count it. A client never has more than
-      // native + JS writes, and once nothing is in flight it has exactly that many (if the tee had
-      // also seen the kick, the client would stay one short forever).
-      for (const [label, peer, pc] of [
-        ['A', PEER_A, a.pc],
-        ['B', PEER_B, b.pc],
-      ] as const) {
-        const w = trackWrites(pumpTee, peer)
-        expect(w.js, `${label}: JS-path writes`).toBe(1)
-        expect(w.jsBeforeStart, `${label}: JS write before startMixPump`).toBe(0)
-        let equal = false
-        const seen: string[] = []
-        for (let i = 0; i < 50 && !equal; i++) {
-          const pkt = await packetsReceived(pc)
-          await drainEventLoop()
-          const now = trackWrites(pumpTee, peer)
-          const total = now.native + now.js
-          seen.push(`${pkt}/${total}`)
-          expect(
-            pkt,
-            `${label}: client has more packets than writes (${seen.join(' ')})`,
-          ).toBeLessThanOrEqual(total)
-          equal = pkt === total
-        }
-        expect(
-          equal,
-          `${label}: client never caught up with native + JS writes (${seen.join(' ')})`,
-        ).toBe(true)
-      }
-
       // 2) Non-speaker TTS (B's agent) reaches nobody and is counted as dropped.
       const mixer = host.getClientMixer()!
       await host.sessions.get(PEER_B)!.agent!.sendTextToTTS('hello')
@@ -457,6 +452,33 @@ describe.skipIf(!nativeAvailable())(
       const [framesA, framesB] = await Promise.all([countA, countB])
       expect(framesA).toBeGreaterThan(10)
       expect(Math.abs(framesA - framesB)).toBeLessThanOrEqual(Math.max(3, framesB * 0.2))
+
+      // 5) Every packet a client got was written once: the extra packet is the host's kick frame
+      // (exactly one JS-path write per track, after the pump started), and the native tee did not
+      // also count it. Pause both pumps (the ack comes after the last write), let the tee catch up
+      // with framesWritten, then the client must reach exactly native + JS writes and never pass
+      // it. If the tee had also counted the kick, the client would stay one short.
+      const pumpMixer = host.getClientMixer()!
+      await Promise.all([pumpMixer.pauseMixPump(PEER_A), pumpMixer.pauseMixPump(PEER_B)])
+      await Promise.all([drainTee(host, pumpTee, PEER_A), drainTee(host, pumpTee, PEER_B)])
+      for (const [label, peer, pc] of [
+        ['A', PEER_A, a.pc],
+        ['B', PEER_B, b.pc],
+      ] as const) {
+        const w = trackWrites(pumpTee, peer)
+        expect(w.js, `${label}: JS-path writes`).toBe(1)
+        expect(w.jsBeforeStart, `${label}: JS write before startMixPump`).toBe(0)
+        const total = w.native + w.js
+        const deadline = Date.now() + CLIENT_CONVERGE_BOUND_MS
+        let pkt = await packetsReceived(pc)
+        while (pkt < total && Date.now() < deadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 20))
+          pkt = await packetsReceived(pc)
+        }
+        console.log(`[kick] ${label}: client ${pkt}, native ${w.native} + js ${w.js} = ${total}`)
+        expect(pkt, `${label}: client packets vs native + JS writes after pause`).toBe(total)
+        expect(trackWrites(pumpTee, peer).native, `${label}: write after pause`).toBe(w.native)
+      }
     }, 120_000)
 
     it('N3: speaker A leaves mid-reply → B stops hearing it, one source-lost event; hand-over to B, B reply heard once', async () => {
@@ -536,14 +558,17 @@ describe.skipIf(!nativeAvailable())(
       )
       bState.pcOutbound!.setWriteSampleTee(null)
       const firstZero = serverWrites.findIndex((p, i) => i >= lossIdx && p === 0)
+      const logFrom = Math.max(0, lossIdx - 3)
       const writesLog = serverWrites
-        .slice(Math.max(0, lossIdx - 3), lossIdx + 50)
+        .slice(logFrom, lossIdx + 50)
         .map((p) => (p > TTS_ENERGY_POWER_MIN ? 'T' : p === 0 ? '0' : '~'))
         .join('')
       expect(firstZero, `no all-zero write after the loss: ${writesLog}`).toBeGreaterThanOrEqual(0)
       const toneAfterZero = serverWrites.slice(firstZero).filter((p) => p > TTS_ENERGY_POWER_MIN)
       expect(toneAfterZero.length, `reply written after the loss: ${writesLog}`).toBe(0)
-      console.log(`[n3] B writes from loss-3 (T tone, 0 zero, ~ other): ${writesLog}`)
+      console.log(
+        `[n3] B writes from index ${logFrom} (loss reached JS at index ${lossIdx}; T tone, 0 zero, ~ other): ${writesLog}`,
+      )
       // Client side: the frames already on the wire and the Opus decoder's tail leave a low
       // residue (measured: <= RESIDUE_SETTLE_MAX_FRAMES); it must end, then stay absent.
       await settleResidue(rxB, 'B after loss')
@@ -666,14 +691,17 @@ describe.skipIf(!nativeAvailable())(
       )
       bState.pcOutbound!.setWriteSampleTee(null)
       const firstZero = serverWrites.findIndex((p, i) => i >= bargeIdx && p === 0)
+      const logFrom = Math.max(0, bargeIdx - 3)
       const writesLog = serverWrites
-        .slice(Math.max(0, bargeIdx - 3), bargeIdx + 50)
+        .slice(logFrom, bargeIdx + 50)
         .map((p) => (p > TTS_ENERGY_POWER_MIN ? 'T' : p === 0 ? '0' : '~'))
         .join('')
       expect(firstZero, `no all-zero write after the barge: ${writesLog}`).toBeGreaterThanOrEqual(0)
       const toneAfterZero = serverWrites.slice(firstZero).filter((p) => p > TTS_ENERGY_POWER_MIN)
       expect(toneAfterZero.length, `reply written after the flush: ${writesLog}`).toBe(0)
-      console.log(`[n4] B writes from barge-3 (T tone, 0 zero, ~ other): ${writesLog}`)
+      console.log(
+        `[n4] B writes from index ${logFrom} (barge reached JS at index ${bargeIdx}; T tone, 0 zero, ~ other): ${writesLog}`,
+      )
       // Client side, per frame and absolute: the old window-wide relative check failed on CI on a
       // single decoder-tail frame (power 876, floor 34) while the server wrote only zeros.
       const maxA = assertNoToneFramesStereo(

@@ -37,6 +37,7 @@ import {
 const SESSION_ID = 'session-multiparty-broadcast'
 const PEER_A = 'client-mp-a'
 const PEER_B = 'client-mp-b'
+const PEER_C = 'client-mp-c'
 /** Mock TTS tone (vendor-mock: 440 + 10 × voice name length, voice "mock"). */
 const MOCK_TTS_HZ = 440 + 'mock'.length * 10
 const MIC_TONE_HZ = 700
@@ -722,5 +723,135 @@ describe.skipIf(!nativeAvailable())(
       // One interrupt event (B's); the speaker's flush adds none.
       expect(barges).toHaveLength(1)
     }, 120_000)
+
+    it("N6: audience 'self' reaches only the target (0 frames elsewhere); 'all' unchanged; only the target can barge", async () => {
+      resetProcessVoiceSessionBudget()
+      server = new SignalingServer({ port: 0 })
+      await server.listen(0, '127.0.0.1')
+      const wsUrl = `ws://127.0.0.1:${server.port}`
+      hostSignaling = new SignalingClient({
+        url: wsUrl,
+        room: SESSION_ID,
+        peerId: VOICE_AGENT_SERVER_PEER_ID,
+      })
+      await hostSignaling.connect()
+      let barges = 0
+      host = new VoiceAgentSessionHost(hostSignaling, defaultIceConfig.iceServers, {
+        voiceConfig: {
+          stt: { provider: 'mock' },
+          tts: { provider: 'mock' },
+          vad: {
+            bargeIn: {
+              enabled: true,
+              useVad: true,
+              flushTts: true,
+              requireSttPartial: false,
+              agentPlaybackGuardMs: 0,
+            },
+          },
+        } as never,
+        sessionMode: 'voice',
+        sessionBudget: new VoiceSessionBudget(4),
+        ttsBroadcast: true,
+        defaultMixGroupId: SESSION_ID,
+        voiceHandler: {
+          onSpeechEvent: (_ctx: unknown, event: { type: string }) => {
+            if (event.type === 'barge_in') barges++
+          },
+        } as never,
+      }) as HostAccess
+
+      const a = await connectClient(wsUrl, PEER_A)
+      clients.push(a)
+      await waitUntil('A active', () => host!.isVoiceClientActive(PEER_A))
+      const b = await connectClient(wsUrl, PEER_B)
+      clients.push(b)
+      await waitUntil('B active', () => host!.isVoiceClientActive(PEER_B))
+      const c = await connectClient(wsUrl, PEER_C)
+      clients.push(c)
+      await waitUntil('C active', () => host!.isVoiceClientActive(PEER_C))
+      const rxA = createLiveInboundReader(a.agentAudio)
+      const rxB = createLiveInboundReader(b.agentAudio)
+      const rxC = createLiveInboundReader(c.agentAudio)
+      readers.push(rxA, rxB, rxC)
+
+      // Server write oracle: reply-tone frames each peer's pump writes to its PC track. The
+      // counters are only read in phases where no mic tone is playing.
+      const mixer = host.getClientMixer()!
+      const peers = (mixer as unknown as { peers: Map<string, { pcOutbound?: LocalAudioTrack }> })
+        .peers
+      const toneWrites = new Map<string, number>()
+      for (const id of [PEER_A, PEER_B, PEER_C]) {
+        toneWrites.set(id, 0)
+        peers.get(id)!.pcOutbound!.setWriteSampleTee((data) => {
+          const l: number[] = []
+          const r: number[] = []
+          appendStereoChannels(l, r, Buffer.from(data as Uint8Array))
+          if (goertzelPower(Int16Array.from(l), MOCK_TTS_HZ) > TTS_ENERGY_POWER_MIN) {
+            toneWrites.set(id, toneWrites.get(id)! + 1)
+          }
+        })
+      }
+      const tones = (id: string): number => toneWrites.get(id)!
+      const resetTones = (): void => {
+        for (const id of toneWrites.keys()) toneWrites.set(id, 0)
+      }
+
+      // 1) 'self' on B: only B hears the reply, A and C get 0 reply frames (server and client).
+      host.setTtsSource(PEER_B, { audience: 'self' })
+      expect(mixer.ttsBroadcastStats()).toMatchObject({ source: PEER_B, audience: 'self' })
+      const selfCountB = countTtsFrames(rxB, 'B self reply')
+      const quietA = collect(rxA, 150, 'A during B self reply')
+      const quietC = collect(rxC, 150, 'C during B self reply')
+      await host.sessions.get(PEER_B)!.agent!.sendTextToTTS('hello')
+      const [framesSelfB, heardA, heardC] = await Promise.all([selfCountB, quietA, quietC])
+      assertNoToneFramesStereo(heardA.left, heardA.right, MOCK_TTS_HZ, TTS_ENERGY_POWER_MIN, 'A')
+      assertNoToneFramesStereo(heardC.left, heardC.right, MOCK_TTS_HZ, TTS_ENERGY_POWER_MIN, 'C')
+      expect(framesSelfB).toBeGreaterThan(10)
+      expect(tones(PEER_A), 'A reply frames written').toBe(0)
+      expect(tones(PEER_C), 'C reply frames written').toBe(0)
+      expect(tones(PEER_B), 'B reply frames written').toBeGreaterThan(10)
+      // The target's own count matches what B heard (played once, no burst).
+      expect(Math.abs(tones(PEER_B) - framesSelfB)).toBeLessThanOrEqual(
+        Math.max(3, framesSelfB * 0.2),
+      )
+
+      // 2) Switch to 'all': everyone hears the next reply once, for as long as B did alone.
+      resetTones()
+      host.setTtsSource(PEER_B, { audience: 'all' })
+      expect(mixer.ttsBroadcastStats()).toMatchObject({ source: PEER_B, audience: 'all' })
+      const counts = [rxA, rxB, rxC].map((rx, i) => countTtsFrames(rx, `all reply ${i}`))
+      await host.sessions.get(PEER_B)!.agent!.sendTextToTTS('hello')
+      for (const n of await Promise.all(counts)) {
+        expect(Math.abs(n - framesSelfB)).toBeLessThanOrEqual(Math.max(3, framesSelfB * 0.2))
+      }
+      for (const id of [PEER_A, PEER_B, PEER_C]) {
+        expect(Math.abs(tones(id) - framesSelfB), `${id} writes`).toBeLessThanOrEqual(
+          Math.max(3, framesSelfB * 0.2),
+        )
+      }
+
+      // 3) 'self' again, a long reply. A talks: no barge_in, the reply is not flushed.
+      host.setTtsSource(PEER_B, { audience: 'self' })
+      const discardedBefore = mixer.ttsBroadcastStats().handoverDiscardedFrames
+      const targetHears = collectTts(rxB, 10, 'B hears long self reply')
+      void host.sessions
+        .get(PEER_B)!
+        .agent!.sendTextToTTS('hello '.repeat(40).trim())
+        .catch(() => undefined)
+      await targetHears
+      await pumpMicTone(a.mic, 40)
+      await delay(200)
+      expect(barges, 'A speaking during B self reply').toBe(0)
+      expect(mixer.ttsBroadcastStats().handoverDiscardedFrames).toBe(discardedBefore)
+
+      // 4) B talks: its own barge-in flushes its reply, one barge_in.
+      await pumpMicTone(b.mic, 25)
+      await waitUntil('barge_in from the target', () => barges >= 1, 5_000)
+      await settleResidue(rxB, 'B after own barge')
+      const afterB = await collect(rxB, 50, 'B after own barge')
+      assertNoToneFramesStereo(afterB.left, afterB.right, MOCK_TTS_HZ, TTS_ENERGY_POWER_MIN, 'B')
+      expect(barges).toBe(1)
+    }, 180_000)
   },
 )

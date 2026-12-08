@@ -17,6 +17,7 @@ import type {
   ClientMixGraph,
   ClientMixStatus,
   ClientMixerWarn,
+  TtsSourceOptions,
 } from './client-audio-mixer.js'
 import { PCM_FULL_FRAME_BYTES } from './pcm.js'
 
@@ -686,10 +687,10 @@ export class SessionPod {
    * (`null` = nobody). Throws for an unknown session, or `TTS_BROADCAST_REQUIRES_OPTION` without
    * `ttsBroadcast`.
    */
-  setTtsSource(sessionId: string, clientId: string | null): number {
+  setTtsSource(sessionId: string, clientId: string | null, options?: TtsSourceOptions): number {
     const slot = this.slots.get(sessionId)
     if (!slot) throw new Error(`SessionPod.setTtsSource: unknown session ${sessionId}`)
-    return slot.host.setTtsSource(clientId)
+    return slot.host.setTtsSource(clientId, options)
   }
 
   /** Per-listener mute via the shared pod mix graph. */

@@ -444,8 +444,24 @@ interface ClientSession {
   inboundPromise?: Promise<RemoteAudioTrack>
 }
 
+/** Input to {@link VoiceAgentSessionHostOptions.voiceConfigForPeer}. */
+export interface VoiceConfigForPeerContext {
+  sessionId: string
+  peerId: string
+}
+
 export interface VoiceAgentSessionHostOptions {
   voiceConfig: VoiceAgentConfig
+  /**
+   * Per-peer {@link VoiceAgentConfig}. Called synchronously, once per agent, right before the
+   * agent is constructed (also for a same-peer reconnect), so the peer's pipeline (for example
+   * its STT/TTS language) is fixed before the agent starts and its STT stream opens. Return
+   * `undefined` to use {@link VoiceAgentSessionHostOptions.voiceConfig}. If it throws, the host
+   * logs a metadata-only warning (no error text) and uses the project config; the peer still
+   * connects. Keep it synchronous and cheap: look the config up in a store filled before the
+   * peer connects, never await a network call here.
+   */
+  voiceConfigForPeer?: (ctx: VoiceConfigForPeerContext) => VoiceAgentConfig | undefined
   /** `data-only` skips audio tracks and VoiceAgent (DataChannels only). */
   sessionMode?: 'voice' | 'voice+data' | 'data-only'
   /** Peer id prefix for clients that receive an agent (default `client-`). */
@@ -1033,6 +1049,7 @@ export class VoiceAgentSessionHost {
       : undefined
 
     let agent: VoiceAgent | undefined
+    let agentConfig: VoiceAgentConfig = this.options.voiceConfig
     let agentOut: LocalAudioTrack | undefined
     let inboundPromise: Promise<RemoteAudioTrack> | undefined
 
@@ -1040,7 +1057,8 @@ export class VoiceAgentSessionHost {
       this.log(`[data ${peerId}] negotiating DataChannels only (no audio)`)
     } else {
       agentOut = new LocalAudioTrack(`agent-out-${peerId}`, 'voice-agent')
-      agent = new VoiceAgent(this.options.voiceConfig)
+      agentConfig = this.resolveVoiceConfigForPeer(peerId)
+      agent = new VoiceAgent(agentConfig)
       this.wrapAgentFlushTts(peerId, agent)
       hooks.onAgentCreated(agent)
       await pc.addTrack(agentOut)
@@ -1052,7 +1070,7 @@ export class VoiceAgentSessionHost {
       controlChannel,
       syncChannel,
       agent,
-      bargeFlushesTts: (this.options.voiceConfig.vad?.bargeIn?.flushTts ?? true) !== false,
+      bargeFlushesTts: (agentConfig.vad?.bargeIn?.flushTts ?? true) !== false,
       budgetLease,
       agentStarted: false,
       agentStartInProgress: false,
@@ -1697,6 +1715,20 @@ export class VoiceAgentSessionHost {
   }
 
   /** Manual `flushTts()` emits no barge_in, so the host discards the mix queue itself. */
+  /** The config for one peer's agent: the per-peer option, else the project config. */
+  private resolveVoiceConfigForPeer(peerId: string): VoiceAgentConfig {
+    const fn = this.options.voiceConfigForPeer
+    if (!fn) return this.options.voiceConfig
+    try {
+      return fn({ sessionId: this.signaling.room, peerId }) ?? this.options.voiceConfig
+    } catch {
+      this.log(
+        `[voice ${peerId}] voiceConfigForPeer threw; using the project voice config (session=${this.signaling.room})`,
+      )
+      return this.options.voiceConfig
+    }
+  }
+
   private wrapAgentFlushTts(peerId: string, agent: VoiceAgent): void {
     const nativeFlushTts = agent.flushTts.bind(agent)
     agent.flushTts = async () => {

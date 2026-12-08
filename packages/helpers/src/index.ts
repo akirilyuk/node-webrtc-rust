@@ -38,6 +38,7 @@ export {
   TTS_POSE_REQUIRES_VOICE,
   AUDIO_PLAY_REQUIRES_VOICE,
   type VoiceAgentSessionHostOptions,
+  type VoiceConfigForPeerContext,
   type PeerCloseOutcome,
   type TeardownComponentStatus,
   type CreateMixGroupOptions,

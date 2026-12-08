@@ -24,6 +24,7 @@ import { VoiceSessionBudget, resetProcessVoiceSessionBudget } from '../src/voice
 import { createLiveInboundReader, type LiveInboundReader } from './mix-energy-helpers.js'
 import {
   appendStereoChannels,
+  assertNoToneFramesStereo,
   assertToneAbsentStereo,
   assertTonePresentStereo,
   defaultIceConfig,
@@ -340,8 +341,22 @@ describe.skipIf(!nativeAvailable())(
         collect(rxA, 40, 'A during B TTS'),
         collect(rxB, 40, 'B during B TTS'),
       ])
-      assertToneAbsentStereo(silentA.left, silentA.right, MOCK_TTS_HZ, 'A hears no B TTS')
-      assertToneAbsentStereo(silentB.left, silentB.right, MOCK_TTS_HZ, 'B hears no own TTS')
+      // Per frame, absolute (see assertNoToneFramesStereo): these windows are mostly digital
+      // silence, where the window-wide relative check flagged a decoder-tail frame (power 830).
+      assertNoToneFramesStereo(
+        silentA.left,
+        silentA.right,
+        MOCK_TTS_HZ,
+        TTS_ENERGY_POWER_MIN,
+        'A hears no B TTS',
+      )
+      assertNoToneFramesStereo(
+        silentB.left,
+        silentB.right,
+        MOCK_TTS_HZ,
+        TTS_ENERGY_POWER_MIN,
+        'B hears no own TTS',
+      )
 
       // 3) Speaker TTS: both clients hear it at the same level (a double mix would be ~4x power).
       const ttsA = collectTts(rxA, 20, 'A speaker TTS')
@@ -439,7 +454,15 @@ describe.skipIf(!nativeAvailable())(
       // residue (measured: <= RESIDUE_SETTLE_MAX_FRAMES); it must end, then stay absent.
       await settleResidue(rxB, 'B after loss')
       const after = await collect(rxB, 50, 'B after loss')
-      assertToneAbsentStereo(after.left, after.right, MOCK_TTS_HZ, 'B no longer hears A reply')
+      // Per frame, absolute: see assertNoToneFramesStereo (a decoder-tail frame is not the reply).
+      const maxAfterLoss = assertNoToneFramesStereo(
+        after.left,
+        after.right,
+        MOCK_TTS_HZ,
+        TTS_ENERGY_POWER_MIN,
+        'B no longer hears A reply',
+      )
+      console.log(`[residue] B after loss: max frame power ${maxAfterLoss}`)
       expect(host.getClientMixer()!.ttsBroadcastStats().source).toBeNull()
       expect(lost).toHaveLength(1)
 
@@ -508,6 +531,20 @@ describe.skipIf(!nativeAvailable())(
         .catch(() => undefined)
       await Promise.all([heardA, heardB])
 
+      // Server side: tone power of every frame B's pump writes to B's PC track. (A's track also
+      // carries B's mic, whose leakage reaches the TTS bin, so only B's writes are an oracle.)
+      const bState = (
+        host.getClientMixer() as unknown as {
+          peers: Map<string, { pcOutbound?: LocalAudioTrack }>
+        }
+      ).peers.get(PEER_B)!
+      const serverWrites: Array<{ t: number; p: number }> = []
+      bState.pcOutbound!.setWriteSampleTee((data) => {
+        const l: number[] = []
+        const r: number[] = []
+        appendStereoChannels(l, r, Buffer.from(data as Uint8Array))
+        serverWrites.push({ t: Date.now(), p: goertzelPower(Int16Array.from(l), MOCK_TTS_HZ) })
+      })
       // B talks: its agent (shared-reply flag set) barges in.
       const talking = pumpMicTone(b.mic, 25)
       await waitUntil('barge_in', () => barges.length >= 1, 5_000)
@@ -520,8 +557,33 @@ describe.skipIf(!nativeAvailable())(
         collect(rxA, 50, 'A after barge'),
         collect(rxB, 50, 'B after barge'),
       ])
-      assertToneAbsentStereo(afterA.left, afterA.right, MOCK_TTS_HZ, 'A: reply stopped')
-      assertToneAbsentStereo(afterB.left, afterB.right, MOCK_TTS_HZ, 'B: reply stopped')
+      // Product oracle: from the barge on, B's pump writes no reply (at most the frame in flight).
+      const bargeAt = barges[0]!
+      await waitUntil(
+        '50 server frames after barge',
+        () => serverWrites.filter((w) => w.t >= bargeAt).length >= 50,
+        5_000,
+      )
+      bState.pcOutbound!.setWriteSampleTee(null)
+      const toneWrites = serverWrites.filter((w) => w.t >= bargeAt && w.p > TTS_ENERGY_POWER_MIN)
+      expect(toneWrites.length).toBeLessThanOrEqual(1)
+      // Client side, per frame and absolute: the old window-wide relative check failed on CI on a
+      // single decoder-tail frame (power 876, floor 34) while the server wrote only zeros.
+      const maxA = assertNoToneFramesStereo(
+        afterA.left,
+        afterA.right,
+        MOCK_TTS_HZ,
+        TTS_ENERGY_POWER_MIN,
+        'A: reply stopped',
+      )
+      const maxB = assertNoToneFramesStereo(
+        afterB.left,
+        afterB.right,
+        MOCK_TTS_HZ,
+        TTS_ENERGY_POWER_MIN,
+        'B: reply stopped',
+      )
+      console.log(`[residue] after barge: max frame power A ${maxA}, B ${maxB}`)
       // One interrupt event (B's); the speaker's flush adds none.
       expect(barges).toHaveLength(1)
     }, 120_000)

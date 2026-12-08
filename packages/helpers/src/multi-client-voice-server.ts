@@ -48,6 +48,7 @@ export interface MultiClientVoiceServerOptions {
   hostOptions?: Pick<
     VoiceAgentSessionHostOptions,
     | 'clientPeerIdPrefix'
+    | 'voiceConfigForPeer'
     | 'log'
     | 'voiceHandler'
     | 'sessionMode'

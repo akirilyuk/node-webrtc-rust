@@ -68,6 +68,8 @@ export interface SessionPodOptions {
    */
   iceServers: IceServersOption
   voiceConfig: VoiceAgentConfig
+  /** Per-peer voice config; see {@link VoiceAgentSessionHostOptions.voiceConfigForPeer}. */
+  voiceConfigForPeer?: VoiceAgentSessionHostOptions['voiceConfigForPeer']
   /** When true (default), tear down the session slot once the last client disconnects. */
   teardownIdleSessions?: boolean
   /**
@@ -418,6 +420,7 @@ export class SessionPod {
     const clientMixGraph = this.resolveClientMixGraph()
     const host = new VoiceAgentSessionHost(signaling, iceServers, {
       voiceConfig: this.options.voiceConfig,
+      voiceConfigForPeer: this.options.voiceConfigForPeer,
       sessionMode: this.options.sessionMode,
       sessionBudget: this.sessionBudget,
       voiceHandler,

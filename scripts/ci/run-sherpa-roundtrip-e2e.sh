@@ -19,6 +19,9 @@
 #     pass keeps the listener's inbound audio (inbound-*.wav) and the audio pushed to STT
 #     (stt-in-*.wav). A passing pass deletes its directory. Replay a file with
 #     `cargo run -p node-webrtc-rust-vendor-sherpa-onnx --example stt_replay -- "$SHERPA_STT_MODEL_PATH" <file.wav>`.
+#   HOST_LOAD_* — host-load guard (scripts/ci/host-load-guard.sh, test.load-client-starved): waits for
+#     headroom before the step, samples load1 while it runs, and turns a failure under a starved host
+#     into `INCONCLUSIVE: host load (...)` with exit 75 (not a product failure, never a pass).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -38,6 +41,23 @@ if [[ "$SCRIPT" == "start:roundtrip-noisy-bystander" ]]; then
 elif [[ "$SCRIPT" == "start:roundtrip-noisy-bystander-nopause" ]]; then
   ensure_speaker_fixtures nopause
 fi
+
+HOST_LOAD_GUARD_SH="$ROOT/scripts/ci/host-load-guard.sh"
+host_load() {
+  [[ -f "$HOST_LOAD_GUARD_SH" ]] || return 0
+  bash "$HOST_LOAD_GUARD_SH" "$@"
+}
+
+# The speaker gate's wall-clock-bounded split scan reports "split scan total bound ... cut at the
+# previous window start" when starved; count it per run so a wrong split is attributable.
+report_scan_bound() {
+  local out="${1:?}" n
+  n="$(grep -c 'scan total bound' "$out" 2>/dev/null || true)"
+  echo "[sherpa-e2e] $SCRIPT: 'scan total bound' warnings in pass1: ${n:-0}" >&2
+  if [[ "${n:-0}" -gt 0 ]]; then
+    grep 'scan total bound' "$out" | head -n 5 >&2 || true
+  fi
+}
 
 run_pass() {
   local voice_debug="${1:?}"
@@ -64,19 +84,46 @@ run_pass() {
     VOICE_DEBUG="$voice_debug" \
     SHERPA_ROUNDTRIP_TOPOLOGY_LOG=0 \
     ${extra_env[@]+"${extra_env[@]}"} \
-    npm run "$SCRIPT" --workspace="$WORKSPACE" || rc=$?
+    npm run "$SCRIPT" --workspace="$WORKSPACE" 2>&1 | tee "${PASS_OUT:-/dev/null}" || rc=${PIPESTATUS[0]}
   if [[ -n "$tap_dir" && "$rc" -eq 0 ]]; then
     rm -rf "$tap_dir"
   fi
   return "$rc"
 }
 
+# Wait for headroom first; a host that never calms down is INCONCLUSIVE (75), not a result. The wait
+# runs before STARTED_AT so it never eats the debug re-run's share of the step cap (run-sherpa-example-ci.sh
+# also waits before starting the capped step).
+# run-sherpa-example-ci.sh already waited (outside the step cap) and sets HOST_LOAD_WAIT_DONE=1.
+if [[ "${HOST_LOAD_WAIT_DONE:-0}" != "1" ]]; then host_load wait "$SCRIPT" || exit $?; fi
 STARTED_AT=$SECONDS
+PEAK_FILE="$(mktemp)"
+PASS_OUT="$(mktemp)"
+export PASS_OUT
+# Background the script itself (not a function): `$!` must be the monitor, or bash 3.2 orphans it.
+MONITOR_PID=""
+if [[ -f "$HOST_LOAD_GUARD_SH" ]]; then
+  bash "$HOST_LOAD_GUARD_SH" monitor "$PEAK_FILE" "${HOST_LOAD_SAMPLE_S:-3}" &
+  MONITOR_PID=$!
+fi
+stop_monitor() { if [[ -n "$MONITOR_PID" ]]; then kill "$MONITOR_PID" 2>/dev/null || true; fi; }
+cleanup_guard() { stop_monitor; rm -f "$PEAK_FILE" "$PASS_OUT"; }
+trap cleanup_guard EXIT
 
 # SHERPA_ROUNDTRIP_FIRST_PASS_VOICE_DEBUG=1: the first pass already runs with VOICE_DEBUG=1, so a
 # failing pass has [voice-debug] internals (stress investigations; CI keeps the quiet first pass).
-if run_pass "${SHERPA_ROUNDTRIP_FIRST_PASS_VOICE_DEBUG:-0}" pass1; then
+pass1_rc=0
+run_pass "${SHERPA_ROUNDTRIP_FIRST_PASS_VOICE_DEBUG:-0}" pass1 || pass1_rc=$?
+report_scan_bound "$PASS_OUT"
+if [[ "$pass1_rc" -eq 0 ]]; then
   exit 0
+fi
+stop_monitor
+verdict_rc=0
+host_load verdict "$(cat "$PEAK_FILE" 2>/dev/null || echo 0)" "$pass1_rc" || verdict_rc=$?
+if [[ "$verdict_rc" -eq 75 ]]; then
+  echo "[sherpa-e2e] $SCRIPT: inconclusive, not re-running; re-run on an idle host" >&2
+  exit 75
 fi
 if [[ "${SHERPA_E2E_AUDIO_TAP:-1}" != "0" ]]; then
   echo "[sherpa-e2e] audio tap kept: $ROOT/.test-logs/sherpa-e2e/audio-tap/${SCRIPT#start:}-pass1" >&2

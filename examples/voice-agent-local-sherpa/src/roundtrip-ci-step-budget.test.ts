@@ -142,6 +142,9 @@ describe('run-sherpa-roundtrip-e2e.sh re-run budget', () => {
         HOME: process.env.HOME,
         SHERPA_EXPORT_SKIP_VALIDATE: '1',
         SHERPA_ROUNDTRIP_STEP_TIMEOUT_SEC: stepCapSec,
+        // The host-load guard is off here: a busy host must neither wait nor turn status 1 into 75.
+        HOST_LOAD_GUARD: '0',
+        HOST_LOAD_SAMPLE_CMD: 'echo 99',
       },
       encoding: 'utf8',
     })

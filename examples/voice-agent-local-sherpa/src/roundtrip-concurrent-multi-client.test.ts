@@ -45,8 +45,8 @@ describe('roundtrip-concurrent-timing-helpers', () => {
     expect(finalContainsKeyword('bravo team', 'alpha')).toBe(false)
   })
 
-  it('finalContainsKeyword accepts only the four/for homophone, no misrecognition aliases', () => {
-    expect(finalContainsKeyword('bravo for five six', 'four')).toBe(true)
+  it('finalContainsKeyword accepts no aliases, so a homophone does not match', () => {
+    expect(finalContainsKeyword('bravo for five six', 'four')).toBe(false)
     expect(finalContainsKeyword('Belta seven eight nine', 'delta')).toBe(false)
     expect(finalContainsKeyword('Victor seven eight nine', 'victor')).toBe(true)
   })
@@ -84,10 +84,5 @@ describe('roundtrip-concurrent-timing-helpers', () => {
       startedAtMs: 0,
     })
     expect(evaluation.passed).toBe(true)
-  })
-
-  it('finalContainsKeyword accepts the for homophone', () => {
-    expect(finalContainsKeyword('bravo for five six', 'four')).toBe(true)
-    expect(finalContainsKeyword('bravo five six', 'four')).toBe(false)
   })
 })

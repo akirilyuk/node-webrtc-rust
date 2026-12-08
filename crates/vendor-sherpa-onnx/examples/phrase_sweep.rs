@@ -5,7 +5,7 @@
 //! ```text
 //! cargo run --release -p node-webrtc-rust-vendor-sherpa-onnx --example phrase_sweep -- \
 //!   --stt <stt-model-dir> --tts <tts-model-dir> --n <N> [--keyword <word>]... [--dump-misses <dir>] \
-//!   [--babble <voices-root> [--seed <n>]] "<phrase>"
+//!   [--babble <voices-root> [--seed <n>]] [--lead-range-ms <min>-<max>|agent] [--record <table.json>] "<phrase>"
 //! ```
 //!
 //! Each iteration feeds 300 ms of silence, the clip, then 2500 ms of silence (so the recognizer
@@ -40,6 +40,17 @@
 //! before the clip) never sees a weak onset under babble: "excuse me please" was clean in 3000
 //! clean runs and heard as "X cuse me, please." in the noisy-bystander scene. Misses are scored
 //! with the scene's oracle ([`BABBLE_MIN_SIMILARITY`]); `--dump-misses` writes the whole input.
+//!
+//! `--record <table.json>` takes the keyword flags from the phrase's entry in the qualification
+//! table (`stt-phrase-qualification.json`): `criterion.keywords` for a clean sweep,
+//! `babble.criterion.keywords` with `--babble`. A requalification then judges by the criterion the
+//! record was made with; an explicit `--keyword` list that differs from it is refused, so a sweep
+//! cannot silently judge by a stricter (or looser) criterion than the record. The output carries a
+//! `criterion` object (`keywords`, `keywordFlag`, `sweeps: 1`; babble adds `threshold`).
+//!
+//! `--seed` fixes only the draws this tool makes (the clean lead, the babble voices, sentences and
+//! phase). Piper samples its VITS noise on every call from its own unseeded RNG, so every run renders
+//! new audio: two runs with the same seed are two independent samples, not a paired comparison.
 //!
 //! Output: one JSON object on stdout; progress goes to stderr.
 
@@ -203,6 +214,61 @@ struct Args {
     phrase: String,
 }
 
+/// The keyword flags of the phrase's record in the qualification table: `criterion.keywords`
+/// (clean) or `babble.criterion.keywords` (`--babble`). An entry without that criterion is an error.
+fn record_keywords(table: &str, phrase: &str, babble: bool) -> Result<Vec<String>, String> {
+    let table: serde_json::Value =
+        serde_json::from_str(table).map_err(|e| format!("--record: {e}"))?;
+    let entry = table["phrases"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["phrase"].as_str() == Some(phrase)))
+        .ok_or_else(|| format!("--record: no entry for phrase {phrase:?}"))?;
+    let criterion = if babble {
+        &entry["babble"]["criterion"]
+    } else {
+        &entry["criterion"]
+    };
+    let mode = if babble { "babble" } else { "clean" };
+    criterion["keywords"]
+        .as_array()
+        .ok_or_else(|| format!("--record: {phrase:?} has no {mode} criterion.keywords"))?
+        .iter()
+        .map(|k| {
+            k.as_str()
+                .map(str::to_string)
+                .ok_or_else(|| format!("--record: {phrase:?} {mode} keyword is not a string"))
+        })
+        .collect()
+}
+
+/// The record decides the keyword flags: none given → the record's; the same list → kept; a
+/// different list → refused (a requalification judged by another criterion than the record's).
+fn apply_record_criterion(
+    record: Vec<String>,
+    explicit: Vec<String>,
+) -> Result<Vec<String>, String> {
+    if explicit.is_empty() || explicit == record {
+        Ok(record)
+    } else {
+        Err(format!(
+            "--keyword {explicit:?} differs from the record's criterion {record:?}; sweep with the record's criterion, or change the record's criterion first"
+        ))
+    }
+}
+
+fn criterion_json(keywords: &[String], threshold: Option<f64>) -> String {
+    let list = keywords
+        .iter()
+        .map(|k| json_string(k))
+        .collect::<Vec<_>>()
+        .join(",");
+    let threshold = threshold.map_or(String::new(), |t| format!("\"threshold\":{t},"));
+    format!(
+        "{{{threshold}\"keywords\":[{list}],\"keywordFlag\":{},\"sweeps\":1}}",
+        !keywords.is_empty()
+    )
+}
+
 /// `agent` or `<min>-<max>` (ms, `min <= max`); a single `<ms>` is `<ms>-<ms>`.
 fn parse_lead_range(v: &str) -> Result<(usize, usize), String> {
     if v == "agent" {
@@ -233,6 +299,7 @@ fn parse_args() -> Result<Args, String> {
     let mut seed = 20_261_030u64;
     let mut lead_range_ms = (LEAD_SILENCE_MS, LEAD_SILENCE_MS);
     let mut phrase = None;
+    let mut record = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
@@ -249,6 +316,7 @@ fn parse_args() -> Result<Args, String> {
             "--keyword" => keywords.push(value("--keyword")?),
             "--dump-misses" => dump_misses = Some(PathBuf::from(value("--dump-misses")?)),
             "--babble" => babble = Some(PathBuf::from(value("--babble")?)),
+            "--record" => record = Some(PathBuf::from(value("--record")?)),
             "--seed" => {
                 seed = value("--seed")?
                     .parse::<u64>()
@@ -263,6 +331,15 @@ fn parse_args() -> Result<Args, String> {
             }
         }
     }
+    let phrase: String = phrase.ok_or("missing phrase")?;
+    if let Some(path) = record {
+        let table = std::fs::read_to_string(&path)
+            .map_err(|e| format!("--record {}: {e}", path.display()))?;
+        keywords = apply_record_criterion(
+            record_keywords(&table, &phrase, babble.is_some())?,
+            keywords,
+        )?;
+    }
     Ok(Args {
         stt: stt.ok_or("missing --stt")?,
         tts: tts.ok_or("missing --tts")?,
@@ -272,7 +349,7 @@ fn parse_args() -> Result<Args, String> {
         babble,
         seed,
         lead_range_ms,
-        phrase: phrase.ok_or("missing phrase")?,
+        phrase,
     })
 }
 
@@ -468,9 +545,10 @@ fn run_babble(
         ));
     }
     Ok(format!(
-        "{{\"phrase\":{},\"babble\":{{\"relDb\":{BABBLE_REL_DB},\"threshold\":{BABBLE_MIN_SIMILARITY},\"leadMs\":{lead_ms},\"tailMs\":{tail_ms},\"clearMs\":{BABBLE_CLEAR_MS},\"voices\":\"test\",\"seed\":{},\"levels\":[{}]}}}}",
+        "{{\"phrase\":{},\"babble\":{{\"relDb\":{BABBLE_REL_DB},\"threshold\":{BABBLE_MIN_SIMILARITY},\"leadMs\":{lead_ms},\"tailMs\":{tail_ms},\"clearMs\":{BABBLE_CLEAR_MS},\"voices\":\"test\",\"seed\":{},\"criterion\":{},\"levels\":[{}]}}}}",
         json_string(&args.phrase),
         args.seed,
+        criterion_json(&args.keywords, Some(BABBLE_MIN_SIMILARITY)),
         levels_json.join(","),
     ))
 }
@@ -525,7 +603,7 @@ fn run(args: &Args) -> Result<String, String> {
 
     let (keyword_json, missing_json) = tally.keyword_json(&args.keywords);
     Ok(format!(
-        "{{\"phrase\":{},\"n\":{},\"minObserved\":{},\"below075\":{},\"below060\":{},\"keyword\":{keyword_json},\"keywordMissing\":{missing_json},\"ttsSampleRate\":{},\"resampled\":{resampled},\"leadRangeMs\":[{},{}],\"leadSeed\":{},\"topTexts\":[{}]}}",
+        "{{\"phrase\":{},\"n\":{},\"minObserved\":{},\"below075\":{},\"below060\":{},\"keyword\":{keyword_json},\"keywordMissing\":{missing_json},\"ttsSampleRate\":{},\"resampled\":{resampled},\"leadRangeMs\":[{},{}],\"leadSeed\":{},\"criterion\":{},\"topTexts\":[{}]}}",
         json_string(&args.phrase),
         args.n,
         tally.min_observed,
@@ -535,6 +613,7 @@ fn run(args: &Args) -> Result<String, String> {
         args.lead_range_ms.0,
         args.lead_range_ms.1,
         args.seed,
+        criterion_json(&args.keywords, None),
         tally.top_json(),
     ))
 }
@@ -544,7 +623,7 @@ fn main() {
         Ok(a) => a,
         Err(e) => {
             eprintln!(
-                "phrase_sweep: {e}\nusage: phrase_sweep --stt <dir> --tts <dir> --n <N> [--keyword <word>]... [--dump-misses <dir>] [--lead-range-ms <min>-<max>|agent] [--seed <n>] [--babble <voices-root>] \"<phrase>\""
+                "phrase_sweep: {e}\nusage: phrase_sweep --stt <dir> --tts <dir> --n <N> [--keyword <word>]... [--dump-misses <dir>] [--lead-range-ms <min>-<max>|agent] [--seed <n>] [--babble <voices-root>] [--record <table.json>] \"<phrase>\""
             );
             std::process::exit(2);
         }
@@ -561,6 +640,41 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn record_criterion_decides_the_keyword_flags() {
+        let table = r#"{"phrases":[{"phrase":"victor seven eight nine","criterion":{"keywords":["victor"]},"babble":{"criterion":{"keywords":[]}}},{"phrase":"no criterion"}]}"#;
+        let clean = record_keywords(table, "victor seven eight nine", false).unwrap();
+        let babble = record_keywords(table, "victor seven eight nine", true).unwrap();
+        assert_eq!(clean, vec!["victor".to_string()]);
+        assert!(babble.is_empty());
+        assert!(record_keywords(table, "missing phrase", false).is_err());
+        assert!(record_keywords(table, "no criterion", false).is_err());
+        // No flags: the record's. Same flags: kept. Different flags: refused (the 2026-12 babble
+        // requalification added --keyword victor to a record judged by similarity only).
+        assert_eq!(
+            apply_record_criterion(clean.clone(), vec![]),
+            Ok(clean.clone())
+        );
+        assert_eq!(
+            apply_record_criterion(clean.clone(), clean.clone()),
+            Ok(clean.clone())
+        );
+        assert!(apply_record_criterion(babble.clone(), clean.clone()).is_err());
+        assert!(apply_record_criterion(clean, vec!["seven".into()]).is_err());
+    }
+
+    #[test]
+    fn criterion_json_records_flags_and_threshold() {
+        assert_eq!(
+            criterion_json(&[], Some(0.75)),
+            r#"{"threshold":0.75,"keywords":[],"keywordFlag":false,"sweeps":1}"#
+        );
+        assert_eq!(
+            criterion_json(&["why".into(), "need".into()], None),
+            r#"{"keywords":["why","need"],"keywordFlag":true,"sweeps":1}"#
+        );
+    }
 
     #[test]
     fn lead_range_parses_agent_pair_single_and_rejects_inverted() {

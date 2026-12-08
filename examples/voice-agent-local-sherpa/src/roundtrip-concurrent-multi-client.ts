@@ -11,7 +11,7 @@
  * Env:
  *   SHERPA_CONCURRENT_TIMEOUT_MS     per-leg STT wait (default 90000)
  *   SHERPA_CONCURRENT_MAX_ENQUEUE_MS max wall time for nonBlocking enqueue (default 200)
- *   SHERPA_CONCURRENT_LEGS            leg count 1–6 (default 3)
+ *   SHERPA_CONCURRENT_LEGS            leg count 1–3 (default 3)
  *   SHERPA_CONCURRENT_OBSERVE=1       log timing spreads but do not fail on them (6-leg + pool=3)
  *   SHERPA_POOL_MAX_CONCURRENT_TTS   recommend 3 for CI; use 3 with 6 legs to see queueing
  */

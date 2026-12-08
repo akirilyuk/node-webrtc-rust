@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
+import { finalContainsKeyword } from './roundtrip-concurrent-timing-helpers.js'
 import {
   capacityStepPasses,
   evaluateLoadRun,
@@ -128,5 +129,16 @@ describe('capacityStepPasses', () => {
     expect(
       capacityStepPasses(evaluation({ finalLatencyMs: { p50: null, p95: null } }), 2000, 1000),
     ).toBe(false)
+  })
+})
+
+describe('finalContainsKeyword', () => {
+  it('keyword match is whole-token, like the sweep', () => {
+    expect(finalContainsKeyword('Just a moment, please.', 'moment')).toBe(true)
+    expect(finalContainsKeyword('JUST A MOMENT please', 'Moment')).toBe(true)
+    expect(finalContainsKeyword('Just a momentous please', 'moment')).toBe(false)
+    expect(finalContainsKeyword('Echo tend eleven', 'ten')).toBe(false)
+    expect(finalContainsKeyword('Echo, ten! eleven', 'ten')).toBe(true)
+    expect(finalContainsKeyword('bravo for five six', 'four')).toBe(false)
   })
 })

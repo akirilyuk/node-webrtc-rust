@@ -57,6 +57,95 @@ export interface QualifiedPhrase {
   /** `phrase_sweep --lead-range-ms`: silence before the clip, drawn per synthesis (ms). */
   leadRangeMs?: [number, number]
   leadSeed?: number
+  /** The criterion the record was swept with (see `criterionDefect`). */
+  criterion?: SweepCriterion
+  /** The independent requalification sweeps (`n` syntheses each), see `requalificationDefect`. */
+  sweepResults?: SweepResult[]
+  babble?: {
+    threshold: number
+    criterion?: SweepCriterion
+    levels: { keyword: string | null }[]
+  }
+}
+
+/**
+ * `keywords`: the `--keyword` flags of the sweep (`keywordFlag`: any given); `threshold`: the
+ * similarity the judging test applies (null: keyword only or not judged; babble: the scene oracle);
+ * `sweeps`: independent sweeps of `n` syntheses, each with zero misses. Piper renders new audio on
+ * every call (its VITS noise is unseeded), so a sweep is one sample and `--seed` does not pair two.
+ */
+export interface SweepResult {
+  leadSeed: number
+  n: number
+  minObserved: number
+  keywordMissing: number | null
+}
+
+export interface SweepCriterion {
+  threshold: number | null
+  keywords: string[]
+  keywordFlag: boolean
+  sweeps: number
+}
+
+/**
+ * Why a record's sweep output does not match the criterion it declares, or null when it does. A
+ * requalification that adds or drops `--keyword` (the 2026-12 babble sweeps added `--keyword victor`
+ * to a record judged by similarity only and counted 12 "misses" the scene never counts) fails here.
+ */
+export function criterionDefect(
+  e: QualifiedPhrase,
+  judgedThreshold?: number | null,
+): string | null {
+  const c = e.criterion
+  if (!c) return 'no criterion recorded'
+  if (c.keywordFlag !== c.keywords.length > 0)
+    return 'criterion.keywordFlag disagrees with keywords'
+  if ((e.keyword ?? '') !== c.keywords.join(','))
+    return `swept with --keyword ${JSON.stringify(e.keyword)}, criterion says ${JSON.stringify(c.keywords)}`
+  if (!Number.isInteger(c.sweeps) || c.sweeps < 1) return 'criterion.sweeps must be >= 1'
+  if (judgedThreshold !== undefined && c.threshold !== judgedThreshold)
+    return `criterion.threshold ${c.threshold} but the test judges at ${judgedThreshold}`
+  if (e.babble) {
+    const b = e.babble.criterion
+    if (!b) return 'no babble.criterion recorded'
+    if (b.threshold !== e.babble.threshold)
+      return 'babble.criterion.threshold differs from babble.threshold'
+    if (b.keywordFlag !== b.keywords.length > 0)
+      return 'babble.criterion.keywordFlag disagrees with keywords'
+    if (!Number.isInteger(b.sweeps) || b.sweeps < 1) return 'babble.criterion.sweeps must be >= 1'
+    for (const level of e.babble.levels)
+      if ((level.keyword ?? '') !== b.keywords.join(','))
+        return `babble level swept with --keyword ${JSON.stringify(level.keyword)}, criterion says ${JSON.stringify(b.keywords)}`
+  }
+  return null
+}
+
+/**
+ * Why a judged record's requalification sweeps do not qualify the phrase, or null when they do:
+ * every sweep in `sweepResults` is of at least `minN` syntheses with its own seed, has no missing
+ * keyword and (when the criterion has a threshold) no similarity below it, and `criterion.sweeps`
+ * counts them. A phrase that missed in any requalification sweep is out, whatever the other said.
+ */
+export function requalificationDefect(e: QualifiedPhrase, minN: number): string | null {
+  const results = e.sweepResults
+  if (!results) return 'no requalification sweepResults (need 2 independent sweeps)'
+  const c = e.criterion
+  if (!c) return 'no criterion recorded'
+  if (new Set(results.map((r) => r.leadSeed)).size !== results.length)
+    return 'sweepResults share a leadSeed'
+  let clean = 0
+  for (const r of results) {
+    if (r.n < minN) return `a requalification sweep has n ${r.n} < ${minN}`
+    if ((r.keywordMissing ?? 0) > 0)
+      return `a requalification sweep (seed ${r.leadSeed}) missed the keyword in ${r.keywordMissing} of ${r.n}`
+    if (c.threshold !== null && r.minObserved < c.threshold)
+      return `a requalification sweep (seed ${r.leadSeed}) scored ${r.minObserved} < ${c.threshold}`
+    clean += 1
+  }
+  if (c.sweeps !== clean) return `criterion.sweeps ${c.sweeps} but ${clean} sweepResults are clean`
+  if (clean < 2) return `${clean} clean requalification sweep(s), need 2`
+  return null
 }
 
 interface QualificationTable {
@@ -101,7 +190,7 @@ const JUDGED: Judged[] = [
     keyword: TTS_STREAM_REQUIRED_WORDS.join(','),
   },
   // The 3 legs CI runs in the concurrent multi-client roundtrip: judged by keyword only.
-  ...LEG_CATALOG.slice(0, 3).map(({ phrase, keyword }) => ({ phrase, keyword })),
+  ...LEG_CATALOG.map(({ phrase, keyword }) => ({ phrase, keyword })),
 ]
 
 /**
@@ -178,7 +267,7 @@ function sweepCommand(item: Judged): string {
   const keyword = (item.keyword?.split(',') ?? []).map((word) => ` --keyword ${word}`).join('')
   return (
     'cargo run --release -p node-webrtc-rust-vendor-sherpa-onnx --example phrase_sweep -- ' +
-    `--stt <stt-model-dir> --tts <tts-model-dir> --n ${MIN_SYNTHESES} --lead-range-ms agent --seed <n>${keyword} "${item.phrase}"`
+    `--stt <stt-model-dir> --tts <tts-model-dir> --n ${MIN_SYNTHESES} --lead-range-ms agent --seed <n>${keyword} --record examples/voice-agent-local-sherpa/stt-phrase-qualification.json "${item.phrase}"`
   )
 }
 
@@ -202,6 +291,14 @@ describe('STT phrase qualification', () => {
       expect(entry, hint).toBeDefined()
       expect(entry!.n, `${hint} (n < ${MIN_SYNTHESES})`).toBeGreaterThanOrEqual(MIN_SYNTHESES)
       expect(onsetQualificationDefect(entry!, AGENT_ONSET_RANGE), hint).toBeNull()
+      expect(
+        criterionDefect(entry!, item.threshold ?? null),
+        `${hint} (record criterion)`,
+      ).toBeNull()
+      expect(
+        requalificationDefect(entry!, MIN_SYNTHESES),
+        `phrase ${JSON.stringify(item.phrase)} failed its requalification; pick another phrase, then run: ${sweepCommand(item)}`,
+      ).toBeNull()
       if (item.keyword !== undefined) {
         expect(entry!.keyword, `${hint} (swept without --keyword ${item.keyword})`).toBe(
           item.keyword,
@@ -218,6 +315,133 @@ describe('STT phrase qualification', () => {
         ).toBeGreaterThanOrEqual(item.threshold)
       }
     }
+  })
+
+  it('every record declares the criterion its sweep used', () => {
+    for (const entry of table.phrases)
+      expect(criterionDefect(entry), JSON.stringify(entry.phrase)).toBeNull()
+  })
+
+  it('criterion guard refuses a sweep whose flags differ from the record', () => {
+    const criterion: SweepCriterion = {
+      threshold: null,
+      keywords: [],
+      keywordFlag: false,
+      sweeps: 1,
+    }
+    const base: QualifiedPhrase = {
+      phrase: 'victor seven eight nine',
+      n: 3000,
+      minObserved: 1,
+      keyword: null,
+      keywordMissing: null,
+      criterion,
+    }
+    expect(criterionDefect(base)).toBeNull()
+    expect(criterionDefect({ ...base, criterion: undefined })).toBe('no criterion recorded')
+    // Clean sweep run with --keyword victor against a record without keyword flags.
+    expect(criterionDefect({ ...base, keyword: 'victor', keywordMissing: 0 })).toContain(
+      'swept with --keyword',
+    )
+    expect(criterionDefect({ ...base, criterion: { ...criterion, sweeps: 0 } })).toContain('sweeps')
+    expect(criterionDefect(base, 0.75)).toContain('test judges at 0.75')
+    // Babble level swept with --keyword victor while the babble record judges by similarity only.
+    const babble = {
+      threshold: 0.75,
+      criterion: { threshold: 0.75, keywords: [], keywordFlag: false, sweeps: 1 },
+      levels: [{ keyword: null }, { keyword: null }],
+    }
+    expect(criterionDefect({ ...base, babble })).toBeNull()
+    expect(
+      criterionDefect({ ...base, babble: { ...babble, levels: [{ keyword: 'victor' }] } }),
+    ).toContain('babble level swept with --keyword')
+    expect(criterionDefect({ ...base, babble: { ...babble, criterion: undefined } })).toBe(
+      'no babble.criterion recorded',
+    )
+  })
+
+  it('requalification guard refuses a phrase that missed in any sweep', () => {
+    const sweep = (leadSeed: number, keywordMissing: number): SweepResult => ({
+      leadSeed,
+      n: 3000,
+      minObserved: 1,
+      keywordMissing,
+    })
+    const criterion = (sweeps: number): SweepCriterion => ({
+      threshold: null,
+      keywords: ['four'],
+      keywordFlag: true,
+      sweeps,
+    })
+    const base: QualifiedPhrase = {
+      phrase: 'bravo four five six',
+      n: 3000,
+      minObserved: 1,
+      keyword: 'four',
+      keywordMissing: 0,
+      criterion: criterion(2),
+      sweepResults: [sweep(20261201, 0), sweep(20261202, 0)],
+    }
+    expect(requalificationDefect(base, 3000)).toBeNull()
+    expect(requalificationDefect({ ...base, sweepResults: undefined }, 3000)).toContain(
+      'no requalification sweepResults',
+    )
+    // The 2026-12 "bravo four five six": 1 miss in one sweep, 0 in the other.
+    expect(
+      requalificationDefect(
+        {
+          ...base,
+          criterion: criterion(1),
+          sweepResults: [sweep(20261201, 1), sweep(20261202, 0)],
+        },
+        3000,
+      ),
+    ).toContain('missed the keyword in 1 of 3000')
+    expect(
+      requalificationDefect(
+        { ...base, criterion: criterion(1), sweepResults: [sweep(1, 0)] },
+        3000,
+      ),
+    ).toContain('need 2')
+    expect(requalificationDefect({ ...base, criterion: criterion(3) }, 3000)).toContain(
+      'criterion.sweeps 3',
+    )
+    expect(
+      requalificationDefect({ ...base, sweepResults: [sweep(1, 0), sweep(1, 0)] }, 3000),
+    ).toContain('share a leadSeed')
+    expect(
+      requalificationDefect(
+        { ...base, sweepResults: [{ ...sweep(1, 0), n: 300 }, sweep(2, 0)] },
+        3000,
+      ),
+    ).toContain('n 300')
+    // A threshold criterion also counts a similarity below it.
+    expect(
+      requalificationDefect(
+        {
+          ...base,
+          criterion: { ...criterion(2), threshold: 0.75 },
+          sweepResults: [sweep(1, 0), { ...sweep(2, 0), minObserved: 0.5 }],
+        },
+        3000,
+      ),
+    ).toContain('scored 0.5 < 0.75')
+  })
+
+  it('every LEG_CATALOG leg is judged', () => {
+    expect(
+      LEG_CATALOG.every((l) =>
+        JUDGED.some((j) => j.phrase === l.phrase && j.keyword === l.keyword),
+      ),
+    ).toBe(true)
+  })
+
+  it('the checked-in bravo and wait phrases are not qualified clean', () => {
+    const bravo = table.phrases.find((p) => p.phrase === 'bravo four five six')
+    expect(bravo && requalificationDefect(bravo, MIN_SYNTHESES)).toContain('missed the keyword')
+    expect(table.phrases.some((p) => p.phrase === 'wait a moment please')).toBe(false)
+    const moment = table.phrases.find((p) => p.phrase === 'just a moment please')
+    expect(moment && requalificationDefect(moment, MIN_SYNTHESES)).toBeNull()
   })
 
   it('reads the agent onset range from phrase_sweep.rs', () => {

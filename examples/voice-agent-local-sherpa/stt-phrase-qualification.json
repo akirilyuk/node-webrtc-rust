@@ -3,6 +3,8 @@
   "tts": "vits-piper-en_US-amy-low",
   "tool": "cargo run --release -p node-webrtc-rust-vendor-sherpa-onnx --example phrase_sweep",
   "date": "2026-11-26",
+  "criterionNote": "Each record names the criterion it was swept with: criterion.keywords are the --keyword flags (keywordFlag: whether any was given), criterion.threshold the similarity the judging test applies (null: judged by keyword only, or not judged), criterion.sweeps the number of independent sweeps of n syntheses each that had zero misses; a babble entry has its own babble.criterion (threshold 0.75, the scene oracle). Requalify with phrase_sweep --record <this file> so the sweep uses the record's criterion.",
+  "seedNote": "--seed (leadSeed, babble.seed) fixes only phrase_sweep's own draws (clean lead, babble voices, sentences and phase). Piper samples its VITS noise from an unseeded RNG on every call, so every sweep renders new audio: two sweeps with the same seed are independent samples, not a paired comparison, and counts at the same seed differ between runs of the same binary.",
   "phrases": [
     {
       "phrase": "good morning, this is the recovery test",
@@ -12,6 +14,12 @@
       "below060": 0,
       "keyword": null,
       "keywordMissing": null,
+      "criterion": {
+        "threshold": 0.75,
+        "keywords": [],
+        "keywordFlag": false,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
@@ -26,6 +34,12 @@
         "clearMs": 1000,
         "voices": "test",
         "seed": 20261031,
+        "criterion": {
+          "threshold": 0.75,
+          "keywords": [],
+          "keywordFlag": false,
+          "sweeps": 1
+        },
         "levels": [
           {
             "callerDb": -20,
@@ -71,6 +85,12 @@
       "below060": 0,
       "keyword": null,
       "keywordMissing": null,
+      "criterion": {
+        "threshold": 0.6,
+        "keywords": [],
+        "keywordFlag": false,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
@@ -88,6 +108,12 @@
         "clearMs": 1000,
         "voices": "test",
         "seed": 20261032,
+        "criterion": {
+          "threshold": 0.75,
+          "keywords": [],
+          "keywordFlag": false,
+          "sweeps": 1
+        },
         "levels": [
           {
             "callerDb": -20,
@@ -134,6 +160,12 @@
       "below060": 0,
       "keyword": "excuse",
       "keywordMissing": 0,
+      "criterion": {
+        "threshold": null,
+        "keywords": ["excuse"],
+        "keywordFlag": true,
+        "sweeps": 1
+      },
       "topTexts": [
         ["Excuse me, please.", 2355],
         ["Excuse me, please", 642],
@@ -147,6 +179,12 @@
         "clearMs": 1000,
         "voices": "test",
         "seed": 20261033,
+        "criterion": {
+          "threshold": 0.75,
+          "keywords": [],
+          "keywordFlag": false,
+          "sweeps": 1
+        },
         "levels": [
           {
             "callerDb": -20,
@@ -193,6 +231,12 @@
       "below060": 0,
       "keyword": "finished",
       "keywordMissing": 0,
+      "criterion": {
+        "threshold": null,
+        "keywords": ["finished"],
+        "keywordFlag": true,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
@@ -207,6 +251,12 @@
         "clearMs": 1000,
         "voices": "test",
         "seed": 20261034,
+        "criterion": {
+          "threshold": 0.75,
+          "keywords": [],
+          "keywordFlag": false,
+          "sweeps": 1
+        },
         "levels": [
           {
             "callerDb": -20,
@@ -253,6 +303,12 @@
       "below060": 0,
       "keyword": "charlie",
       "keywordMissing": 0,
+      "criterion": {
+        "threshold": null,
+        "keywords": ["charlie"],
+        "keywordFlag": true,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
@@ -269,6 +325,12 @@
         "clearMs": 1000,
         "voices": "test",
         "seed": 20261035,
+        "criterion": {
+          "threshold": 0.75,
+          "keywords": [],
+          "keywordFlag": false,
+          "sweeps": 1
+        },
         "levels": [
           {
             "callerDb": -20,
@@ -315,6 +377,12 @@
       "below060": 0,
       "keyword": "four",
       "keywordMissing": 0,
+      "criterion": {
+        "threshold": null,
+        "keywords": ["four"],
+        "keywordFlag": true,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
@@ -329,6 +397,12 @@
         "clearMs": 1000,
         "voices": "test",
         "seed": 20261036,
+        "criterion": {
+          "threshold": 0.75,
+          "keywords": [],
+          "keywordFlag": false,
+          "sweeps": 1
+        },
         "levels": [
           {
             "callerDb": -20,
@@ -375,6 +449,12 @@
       "below060": 0,
       "keyword": "victor",
       "keywordMissing": 0,
+      "criterion": {
+        "threshold": null,
+        "keywords": ["victor"],
+        "keywordFlag": true,
+        "sweeps": 1
+      },
       "topTexts": [
         ["Victor Seven eight nine", 1798],
         ["Victor seven eight nine", 1202]
@@ -387,6 +467,12 @@
         "clearMs": 1000,
         "voices": "test",
         "seed": 20261037,
+        "criterion": {
+          "threshold": 0.75,
+          "keywords": [],
+          "keywordFlag": false,
+          "sweeps": 1
+        },
         "levels": [
           {
             "callerDb": -20,
@@ -433,6 +519,12 @@
       "below060": 0,
       "keyword": null,
       "keywordMissing": null,
+      "criterion": {
+        "threshold": 0.75,
+        "keywords": [],
+        "keywordFlag": false,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
@@ -466,6 +558,12 @@
       "below060": 0,
       "keyword": null,
       "keywordMissing": null,
+      "criterion": {
+        "threshold": 0.6,
+        "keywords": [],
+        "keywordFlag": false,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
@@ -499,6 +597,12 @@
       "below060": 0,
       "keyword": "why,need,time,speaking",
       "keywordMissing": 0,
+      "criterion": {
+        "threshold": 0.9,
+        "keywords": ["why", "need", "time", "speaking"],
+        "keywordFlag": true,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
@@ -532,6 +636,12 @@
       "below060": 0,
       "keyword": "wait",
       "keywordMissing": 0,
+      "criterion": {
+        "threshold": null,
+        "keywords": ["wait"],
+        "keywordFlag": true,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
@@ -548,6 +658,12 @@
       "below060": 0,
       "keyword": "sorry",
       "keywordMissing": 0,
+      "criterion": {
+        "threshold": 0.75,
+        "keywords": ["sorry"],
+        "keywordFlag": true,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
@@ -563,6 +679,12 @@
       "below060": 0,
       "keyword": "sixteen",
       "keywordMissing": 0,
+      "criterion": {
+        "threshold": null,
+        "keywords": ["sixteen"],
+        "keywordFlag": true,
+        "sweeps": 1
+      },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [

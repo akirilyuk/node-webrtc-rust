@@ -1922,7 +1922,6 @@ export class VoiceAgentSessionHost {
     }
   }
 
-  /** Manual `flushTts()` emits no barge_in, so the host discards the mix queue itself. */
   /** The config for one peer's agent: the per-peer option, else the project config. */
   private resolveVoiceConfigForPeer(peerId: string): VoiceAgentConfig {
     const fn = this.options.voiceConfigForPeer
@@ -1937,6 +1936,7 @@ export class VoiceAgentSessionHost {
     }
   }
 
+  /** Manual `flushTts()` emits no barge_in, so the host discards the mix queue itself. */
   private wrapAgentFlushTts(peerId: string, agent: VoiceAgent): void {
     const nativeFlushTts = agent.flushTts.bind(agent)
     agent.flushTts = async () => {

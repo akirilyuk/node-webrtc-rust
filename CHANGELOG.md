@@ -8,15 +8,13 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.26.0] - 2026-12-08
+
 ### Added
 
-- **helpers:** answer mode. `VoiceAgentSessionHost.acceptOffer(peerId, offerSdp, { dtlsRole, gatherTimeoutMs })` (and `SessionPod.acceptOffer(sessionId, …)`) answers a remote SDP offer, for example a telephony gateway's call, with no signaling and no data channels. ICE is gathered fully (bounded, default 5 s) and the answer SDP is returned, so the caller sends one non-trickle answer. The agent starts on `connected` once the outbound gate is open: answer-mode peers start with the gate closed (no RTP is sent and the agent produces nothing, so the greeting is not lost) until `setOutboundEnabled(peerId, true)`. An answer-mode peer is never re-offered; a transport loss past `transportDisconnectGraceMs` closes it. `hangup(peerId)` ends it with reason `hangup`. Failures throw a typed `AcceptOfferError` (`host_closing`, `peer_exists`, `data_only`, `rejected`, `gather_timeout`) after closing anything half-built. Offer-mode peers are unchanged.
-- **sdk / bindings / core:** `RTCConfiguration.dtlsRole` (`auto` | `client` | `server`, default `auto`) sets the DTLS role used when the peer answers (`a=setup:active` for `client`, `passive` for `server`; `auto` keeps the stack default, `passive` to an ICE-lite offer). An unknown value throws `InvalidDtlsRoleError` in the SDK and an `InvalidArg` error at the native boundary.
-- **examples:** `voice-agent-echo-pod` `start:answer-mode` shows `acceptOffer`, the outbound gate and `hangup` against a local peer that plays the gateway.
-
-### Changed
-
-- **sdk:** `RTCPeerConnection.gatheringComplete()` on a local **answer** without ICE credentials throws `AnswerIceCredentialsMissingError` instead of retrying with an ICE restart (an answerer cannot restart ICE). Offers still retry as before.
+- **helpers:** `setTtsSource(clientId | null, { audience })` on `ClientAudioMixer`, `VoiceAgentSessionHost` and `SessionPod` (`setTtsSource(sessionId, clientId | null, { audience })`). `audience` is `'all'` (default, behaviour unchanged: every peer hears the reply) or `'self'` (only the source peer hears it; every other listener's queue and track get no reply frame, and the source's own pump stays the only writer of its track). The same peer with a changed audience counts as a source change: the queued reply is dropped and counted in `handoverDiscardedFrames`. `ClientAudioMixer.ttsBroadcastStats()` now also reports `audience`. An unknown audience throws before any state changes; `setTtsSource(null)` resets the audience to `'all'`. Exports the `TtsAudience` and `TtsSourceOptions` types.
+- **helpers:** Shared barge-in follows the audience. With `'self'` no listener's agent gets the shared-reply flag and no listener's `barge_in` flushes the reply, so other peers speaking during a private reply neither interrupt it nor produce a `barge_in`; only the source peer's own barge-in interrupts it. With `'all'` the shared barge-in is unchanged.
+- **helpers:** `VoiceAgentSessionHost` and `SessionPod` take a `voiceConfigForPeer({ sessionId, peerId })` option. It is called synchronously right before each peer's agent is constructed (including a same-peer reconnect) and returns a `VoiceAgentConfig` for that peer, or `undefined` for the project `voiceConfig`. A throw logs a metadata-only warning, uses the project config and still connects the peer. This lets each caller get its own STT/TTS language before its STT stream opens.
 
 ## [0.25.0] - 2026-12-07
 

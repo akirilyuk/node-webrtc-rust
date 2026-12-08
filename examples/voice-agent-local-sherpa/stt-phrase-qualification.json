@@ -3,7 +3,7 @@
   "tts": "vits-piper-en_US-amy-low",
   "tool": "cargo run --release -p node-webrtc-rust-vendor-sherpa-onnx --example phrase_sweep",
   "date": "2026-11-26",
-  "criterionNote": "Each record names the criterion it was swept with: criterion.keywords are the --keyword flags (keywordFlag: whether any was given), criterion.threshold the similarity the judging test applies (null: judged by keyword only, or not judged), criterion.sweeps the number of independent sweeps of n syntheses each that had zero misses; a babble entry has its own babble.criterion (threshold 0.75, the scene oracle). Requalify with phrase_sweep --record <this file> so the sweep uses the record's criterion.",
+  "criterionNote": "Each record names the criterion it was swept with: criterion.keywords are the --keyword flags (keywordFlag: whether any was given), criterion.threshold the similarity the judging test applies (null: judged by keyword only, or not judged), criterion.sweeps the number of independent sweeps of n syntheses each that had zero misses; a babble entry has its own babble.criterion (threshold 0.75, the scene oracle). Requalify with phrase_sweep --record <this file> so the sweep uses the record's criterion. sweepResults lists the independent requalification sweeps (2026-12), each of n syntheses with its own leadSeed; criterion.sweeps counts the ones with zero misses under the criterion (a babble entry's babble.sweepResults likewise, one per babble sweep). The other top-level fields and babble.levels are the earlier baseline sweep and are not counted in criterion.sweeps. An entry with a missing sweep in sweepResults does not qualify the phrase.",
   "seedNote": "--seed (leadSeed, babble.seed) fixes only phrase_sweep's own draws (clean lead, babble voices, sentences and phase). Piper samples its VITS noise from an unseeded RNG on every call, so every sweep renders new audio: two sweeps with the same seed are independent samples, not a paired comparison, and counts at the same seed differ between runs of the same binary.",
   "phrases": [
     {
@@ -18,7 +18,7 @@
         "threshold": 0.75,
         "keywords": [],
         "keywordFlag": false,
-        "sweeps": 1
+        "sweeps": 2
       },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
@@ -74,8 +74,76 @@
               ["coffee. Good morning. This is the recovery test", 1]
             ]
           }
+        ],
+        "sweepResults": [
+          {
+            "seed": 20261208,
+            "levels": [
+              {
+                "callerDb": -20,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 1,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["Good morning. This is the recovery test.", 992],
+                  ["Good morning this is the recovery test.", 4],
+                  ["Good morning. This is the recovery test", 3],
+                  ["Good morning. This is the recovery test. This", 1]
+                ]
+              },
+              {
+                "callerDb": -26,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 1,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["Good morning. This is the recovery test.", 989],
+                  ["Good morning this is the recovery test.", 6],
+                  ["Good morning. This is the recovery test", 2],
+                  ["Good morning. This is the recovery test on the", 1],
+                  ["Good morning. This is the recovery test. This", 1]
+                ]
+              }
+            ]
+          }
         ]
-      }
+      },
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 1,
+          "below075": 0,
+          "below060": 0,
+          "keyword": null,
+          "keywordMissing": null,
+          "topTexts": [
+            ["Good morning. This is the recovery test.", 2979],
+            ["Good morning this is the recovery test.", 21]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 1,
+          "below075": 0,
+          "below060": 0,
+          "keyword": null,
+          "keywordMissing": null,
+          "topTexts": [
+            ["Good morning. This is the recovery test.", 2969],
+            ["Good morning this is the recovery test.", 31]
+          ]
+        }
+      ]
     },
     {
       "phrase": "You said: good morning, this is the recovery test",
@@ -89,7 +157,7 @@
         "threshold": 0.6,
         "keywords": [],
         "keywordFlag": false,
-        "sweeps": 1
+        "sweeps": 2
       },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
@@ -149,8 +217,83 @@
               ["You said, good morning. This is the recovery test", 73]
             ]
           }
+        ],
+        "sweepResults": [
+          {
+            "seed": 20261208,
+            "levels": [
+              {
+                "callerDb": -20,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 0.8888888888888888,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["You said good morning. This is the recovery test.", 225],
+                  ["You said good morning this is the recovery test.", 223],
+                  ["You said, good morning, this is the recovery test.", 163],
+                  ["You said good morning, this is the recovery test.", 143],
+                  ["You said, good morning. This is the recovery test.", 115]
+                ]
+              },
+              {
+                "callerDb": -26,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 1,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["You said good morning. This is the recovery test.", 271],
+                  ["You said, good morning, this is the recovery test.", 190],
+                  ["You said good morning this is the recovery test.", 187],
+                  ["You said good morning, this is the recovery test.", 144],
+                  ["You said, good morning. This is the recovery test.", 117]
+                ]
+              }
+            ]
+          }
         ]
-      }
+      },
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 0.8888888888888888,
+          "below075": 0,
+          "below060": 0,
+          "keyword": null,
+          "keywordMissing": null,
+          "topTexts": [
+            ["You said good morning. This is the recovery test.", 1105],
+            ["You said good morning, this is the recovery test.", 537],
+            ["You said, good morning, this is the recovery test.", 489],
+            ["You said, good morning. This is the recovery test.", 478],
+            ["You said good morning this is the recovery test.", 210]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 0.8888888888888888,
+          "below075": 0,
+          "below060": 0,
+          "keyword": null,
+          "keywordMissing": null,
+          "topTexts": [
+            ["You said good morning. This is the recovery test.", 1079],
+            ["You said, good morning, this is the recovery test.", 525],
+            ["You said, good morning. This is the recovery test.", 522],
+            ["You said good morning, this is the recovery test.", 486],
+            ["You said good morning this is the recovery test.", 198]
+          ]
+        }
+      ]
     },
     {
       "phrase": "excuse me please",
@@ -235,7 +378,7 @@
         "threshold": null,
         "keywords": ["finished"],
         "keywordFlag": true,
-        "sweeps": 1
+        "sweeps": 2
       },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
@@ -292,8 +435,78 @@
               ["I have finished talking over the", 2]
             ]
           }
+        ],
+        "sweepResults": [
+          {
+            "seed": 20261208,
+            "levels": [
+              {
+                "callerDb": -20,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 0.75,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["I have finished talking", 844],
+                  ["I have finished talking about", 75],
+                  ["I have finished talking.", 9],
+                  ["I have finished talking before", 5],
+                  ["I have finished talking over the", 4]
+                ]
+              },
+              {
+                "callerDb": -26,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 0.75,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["I have finished talking", 827],
+                  ["I have finished talking about", 104],
+                  ["I have finished talking.", 13],
+                  ["I have finished talking for", 3],
+                  ["I have finished talking to", 3]
+                ]
+              }
+            ]
+          }
         ]
-      }
+      },
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 0.5,
+          "below075": 1,
+          "below060": 1,
+          "keyword": "finished",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["I have finished talking", 2904],
+            ["I have finished talking.", 95],
+            ["A half finished talking.", 1]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 1,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "finished",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["I have finished talking", 2899],
+            ["I have finished talking.", 101]
+          ]
+        }
+      ]
     },
     {
       "phrase": "charlie one two three",
@@ -307,7 +520,7 @@
         "threshold": null,
         "keywords": ["charlie"],
         "keywordFlag": true,
-        "sweeps": 1
+        "sweeps": 2
       },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
@@ -366,8 +579,81 @@
               ["Charlie one two three A small", 1]
             ]
           }
+        ],
+        "sweepResults": [
+          {
+            "seed": 20261208,
+            "levels": [
+              {
+                "callerDb": -20,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 0.75,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["Charlie one two three", 852],
+                  ["Charlie won two three", 107],
+                  ["Charlie one two three.", 10],
+                  ["Charlie one two three boxes", 2],
+                  ["Charlie one two three platform twelve", 2]
+                ]
+              },
+              {
+                "callerDb": -26,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 0.75,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["Charlie one two three", 843],
+                  ["Charlie won two three", 99],
+                  ["Charlie one two three.", 14],
+                  ["Charlie won two three.", 6],
+                  ["Charlie one two three market", 3]
+                ]
+              }
+            ]
+          }
         ]
-      }
+      },
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 0.75,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "charlie",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["Charlie one two three", 2972],
+            ["Charlie won two three", 14],
+            ["Charlie one, two three", 12],
+            ["Charlie one, two, three", 2]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 0.75,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "charlie",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["Charlie one two three", 2983],
+            ["Charlie one, two three", 8],
+            ["Charlie won two three", 6],
+            ["Charlie one, two, three", 3]
+          ]
+        }
+      ]
     },
     {
       "phrase": "bravo four five six",
@@ -438,8 +724,79 @@
               ["Bravo four five six it", 2]
             ]
           }
+        ],
+        "sweepResults": [
+          {
+            "seed": 20261208,
+            "levels": [
+              {
+                "callerDb": -20,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 0.75,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["Bravo four five six", 886],
+                  ["Bravo four five six.", 12],
+                  ["Bavo four five six", 10],
+                  ["Bravo four five six one", 10],
+                  ["Bravo four five six four", 4]
+                ]
+              },
+              {
+                "callerDb": -26,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 0.75,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["Bravo four five six", 891],
+                  ["Bravo four five six.", 22],
+                  ["Bavo four five six", 10],
+                  ["Bravo four five six one", 8],
+                  ["Bravo four five six four", 6]
+                ]
+              }
+            ]
+          }
         ]
-      }
+      },
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 0.75,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "four",
+          "keywordMissing": 1,
+          "topTexts": [
+            ["Bravo four five six", 2998],
+            ["Brava four five six", 1],
+            ["Bravo for five six", 1]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 0.75,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "four",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["Bravo four five six", 2998],
+            ["Bavo four five six", 1],
+            ["Brava four five six", 1]
+          ]
+        }
+      ]
     },
     {
       "phrase": "victor seven eight nine",
@@ -508,6 +865,47 @@
               ["The Victor seven eight nine", 1]
             ]
           }
+        ],
+        "sweepResults": [
+          {
+            "seed": 20261208,
+            "levels": [
+              {
+                "callerDb": -20,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 0.75,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["Victor seven eight nine", 944],
+                  ["Victor seven eight nine V", 8],
+                  ["Victor seven eight nine.", 7],
+                  ["Victor seven eight nine twelve", 2],
+                  ["Victor seven eight nine watch the sunset", 2]
+                ]
+              },
+              {
+                "callerDb": -26,
+                "n": 1000,
+                "misses": 0,
+                "minObserved": 0.75,
+                "below075": 0,
+                "below060": 0,
+                "keyword": null,
+                "keywordMissing": null,
+                "topTexts": [
+                  ["Victor seven eight nine", 942],
+                  ["Victor seven eight nine V", 13],
+                  ["Victor seven eight nine.", 4],
+                  ["Victor seven eight nine Spa", 2],
+                  ["Victor seven eight nine The", 2]
+                ]
+              }
+            ]
+          }
         ]
       }
     },
@@ -523,7 +921,7 @@
         "threshold": 0.75,
         "keywords": [],
         "keywordFlag": false,
-        "sweeps": 1
+        "sweeps": 2
       },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
@@ -548,6 +946,70 @@
           "This is a very long sentence may be the longest sentence ever spoken. It is so long that the length of it cannot even be measured.",
           4
         ]
+      ],
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 0.92,
+          "below075": 0,
+          "below060": 0,
+          "keyword": null,
+          "keywordMissing": null,
+          "topTexts": [
+            [
+              "This is a very long sentence, maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              2593
+            ],
+            [
+              "This is a very long sentence may be the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              291
+            ],
+            [
+              "This is a very long sentence, maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured.",
+              106
+            ],
+            [
+              "This is a very long sentence maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              9
+            ],
+            [
+              "This is a very long sentence may be the longest sentence ever spoken. It is so long that the length of it cannot even be measured.",
+              1
+            ]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 0.92,
+          "below075": 0,
+          "below060": 0,
+          "keyword": null,
+          "keywordMissing": null,
+          "topTexts": [
+            [
+              "This is a very long sentence, maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              2557
+            ],
+            [
+              "This is a very long sentence may be the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              315
+            ],
+            [
+              "This is a very long sentence, maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured.",
+              116
+            ],
+            [
+              "This is a very long sentence maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              9
+            ],
+            [
+              "This is a very long sentence may be the longest sentence ever spoken. It is so long that the length of it cannot even be measured.",
+              2
+            ]
+          ]
+        }
       ]
     },
     {
@@ -562,7 +1024,7 @@
         "threshold": 0.6,
         "keywords": [],
         "keywordFlag": false,
-        "sweeps": 1
+        "sweeps": 2
       },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
@@ -587,6 +1049,70 @@
           "You said this is a very long sentence. They be the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
           156
         ]
+      ],
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 0.8888888888888888,
+          "below075": 0,
+          "below060": 0,
+          "keyword": null,
+          "keywordMissing": null,
+          "topTexts": [
+            [
+              "You said this is a very long sentence, maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              1288
+            ],
+            [
+              "You said this is a very long sentence. Maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              630
+            ],
+            [
+              "You said this is a very long sentence, baby the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              372
+            ],
+            [
+              "You said this is a very long sentence, maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured.",
+              284
+            ],
+            [
+              "You said this is a very long sentence. They be the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              141
+            ]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 0.8888888888888888,
+          "below075": 0,
+          "below060": 0,
+          "keyword": null,
+          "keywordMissing": null,
+          "topTexts": [
+            [
+              "You said this is a very long sentence, maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              1274
+            ],
+            [
+              "You said this is a very long sentence. Maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              644
+            ],
+            [
+              "You said this is a very long sentence, baby the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              337
+            ],
+            [
+              "You said this is a very long sentence, maybe the longest sentence ever spoken. It is so long that the length of it cannot even be measured.",
+              316
+            ],
+            [
+              "You said this is a very long sentence. They be the longest sentence ever spoken. It is so long that the length of it cannot even be measured",
+              158
+            ]
+          ]
+        }
       ]
     },
     {
@@ -601,7 +1127,7 @@
         "threshold": 0.9,
         "keywords": ["why", "need", "time", "speaking"],
         "keywordFlag": true,
-        "sweeps": 1
+        "sweeps": 2
       },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
@@ -626,28 +1152,124 @@
           "Why do you need so much time until you start speaking clearly to the listener? Please explain every step carefully so that anyone following the long can understand the complete answer without needing to ask for clarification again",
           1
         ]
+      ],
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 0.972972972972973,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "why,need,time,speaking",
+          "keywordMissing": 0,
+          "topTexts": [
+            [
+              "Why do you need so much time until you start speaking clearly to the listener? Please explain every step carefully so that anyone following along can understand the complete answer without needing to ask for clarification again.",
+              2540
+            ],
+            [
+              "Why do you need so much time until you start speaking clearly to the listener? Please explain every step carefully so that anyone following along can understand the complete answer without needing to ask for clarification again",
+              455
+            ],
+            [
+              "Why do you need so much time until you start speaking clearly to the listener? Please explain every step carefully so but anyone following along can understand the complete answer without needing to ask for clarification again.",
+              3
+            ],
+            [
+              "Why do you need so much time until you start speaking clearly to the listener? Please explain every step carefully so that anyone following the long can understand the complete answer without needing to ask for clarification again.",
+              2
+            ]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 0.972972972972973,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "why,need,time,speaking",
+          "keywordMissing": 0,
+          "topTexts": [
+            [
+              "Why do you need so much time until you start speaking clearly to the listener? Please explain every step carefully so that anyone following along can understand the complete answer without needing to ask for clarification again.",
+              2518
+            ],
+            [
+              "Why do you need so much time until you start speaking clearly to the listener? Please explain every step carefully so that anyone following along can understand the complete answer without needing to ask for clarification again",
+              475
+            ],
+            [
+              "Why do you need so much time until you start speaking clearly to the listener? Please explain every step carefully so but anyone following along can understand the complete answer without needing to ask for clarification again",
+              3
+            ],
+            [
+              "Why do you need so much time until you start speaking clearly to the listener? Please explain every step carefully so that anyone following the long can understand the complete answer without needing to ask for clarification again.",
+              2
+            ],
+            [
+              "Why do you need so much time until you start speaking clearly to the listener? Please explain every step carefully so but anyone following along can understand the complete answer without needing to ask for clarification again.",
+              1
+            ]
+          ]
+        }
       ]
     },
     {
-      "phrase": "wait a moment please",
+      "phrase": "just a moment please",
       "n": 3000,
-      "minObserved": 0.75,
+      "minObserved": 1,
       "below075": 0,
       "below060": 0,
-      "keyword": "wait",
+      "keyword": "moment",
       "keywordMissing": 0,
       "criterion": {
         "threshold": null,
-        "keywords": ["wait"],
+        "keywords": ["moment"],
         "keywordFlag": true,
-        "sweeps": 1
+        "sweeps": 2
       },
       "leadRangeMs": [450, 650],
-      "leadSeed": 20261125,
+      "leadSeed": 20261201,
       "topTexts": [
-        ["Wait a moment, please", 2464],
-        ["Wait a moment, please.", 533],
-        ["Wait and moment, please", 3]
+        ["Just a moment, please.", 1899],
+        ["Just a moment, please", 879],
+        ["Just a moment please.", 100],
+        ["Just a moment please", 86],
+        ["It's just a moment, please.", 32]
+      ],
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 1,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "moment",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["Just a moment, please.", 1899],
+            ["Just a moment, please", 879],
+            ["Just a moment please.", 100],
+            ["Just a moment please", 86],
+            ["It's just a moment, please.", 32]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 1,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "moment",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["Just a moment, please.", 1958],
+            ["Just a moment, please", 853],
+            ["Just a moment please.", 96],
+            ["Just a moment please", 54],
+            ["It's just a moment, please.", 31]
+          ]
+        }
       ]
     },
     {
@@ -662,13 +1284,41 @@
         "threshold": 0.75,
         "keywords": ["sorry"],
         "keywordFlag": true,
-        "sweeps": 1
+        "sweeps": 2
       },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
       "topTexts": [
         ["Sorry, I have a question.", 2976],
         ["Sorry I have a question.", 24]
+      ],
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 1,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "sorry",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["Sorry, I have a question.", 2966],
+            ["Sorry I have a question.", 34]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 1,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "sorry",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["Sorry, I have a question.", 2972],
+            ["Sorry I have a question.", 28]
+          ]
+        }
       ]
     },
     {
@@ -683,7 +1333,7 @@
         "threshold": null,
         "keywords": ["sixteen"],
         "keywordFlag": true,
-        "sweeps": 1
+        "sweeps": 2
       },
       "leadRangeMs": [450, 650],
       "leadSeed": 20261125,
@@ -691,6 +1341,38 @@
         ["Golf sixteen seventeen eighteen", 2993],
         ["Golf Sixteen seventeen eighteen", 6],
         ["Gulf Sixteen seventeen eighteen", 1]
+      ],
+      "sweepResults": [
+        {
+          "leadSeed": 20261201,
+          "n": 3000,
+          "minObserved": 1,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "sixteen",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["Golf sixteen seventeen eighteen", 2992],
+            ["Golf Sixteen seventeen eighteen", 7],
+            ["The Golf sixteen seventeen eighteen", 1]
+          ]
+        },
+        {
+          "leadSeed": 20261202,
+          "n": 3000,
+          "minObserved": 0.75,
+          "below075": 0,
+          "below060": 0,
+          "keyword": "sixteen",
+          "keywordMissing": 0,
+          "topTexts": [
+            ["Golf sixteen seventeen eighteen", 2995],
+            ["The golf sixteen seventeen eighteen", 2],
+            ["Golf sixteen seventeen, eighteen", 1],
+            ["Golf sixteen, seventeen eighteen", 1],
+            ["Sculf sixteen seventeen eighteen", 1]
+          ]
+        }
       ]
     }
   ]

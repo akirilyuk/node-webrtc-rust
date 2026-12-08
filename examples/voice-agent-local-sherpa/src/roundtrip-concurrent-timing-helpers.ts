@@ -65,7 +65,9 @@ export function evaluateRelativeSpread(
 // Qualified in `stt-phrase-qualification.json`; `alpha` was misheard as "Halfa"/"half a" in 4 of 300 clean syntheses.
 export const LEG_CATALOG = [
   { phrase: 'charlie one two three', keyword: 'charlie' },
-  { phrase: 'bravo four five six', keyword: 'four' },
+  // Not 'bravo four five six' (keyword 'four'): 1 keyword miss in one of two requalification sweeps
+  // of 3000 (stt-phrase-qualification.json), so it no longer decides a leg.
+  { phrase: 'just a moment please', keyword: 'moment' },
   // Not 'delta seven eight nine': "delta" was misheard ("fell to", "belt a") in 5 of 3000 clean
   // syntheses (stt-phrase-qualification.json).
   // Not 'victor seven eight nine' as a judged leg: with speech onset at the agent's 450-650 ms

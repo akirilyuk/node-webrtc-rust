@@ -28,7 +28,9 @@ import {
 } from './voice-session-budget.js'
 import {
   VOICE_AGENT_SERVER_PEER_ID,
+  AcceptOfferError,
   VoiceAgentSessionHost,
+  type AcceptOfferOptions,
   type TtsSourceLostFields,
   type VoiceAgentSessionHostOptions,
 } from './voice-agent-session-host.js'
@@ -629,6 +631,45 @@ export class SessionPod {
         this.maybeScheduleIdleTeardownAfterLastPeer(sessionId, this.neverConnectedRejoinGraceMs)
         return handler?.onPeerSignalingLost?.(ctx, reason)
       },
+    }
+  }
+
+  /**
+   * Answer mode on a prepared session slot: answers a remote SDP offer for `peerId` with no
+   * signaling and no data channels (see {@link VoiceAgentSessionHost.acceptOffer}). Prepare the
+   * slot first with {@link ensureSession}.
+   *
+   * @throws {AcceptOfferError} `rejected` when the slot does not exist, plus the host's codes.
+   */
+  async acceptOffer(
+    sessionId: string,
+    peerId: string,
+    offerSdp: string,
+    opts?: AcceptOfferOptions,
+  ): Promise<string> {
+    const slot = this.slots.get(sessionId)
+    if (!slot) throw new AcceptOfferError('rejected', `no session slot ${sessionId}`)
+    return slot.host.acceptOffer(peerId, offerSdp, opts)
+  }
+
+  /** Opens (or keeps closed) an answer-mode peer's outbound media gate; see {@link VoiceAgentSessionHost.setOutboundEnabled}. */
+  setOutboundEnabled(sessionId: string, peerId: string, enabled: boolean): boolean {
+    const slot = this.slots.get(sessionId)
+    if (!slot) return false
+    return slot.host.setOutboundEnabled(peerId, enabled)
+  }
+
+  /**
+   * Ends a peer because the remote side hung up (reason `hangup`). Tears down the room when
+   * this was the last peer, like {@link disconnectPeer}.
+   */
+  async hangup(sessionId: string, peerId: string, endReason?: string): Promise<void> {
+    const slot = this.slots.get(sessionId)
+    if (!slot) return
+
+    await slot.host.hangup(peerId)
+    if (slot.host.activeClientCount === 0) {
+      this.scheduleIdleTeardown(sessionId, endReason)
     }
   }
 

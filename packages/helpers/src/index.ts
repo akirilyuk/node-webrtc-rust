@@ -30,6 +30,7 @@ export {
   type AcceptOfferOptions,
   DEFAULT_PEER_TRANSPORT_DISCONNECT_GRACE_MS,
   CONNECT_STALL_TIMEOUT_MS,
+  AGENT_START_SETTLE_TIMEOUT_MS,
   type ConnectStallFields,
   type TtsSourceLostFields,
   DEFAULT_ANSWER_TIMEOUT_MS,

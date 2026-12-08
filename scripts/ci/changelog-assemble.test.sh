@@ -47,7 +47,7 @@ grep -q 'existing unreleased fix' <<<"$out" || fail "existing Unreleased bullet 
 [[ "$(grep -n 'existing unreleased fix\|fixed two' "$d/CHANGELOG.md" | cut -d: -f2 | tr '\n' '|')" == '- existing unreleased fix|- fixed two|' ]] || fail "bullet order"
 grep -q '^  continued line$' "$d/CHANGELOG.md" || fail "continuation line lost"
 # Unreleased must be empty: next heading after it is the new version
-awk '/^## \[Unreleased\]/{f=1;next} f&&NF{print;exit}' "$d/CHANGELOG.md" | grep -q '^## \[1.1.0\] - 2026-02-02$' || fail "[Unreleased] not empty"
+grep -q '^## \[1.1.0\] - 2026-02-02$' <<<"$(awk '/^## \[Unreleased\]/{f=1;next} f&&NF{print;exit}' "$d/CHANGELOG.md")" || fail "[Unreleased] not empty"
 [[ ! -e "$d/changelog/unreleased/a-add.md" && ! -e "$d/changelog/unreleased/b-sec.md" ]] || fail "fragments not deleted"
 [[ -f "$d/changelog/unreleased/README.md" ]] || fail "README deleted"
 # release-body extraction matches

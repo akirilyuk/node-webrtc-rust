@@ -113,7 +113,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha || 'origin/main' }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
-          if git diff --name-only "$PR_BASE_SHA...$PR_HEAD_SHA" | grep -qE '^(crates/vendor-sherpa-onnx/|crates/speech/|scripts/ci/build-sherpa-onnx-musl-libs\.sh$|scripts/ci/patches/|[d]ocker/ci/Dockerfile\.alpine$|\.github/workflows/build\.yml$)'; then
+          if grep -qE '^(crates/vendor-sherpa-onnx/|crates/speech/|scripts/ci/build-sherpa-onnx-musl-libs\.sh$|scripts/ci/patches/|[d]ocker/ci/Dockerfile\.alpine$|\.github/workflows/build\.yml$)' <<<"$(git diff --name-only "$PR_BASE_SHA...$PR_HEAD_SHA")"; then
             echo "run_musl_lid=true" >> "$GITHUB_OUTPUT"
           else
             echo "run_musl_lid=false" >> "$GITHUB_OUTPUT"

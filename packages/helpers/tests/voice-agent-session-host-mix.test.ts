@@ -225,6 +225,13 @@ describe('VoiceAgentSessionHost mix APIs', () => {
       source: 'A',
       audience: 'self',
     })
+    expect(() => host.setTtsSource(null, { audience: 'bogus' as never })).toThrow(
+      /invalid audience/,
+    )
+    expect(host.getClientMixer()!.ttsBroadcastStats()).toMatchObject({
+      source: 'A',
+      audience: 'self',
+    })
     host.setTtsSource(null)
     expect(host.getClientMixer()!.ttsBroadcastStats()).toMatchObject({
       source: null,

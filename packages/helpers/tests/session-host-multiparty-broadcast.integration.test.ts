@@ -781,9 +781,12 @@ describe.skipIf(!nativeAvailable())(
       const peers = (mixer as unknown as { peers: Map<string, { pcOutbound?: LocalAudioTrack }> })
         .peers
       const toneWrites = new Map<string, number>()
+      const totalWrites = new Map<string, number>()
       for (const id of [PEER_A, PEER_B, PEER_C]) {
         toneWrites.set(id, 0)
+        totalWrites.set(id, 0)
         peers.get(id)!.pcOutbound!.setWriteSampleTee((data) => {
+          totalWrites.set(id, totalWrites.get(id)! + 1)
           const l: number[] = []
           const r: number[] = []
           appendStereoChannels(l, r, Buffer.from(data as Uint8Array))
@@ -793,6 +796,23 @@ describe.skipIf(!nativeAvailable())(
         })
       }
       const tones = (id: string): number => toneWrites.get(id)!
+      /** Waits until every write the native pump has made so far reached the tee (see drainTee). */
+      const drainTones = async (): Promise<void> => {
+        const graph = (
+          mixer as unknown as {
+            graph: { nativePumpStats?(id: string): { framesWritten: number } | null | undefined }
+          }
+        ).graph
+        for (const id of toneWrites.keys()) {
+          const target = graph.nativePumpStats?.(id)?.framesWritten
+          if (target === undefined) throw new Error(`no native pump stats for ${id}`)
+          const deadline = Date.now() + TEE_DRAIN_BOUND_MS
+          while (totalWrites.get(id)! < target) {
+            if (Date.now() > deadline) throw new Error(`${id}: tee did not reach ${target}`)
+            await new Promise<void>((resolve) => setImmediate(resolve))
+          }
+        }
+      }
       const resetTones = (): void => {
         for (const id of toneWrites.keys()) toneWrites.set(id, 0)
       }
@@ -808,6 +828,7 @@ describe.skipIf(!nativeAvailable())(
       assertNoToneFramesStereo(heardA.left, heardA.right, MOCK_TTS_HZ, TTS_ENERGY_POWER_MIN, 'A')
       assertNoToneFramesStereo(heardC.left, heardC.right, MOCK_TTS_HZ, TTS_ENERGY_POWER_MIN, 'C')
       expect(framesSelfB).toBeGreaterThan(10)
+      await drainTones()
       expect(tones(PEER_A), 'A reply frames written').toBe(0)
       expect(tones(PEER_C), 'C reply frames written').toBe(0)
       expect(tones(PEER_B), 'B reply frames written').toBeGreaterThan(10)
@@ -822,7 +843,9 @@ describe.skipIf(!nativeAvailable())(
       expect(mixer.ttsBroadcastStats()).toMatchObject({ source: PEER_B, audience: 'all' })
       const counts = [rxA, rxB, rxC].map((rx, i) => countTtsFrames(rx, `all reply ${i}`))
       await host.sessions.get(PEER_B)!.agent!.sendTextToTTS('hello')
-      for (const n of await Promise.all(counts)) {
+      const allCounts = await Promise.all(counts)
+      await drainTones()
+      for (const n of allCounts) {
         expect(Math.abs(n - framesSelfB)).toBeLessThanOrEqual(Math.max(3, framesSelfB * 0.2))
       }
       for (const id of [PEER_A, PEER_B, PEER_C]) {

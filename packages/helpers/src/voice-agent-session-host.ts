@@ -2554,7 +2554,8 @@ export class VoiceAgentSessionHost {
     const mixer = this.ensureClientMixer()
     if (!mixer) throw new Error(TTS_POSE_REQUIRES_VOICE)
     // Validate before any state changes.
-    const audience = clientId == null ? 'all' : normalizeTtsAudience(options?.audience)
+    const requested = normalizeTtsAudience(options?.audience)
+    const audience = clientId == null ? 'all' : requested
     const peerId = clientId == null ? null : this.resolveParticipantId(clientId)
     const before = mixer.ttsBroadcastStats()
     // A changed peer or audience drops the old reply, so the listeners' shared-reply flags reset.

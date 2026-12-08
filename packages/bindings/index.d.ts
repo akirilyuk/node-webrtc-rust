@@ -276,6 +276,34 @@ export interface JsTtsSynthesis {
  * (default 15000).
  */
 export declare function synthesizeTts(config: JsTtsConfig, text: string, timeoutMs?: number | undefined | null): Promise<JsTtsSynthesis>
+/** Options of [`transcribe_pcm`]. */
+export interface JsTranscribeOptions {
+  /** Bound on the whole call in ms (default 60000). */
+  timeoutMs?: number
+  /** Overrides `config.language` for this call. */
+  language?: string
+}
+/** Result of [`transcribe_pcm`]. */
+export interface JsTranscription {
+  /** Final segments joined with single spaces; empty when nothing was recognized. */
+  text: string
+  /** The language the recognizer was configured with, when one was set. */
+  language?: string
+  /** Duration of the input clip in ms. */
+  durationMs: number
+}
+/**
+ * Transcribes a whole mono s16le clip once and returns the text.
+ *
+ * Rejects with an error whose message starts with `<code>: `, code one of `invalid_input`,
+ * `vendor_rate_limited`, `vendor_key_invalid`, `vendor_timeout`, `vendor_error`,
+ * `unsupported_vendor`. Supported vendors: `local-sherpa`, `openai` (file transcription models),
+ * `groq`, `azure` (clips up to 60 s), `mock`. Vendors reached only through a realtime streaming
+ * socket (`deepgram`, `elevenlabs`, `fishaudio`, `mistral`, `google`, `assemblyai`, `aws`, and
+ * OpenAI realtime models) are `unsupported_vendor`. The clip is at most 10 minutes;
+ * `options.timeoutMs` bounds the whole call (default 60000). Messages never contain the api key.
+ */
+export declare function transcribePcm(config: JsSttConfig, pcm: Buffer, sampleRate: number, options?: JsTranscribeOptions | undefined | null): Promise<JsTranscription>
 /** The text a Sherpa TTS engine receives for a reply, and how many letters were uppercased. */
 export interface JsTtsEngineText {
   text: string

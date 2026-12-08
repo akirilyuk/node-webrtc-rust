@@ -20,6 +20,12 @@ export { ttsEngineText } from './tts-engine-text.js'
 export type { TtsEngineText } from './tts-engine-text.js'
 export { synthesizeTts, SynthesizeTtsError } from './synthesize-tts.js'
 export type { SynthesizeTtsErrorCode, TtsSynthesis } from './synthesize-tts.js'
+export { transcribePcm, TranscribePcmError } from './transcribe-pcm.js'
+export type {
+  PcmTranscription,
+  TranscribePcmErrorCode,
+  TranscribePcmOptions,
+} from './transcribe-pcm.js'
 export { encodeOggOpus, EncodeOggOpusError } from './encode-ogg-opus.js'
 export type { EncodeOggOpusErrorCode, EncodeOggOpusOptions } from './encode-ogg-opus.js'
 export { decodeOggOpus, DecodeOggOpusError } from './decode-ogg-opus.js'

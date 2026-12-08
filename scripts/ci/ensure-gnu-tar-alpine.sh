@@ -10,7 +10,7 @@ fi
 
 is_gnu_tar() {
   local bin="${1:-tar}"
-  "$bin" --version 2>/dev/null | head -n 1 | grep -qi 'gnu tar'
+  grep -qi 'gnu tar' <<<"$("$bin" --version 2>/dev/null | head -n 1)"
 }
 
 if is_gnu_tar tar && is_gnu_tar /bin/tar; then

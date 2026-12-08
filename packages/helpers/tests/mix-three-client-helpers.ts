@@ -129,6 +129,40 @@ export function assertToneAbsentStereo(
   }
 }
 
+/**
+ * Asserts that no 20 ms frame of a stereo window carries the tone: a frame counts as tone when its
+ * Goertzel power at `freqHz` is at least `minPower` (TTS-level energy) and above
+ * {@link MIN_RATIO} x the frame's own floor (tonal at `freqHz`, not leakage from another tone).
+ *
+ * Use it after a stop. There the window is mostly digital silence, so the window-wide relative
+ * check in {@link assertToneAbsentStereo} flags a client decoder-tail frame of a few LSBs
+ * (measured power ~900 under CPU load, while the server wrote only zeros) because the floor is ~0.
+ * Returns the largest per-frame power at `freqHz`, for the log.
+ */
+export function assertNoToneFramesStereo(
+  left: Int16Array,
+  right: Int16Array,
+  freqHz: number,
+  minPower: number,
+  label: string,
+): number {
+  let max = 0
+  for (let i = 0; i + SAMPLES_PER_CHANNEL <= left.length; i += SAMPLES_PER_CHANNEL) {
+    for (const ch of [left, right]) {
+      const frame = ch.subarray(i, i + SAMPLES_PER_CHANNEL)
+      const power = goertzelPower(frame, freqHz)
+      const floor = goertzelPower(frame, freqHz + 137)
+      max = Math.max(max, power)
+      if (power >= minPower && power > MIN_RATIO * Math.max(floor, 1)) {
+        throw new Error(
+          `${label}: ${freqHz} Hz tone in frame ${i / SAMPLES_PER_CHANNEL} (power=${power}, floor=${floor}, min=${minPower})`,
+        )
+      }
+    }
+  }
+  return max
+}
+
 export function assertTonePresent(samples: Int16Array, freqHz: number, label: string): void {
   const power = goertzelPower(samples, freqHz)
   const noiseFloor = goertzelPower(samples, freqHz + 137)

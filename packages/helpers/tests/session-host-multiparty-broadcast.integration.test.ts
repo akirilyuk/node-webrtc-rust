@@ -24,6 +24,7 @@ import { VoiceSessionBudget, resetProcessVoiceSessionBudget } from '../src/voice
 import { createLiveInboundReader, type LiveInboundReader } from './mix-energy-helpers.js'
 import {
   appendStereoChannels,
+  assertNoToneFramesStereo,
   assertToneAbsentStereo,
   assertTonePresentStereo,
   defaultIceConfig,
@@ -76,7 +77,10 @@ function toneAbsent(frame: { left: Int16Array; right: Int16Array }): boolean {
 }
 
 type HostAccess = VoiceAgentSessionHost & {
-  sessions: Map<string, { agent?: { sendTextToTTS(text: string): Promise<void> } }>
+  sessions: Map<
+    string,
+    { agent?: { sendTextToTTS(text: string): Promise<void> }; pc?: RTCPeerConnection }
+  >
 }
 
 interface Client {
@@ -197,9 +201,108 @@ async function pumpMicTone(mic: LocalAudioTrack, frames: number): Promise<void> 
   }
 }
 
+/** Client-side inbound audio packets. A failed read throws: it never stands in for 0. */
 async function packetsReceived(pc: RTCPeerConnection): Promise<number> {
-  return (await readInboundAudioStats(pc, { timeoutMs: 2_000 }))?.packetsReceived ?? 0
+  const stats = await readInboundAudioStats(pc, { timeoutMs: 2_000 })
+  if (!stats) throw new Error('client inbound audio stats unavailable')
+  return stats.packetsReceived
 }
+
+/** Writes to one client's outbound track: native pump writes (tee) and JS `writeSample` calls. */
+type TrackWrites = { native: number; js: number; jsBeforeStart: number }
+
+/**
+ * Counts every frame written to each client's outbound track, from the first write: wraps the
+ * mixer's `startMixPump` so the native write tee and a JS `writeSample` wrapper are on the track
+ * before the pump starts. The native pump notifies the tee after each write
+ * (bindings mixer/mix_pump.rs), but `LocalAudioTrack::write_sample` does not (bindings media.rs:
+ * "Tee is not notified here"), so the host's one kick frame at agent start is counted by the JS
+ * wrapper. getStats().packetsSent is not used: it lagged under CPU load.
+ */
+function teePumpWrites(host: HostAccess): Map<string, TrackWrites> {
+  const writes = new Map<string, TrackWrites>()
+  type PumpMixer = { startMixPump(peerId: string, out: LocalAudioTrack): void }
+  const patch = (mixer: PumpMixer): void => {
+    const start = mixer.startMixPump.bind(mixer)
+    mixer.startMixPump = (peerId, out) => {
+      const w: TrackWrites = { native: 0, js: 0, jsBeforeStart: 0 }
+      writes.set(peerId, w)
+      let started = false
+      out.setWriteSampleTee(() => {
+        w.native++
+      })
+      const writeSample = out.writeSample.bind(out)
+      out.writeSample = (data, durationMs) => {
+        w.js++
+        if (!started) w.jsBeforeStart++
+        return writeSample(data, durationMs)
+      }
+      start(peerId, out)
+      started = true
+    }
+  }
+  // The host creates its mixer lazily, on the first voice session: wrap that first.
+  const h = host as unknown as { ensureClientMixer(): PumpMixer | undefined }
+  const ensure = h.ensureClientMixer.bind(h)
+  let patched: PumpMixer | undefined
+  h.ensureClientMixer = () => {
+    const mixer = ensure()
+    if (mixer && mixer !== patched) {
+      patched = mixer
+      patch(mixer)
+    }
+    return mixer
+  }
+  return writes
+}
+
+/** Bound for the write tee to catch up with the pump's own write counter. */
+const TEE_DRAIN_BOUND_MS = 2_000
+
+/**
+ * Waits until the write tee has delivered every frame the native pump has written so far. The
+ * pump enqueues the tee call and then increments `frames_written` (bindings mixer/mix_pump.rs
+ * L260-L261), read here through `MixGraph.nativePumpStats(listener).framesWritten` (sdk
+ * mix/AudioMixGraph.ts L270, bindings mixer/mix_graph.rs native_pump_stats). The tee is one
+ * threadsafe function per track (bindings media.rs create_tee), so its calls reach JS in write
+ * order; once `native >= framesWritten`, every frame written before the read is counted.
+ */
+async function drainTee(
+  host: HostAccess,
+  writes: Map<string, TrackWrites>,
+  peerId: string,
+): Promise<void> {
+  const graph = (
+    host.getClientMixer() as unknown as {
+      graph: { nativePumpStats?(id: string): { framesWritten: number } | null | undefined }
+    }
+  ).graph
+  const target = graph.nativePumpStats?.(peerId)?.framesWritten
+  if (target === undefined) throw new Error(`no native pump stats for ${peerId}`)
+  const deadline = Date.now() + TEE_DRAIN_BOUND_MS
+  while (trackWrites(writes, peerId).native < target) {
+    if (Date.now() > deadline) {
+      throw new Error(
+        `${peerId}: write tee at ${trackWrites(writes, peerId).native} did not reach framesWritten ` +
+          `${target} within ${TEE_DRAIN_BOUND_MS} ms`,
+      )
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve))
+  }
+}
+
+/** Bound for a client to receive every frame once the pumps are paused. */
+const CLIENT_CONVERGE_BOUND_MS = 5_000
+
+/** Counters for `peerId` (throws when the track was not wrapped before its pump started). */
+function trackWrites(writes: Map<string, TrackWrites>, peerId: string): TrackWrites {
+  const w = writes.get(peerId)
+  if (!w) throw new Error(`no write counters for ${peerId} (startMixPump not wrapped in time)`)
+  return { ...w }
+}
+
+/** The server's outbound pump writes one 20 ms frame per tick. */
+const PUMP_TICK_MS = 20
 
 describe.skipIf(!nativeAvailable())(
   'VoiceAgentSessionHost multi-party broadcast (real PCs)',
@@ -240,6 +343,7 @@ describe.skipIf(!nativeAvailable())(
         ttsBroadcast: true,
         defaultMixGroupId: SESSION_ID,
       }) as HostAccess
+      const pumpTee = teePumpWrites(host)
 
       const a = await connectClient(wsUrl, PEER_A)
       clients.push(a)
@@ -253,23 +357,57 @@ describe.skipIf(!nativeAvailable())(
       const rxB = createLiveInboundReader(b.agentAudio)
       readers.push(rxA, rxB)
 
-      // 1) A's mic tone: B hears it, A does not. Packet rate measured over the same window.
+      // 1) A's mic tone: B hears it, A does not. Packet counts over the same window, anchored to
+      // the writes to each client's track. The tee reaches JS asynchronously, so each write
+      // snapshot comes after the client read and after the tee has caught up with the pump's own
+      // write counter (drainTee): every frame a client had at its read is counted.
       const t0 = Date.now()
+      const tW0 = Date.now()
       const [pktA0, pktB0] = await Promise.all([packetsReceived(a.pc), packetsReceived(b.pc)])
+      await Promise.all([drainTee(host, pumpTee, PEER_A), drainTee(host, pumpTee, PEER_B)])
+      const [wA0, wB0] = [trackWrites(pumpTee, PEER_A), trackWrites(pumpTee, PEER_B)]
       const [, heardA, heardB] = await Promise.all([
         pumpMicTone(a.mic, MIC_FRAMES),
         collect(rxA, MIC_FRAMES, 'A during own mic'),
         collect(rxB, MIC_FRAMES, 'B during A mic'),
       ])
       const [pktA1, pktB1] = await Promise.all([packetsReceived(a.pc), packetsReceived(b.pc)])
-      const seconds = (Date.now() - t0) / 1_000
+      const tClient1 = Date.now()
+      await Promise.all([drainTee(host, pumpTee, PEER_A), drainTee(host, pumpTee, PEER_B)])
+      const [wA1, wB1] = [trackWrites(pumpTee, PEER_A), trackWrites(pumpTee, PEER_B)]
+      const serverWindowMs = Date.now() - tW0
+      const seconds = (tClient1 - t0) / 1_000
       assertTonePresentStereo(heardB.left, heardB.right, MIC_TONE_HZ, "B hears A's mic")
       assertToneAbsentStereo(heardA.left, heardA.right, MIC_TONE_HZ, 'A does not hear itself')
-      for (const rate of [(pktA1 - pktA0) / seconds, (pktB1 - pktB0) / seconds]) {
-        expect(rate).toBeGreaterThanOrEqual(40)
-        expect(rate).toBeLessThanOrEqual(60)
+      // Counted against the writes to each client's track (native pump tee + JS writeSample), not
+      // getStats, which lagged under load.
+      // No burst: at most one native pump frame per 20 ms tick over the window, +1 for the edge.
+      // No duplication: client delta <= writes in the window + the residue at t0 (writes so far -
+      // client packetsReceived), i.e. a client never has more packets than were written.
+      // The old 40-60 pkt/s upper bound measured client receipts against wall time, so packets
+      // written before t0 and processed by a starved client inside the window counted as a burst
+      // (97 packets in 1.509 s on PR #659 CI). The 40 pkt/s lower bound (under-delivery) stays.
+      const writeMax = Math.ceil(serverWindowMs / PUMP_TICK_MS) + 1
+      for (const [label, pkt0, pkt1, w0, w1] of [
+        ['A', pktA0, pktA1, wA0, wA1],
+        ['B', pktB0, pktB1, wB0, wB1],
+      ] as const) {
+        const all0 = w0.native + w0.js
+        const all1 = w1.native + w1.js
+        const counters =
+          `${label}: client ${pkt0}->${pkt1} (+${pkt1 - pkt0}), native writes ${w0.native}->${w1.native} ` +
+          `(+${w1.native - w0.native}), js writes ${w0.js}->${w1.js}, residue at t0 ${all0 - pkt0}, ` +
+          `client window ${seconds}s, write window ${serverWindowMs}ms, write max ${writeMax}`
+        console.log(`[rate] ${counters}`)
+        expect(w1.native - w0.native, `pump burst. ${counters}`).toBeLessThanOrEqual(writeMax)
+        expect(pkt1 - pkt0, `client got more than written. ${counters}`).toBeLessThanOrEqual(
+          all1 - all0 + (all0 - pkt0),
+        )
+        expect(
+          (pkt1 - pkt0) / seconds,
+          `client under-delivery. ${counters}`,
+        ).toBeGreaterThanOrEqual(40)
       }
-
       // 2) Non-speaker TTS (B's agent) reaches nobody and is counted as dropped.
       const mixer = host.getClientMixer()!
       await host.sessions.get(PEER_B)!.agent!.sendTextToTTS('hello')
@@ -278,8 +416,22 @@ describe.skipIf(!nativeAvailable())(
         collect(rxA, 40, 'A during B TTS'),
         collect(rxB, 40, 'B during B TTS'),
       ])
-      assertToneAbsentStereo(silentA.left, silentA.right, MOCK_TTS_HZ, 'A hears no B TTS')
-      assertToneAbsentStereo(silentB.left, silentB.right, MOCK_TTS_HZ, 'B hears no own TTS')
+      // Per frame, absolute (see assertNoToneFramesStereo): these windows are mostly digital
+      // silence, where the window-wide relative check flagged a decoder-tail frame (power 830).
+      assertNoToneFramesStereo(
+        silentA.left,
+        silentA.right,
+        MOCK_TTS_HZ,
+        TTS_ENERGY_POWER_MIN,
+        'A hears no B TTS',
+      )
+      assertNoToneFramesStereo(
+        silentB.left,
+        silentB.right,
+        MOCK_TTS_HZ,
+        TTS_ENERGY_POWER_MIN,
+        'B hears no own TTS',
+      )
 
       // 3) Speaker TTS: both clients hear it at the same level (a double mix would be ~4x power).
       const ttsA = collectTts(rxA, 20, 'A speaker TTS')
@@ -300,6 +452,33 @@ describe.skipIf(!nativeAvailable())(
       const [framesA, framesB] = await Promise.all([countA, countB])
       expect(framesA).toBeGreaterThan(10)
       expect(Math.abs(framesA - framesB)).toBeLessThanOrEqual(Math.max(3, framesB * 0.2))
+
+      // 5) Every packet a client got was written once: the extra packet is the host's kick frame
+      // (exactly one JS-path write per track, after the pump started), and the native tee did not
+      // also count it. Pause both pumps (the ack comes after the last write), let the tee catch up
+      // with framesWritten, then the client must reach exactly native + JS writes and never pass
+      // it. If the tee had also counted the kick, the client would stay one short.
+      const pumpMixer = host.getClientMixer()!
+      await Promise.all([pumpMixer.pauseMixPump(PEER_A), pumpMixer.pauseMixPump(PEER_B)])
+      await Promise.all([drainTee(host, pumpTee, PEER_A), drainTee(host, pumpTee, PEER_B)])
+      for (const [label, peer, pc] of [
+        ['A', PEER_A, a.pc],
+        ['B', PEER_B, b.pc],
+      ] as const) {
+        const w = trackWrites(pumpTee, peer)
+        expect(w.js, `${label}: JS-path writes`).toBe(1)
+        expect(w.jsBeforeStart, `${label}: JS write before startMixPump`).toBe(0)
+        const total = w.native + w.js
+        const deadline = Date.now() + CLIENT_CONVERGE_BOUND_MS
+        let pkt = await packetsReceived(pc)
+        while (pkt < total && Date.now() < deadline) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 20))
+          pkt = await packetsReceived(pc)
+        }
+        console.log(`[kick] ${label}: client ${pkt}, native ${w.native} + js ${w.js} = ${total}`)
+        expect(pkt, `${label}: client packets vs native + JS writes after pause`).toBe(total)
+        expect(trackWrites(pumpTee, peer).native, `${label}: write after pause`).toBe(w.native)
+      }
     }, 120_000)
 
     it('N3: speaker A leaves mid-reply → B stops hearing it, one source-lost event; hand-over to B, B reply heard once', async () => {
@@ -314,13 +493,20 @@ describe.skipIf(!nativeAvailable())(
       })
       await hostSignaling.connect()
       const lost: Array<{ peerId: string; discardedFrames: number; at: number }> = []
+      // B's server writes, in write order (one tee queue per track); lossIdx = writes seen when
+      // the source loss reached JS.
+      const serverWrites: number[] = []
+      let lossIdx = -1
       host = new VoiceAgentSessionHost(hostSignaling, defaultIceConfig.iceServers, {
         voiceConfig: { stt: { provider: 'mock' }, tts: { provider: 'mock' } },
         sessionMode: 'voice',
         sessionBudget: new VoiceSessionBudget(4),
         ttsBroadcast: true,
         defaultMixGroupId: SESSION_ID,
-        onTtsSourceLost: (fields) => lost.push({ ...fields, at: Date.now() }),
+        onTtsSourceLost: (fields) => {
+          lost.push({ ...fields, at: Date.now() })
+          if (lossIdx < 0) lossIdx = serverWrites.length
+        },
       }) as HostAccess
 
       const a = await connectClient(wsUrl, PEER_A)
@@ -352,32 +538,50 @@ describe.skipIf(!nativeAvailable())(
           peers: Map<string, { pcOutbound?: LocalAudioTrack }>
         }
       ).peers.get(PEER_B)!
-      const serverWrites: Array<{ t: number; p: number }> = []
       bState.pcOutbound!.setWriteSampleTee((data) => {
         const l: number[] = []
         const r: number[] = []
         appendStereoChannels(l, r, Buffer.from(data as Uint8Array))
-        serverWrites.push({ t: Date.now(), p: goertzelPower(Int16Array.from(l), MOCK_TTS_HZ) })
+        serverWrites.push(goertzelPower(Int16Array.from(l), MOCK_TTS_HZ))
       })
       clients.splice(clients.indexOf(a), 1)
       closeClient(a)
       await waitUntil('source lost', () => lost.length >= 1, 15_000)
       expect(lost.map((f) => f.peerId)).toEqual([PEER_A])
-      const lostAt = lost[0]!.at
-      // Product oracle: from the loss on, B's pump writes silence (at most the frame in flight).
+      // Product oracle, by write order (tee calls arrive in write order; their arrival time is not
+      // the write time): once B's pump has written its first all-zero frame after the loss, it
+      // writes no reply frame again.
       await waitUntil(
         '50 server frames after loss',
-        () => serverWrites.filter((w) => w.t >= lostAt).length >= 50,
+        () => lossIdx >= 0 && serverWrites.length - lossIdx >= 50,
         5_000,
       )
       bState.pcOutbound!.setWriteSampleTee(null)
-      const toneWrites = serverWrites.filter((w) => w.t >= lostAt && w.p > TTS_ENERGY_POWER_MIN)
-      expect(toneWrites.length).toBeLessThanOrEqual(1)
+      const firstZero = serverWrites.findIndex((p, i) => i >= lossIdx && p === 0)
+      const logFrom = Math.max(0, lossIdx - 3)
+      const writesLog = serverWrites
+        .slice(logFrom, lossIdx + 50)
+        .map((p) => (p > TTS_ENERGY_POWER_MIN ? 'T' : p === 0 ? '0' : '~'))
+        .join('')
+      expect(firstZero, `no all-zero write after the loss: ${writesLog}`).toBeGreaterThanOrEqual(0)
+      const toneAfterZero = serverWrites.slice(firstZero).filter((p) => p > TTS_ENERGY_POWER_MIN)
+      expect(toneAfterZero.length, `reply written after the loss: ${writesLog}`).toBe(0)
+      console.log(
+        `[n3] B writes from index ${logFrom} (loss reached JS at index ${lossIdx}; T tone, 0 zero, ~ other): ${writesLog}`,
+      )
       // Client side: the frames already on the wire and the Opus decoder's tail leave a low
       // residue (measured: <= RESIDUE_SETTLE_MAX_FRAMES); it must end, then stay absent.
       await settleResidue(rxB, 'B after loss')
       const after = await collect(rxB, 50, 'B after loss')
-      assertToneAbsentStereo(after.left, after.right, MOCK_TTS_HZ, 'B no longer hears A reply')
+      // Per frame, absolute: see assertNoToneFramesStereo (a decoder-tail frame is not the reply).
+      const maxAfterLoss = assertNoToneFramesStereo(
+        after.left,
+        after.right,
+        MOCK_TTS_HZ,
+        TTS_ENERGY_POWER_MIN,
+        'B no longer hears A reply',
+      )
+      console.log(`[residue] B after loss: max frame power ${maxAfterLoss}`)
       expect(host.getClientMixer()!.ttsBroadcastStats().source).toBeNull()
       expect(lost).toHaveLength(1)
 
@@ -402,6 +606,10 @@ describe.skipIf(!nativeAvailable())(
       })
       await hostSignaling.connect()
       const barges: number[] = []
+      // B's server writes, in write order (one tee queue per track); bargeIdx = writes seen when
+      // the barge_in event reached JS.
+      const serverWrites: number[] = []
+      let bargeIdx = -1
       host = new VoiceAgentSessionHost(hostSignaling, defaultIceConfig.iceServers, {
         voiceConfig: {
           stt: { provider: 'mock' },
@@ -422,7 +630,9 @@ describe.skipIf(!nativeAvailable())(
         defaultMixGroupId: SESSION_ID,
         voiceHandler: {
           onSpeechEvent: (_ctx: unknown, event: { type: string }) => {
-            if (event.type === 'barge_in') barges.push(Date.now())
+            if (event.type !== 'barge_in') return
+            barges.push(Date.now())
+            if (bargeIdx < 0) bargeIdx = serverWrites.length
           },
         } as never,
       }) as HostAccess
@@ -446,6 +656,19 @@ describe.skipIf(!nativeAvailable())(
         .catch(() => undefined)
       await Promise.all([heardA, heardB])
 
+      // Server side: tone power of every frame B's pump writes to B's PC track. (A's track also
+      // carries B's mic, whose leakage reaches the TTS bin, so only B's writes are an oracle.)
+      const bState = (
+        host.getClientMixer() as unknown as {
+          peers: Map<string, { pcOutbound?: LocalAudioTrack }>
+        }
+      ).peers.get(PEER_B)!
+      bState.pcOutbound!.setWriteSampleTee((data) => {
+        const l: number[] = []
+        const r: number[] = []
+        appendStereoChannels(l, r, Buffer.from(data as Uint8Array))
+        serverWrites.push(goertzelPower(Int16Array.from(l), MOCK_TTS_HZ))
+      })
       // B talks: its agent (shared-reply flag set) barges in.
       const talking = pumpMicTone(b.mic, 25)
       await waitUntil('barge_in', () => barges.length >= 1, 5_000)
@@ -458,8 +681,44 @@ describe.skipIf(!nativeAvailable())(
         collect(rxA, 50, 'A after barge'),
         collect(rxB, 50, 'B after barge'),
       ])
-      assertToneAbsentStereo(afterA.left, afterA.right, MOCK_TTS_HZ, 'A: reply stopped')
-      assertToneAbsentStereo(afterB.left, afterB.right, MOCK_TTS_HZ, 'B: reply stopped')
+      // Product oracle, by write order (tee calls arrive in write order; their arrival time is not
+      // the write time): once B's pump has written its first all-zero frame after the barge, it
+      // writes no reply frame again.
+      await waitUntil(
+        '50 server frames after barge',
+        () => bargeIdx >= 0 && serverWrites.length - bargeIdx >= 50,
+        5_000,
+      )
+      bState.pcOutbound!.setWriteSampleTee(null)
+      const firstZero = serverWrites.findIndex((p, i) => i >= bargeIdx && p === 0)
+      const logFrom = Math.max(0, bargeIdx - 3)
+      const writesLog = serverWrites
+        .slice(logFrom, bargeIdx + 50)
+        .map((p) => (p > TTS_ENERGY_POWER_MIN ? 'T' : p === 0 ? '0' : '~'))
+        .join('')
+      expect(firstZero, `no all-zero write after the barge: ${writesLog}`).toBeGreaterThanOrEqual(0)
+      const toneAfterZero = serverWrites.slice(firstZero).filter((p) => p > TTS_ENERGY_POWER_MIN)
+      expect(toneAfterZero.length, `reply written after the flush: ${writesLog}`).toBe(0)
+      console.log(
+        `[n4] B writes from index ${logFrom} (barge reached JS at index ${bargeIdx}; T tone, 0 zero, ~ other): ${writesLog}`,
+      )
+      // Client side, per frame and absolute: the old window-wide relative check failed on CI on a
+      // single decoder-tail frame (power 876, floor 34) while the server wrote only zeros.
+      const maxA = assertNoToneFramesStereo(
+        afterA.left,
+        afterA.right,
+        MOCK_TTS_HZ,
+        TTS_ENERGY_POWER_MIN,
+        'A: reply stopped',
+      )
+      const maxB = assertNoToneFramesStereo(
+        afterB.left,
+        afterB.right,
+        MOCK_TTS_HZ,
+        TTS_ENERGY_POWER_MIN,
+        'B: reply stopped',
+      )
+      console.log(`[residue] after barge: max frame power A ${maxA}, B ${maxB}`)
       // One interrupt event (B's); the speaker's flush adds none.
       expect(barges).toHaveLength(1)
     }, 120_000)

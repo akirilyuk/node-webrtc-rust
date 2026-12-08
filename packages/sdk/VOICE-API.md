@@ -91,6 +91,32 @@ try {
 - `error.code` is one of `invalid_input`, `vendor_rate_limited`, `vendor_key_invalid`, `vendor_timeout` (the call did not finish within `timeoutMs`) or `vendor_error`. The rate-limit and key codes are set when the vendor error carries the HTTP status (429; 401 or 403): OpenAI, Azure, Groq, Deepgram, ElevenLabs, Cartesia, Fish Audio and Mistral do. Google and AWS errors, and any other failure, are `vendor_error`.
 - Native name: `synthesizeTts` in `@node-webrtc-rust/bindings`; it rejects with a message starting `<code>: `, which the SDK wrapper turns into `error.code`.
 
+## `transcribePcm`
+
+One-shot speech-to-text without a session, for recorded audio such as a voice note: takes the same STT config as `VoiceAgent` and returns the whole transcript.
+
+```ts
+import { transcribePcm, TranscribePcmError } from '@node-webrtc-rust/sdk/voice'
+
+try {
+  const { text, language, durationMs } = await transcribePcm(
+    { provider: 'openai', apiKey, model: 'whisper-1' },
+    pcm, // Int16Array or Buffer, mono s16le
+    48000, // sampleRate of pcm
+    { timeoutMs: 30_000, language: 'en' }, // defaults: 60000 ms, config.language
+  )
+} catch (error) {
+  if (error instanceof TranscribePcmError) console.log(error.code)
+}
+```
+
+- `pcm` is mono 16-bit at `sampleRate` (8000 to 48000 Hz), at most 10 minutes. It is resampled to 16 kHz, sent without real-time pacing and finalized so every sample is decoded (the local Sherpa recognizer pads from its own chunk grid). Several final segments are joined with spaces.
+- Supported vendors: `local-sherpa`, `openai` (file transcription models such as `whisper-1`), `groq`, `azure` (clips up to 60 s, the limit of its short-audio API; longer clips are `invalid_input`).
+- `deepgram`, `elevenlabs`, `fishaudio`, `mistral`, `google`, `assemblyai`, `aws` and OpenAI realtime models are reached only through a realtime streaming socket, so they reject with `unsupported_vendor` instead of streaming a long clip at real time.
+- `language` in the result is the language the recognizer was configured with (from `options.language` or `config.language`), not a detected one.
+- `error.code` is one of `invalid_input` (empty, odd-length, over 10 minutes, unsupported rate, or a config the vendor rejects), `vendor_rate_limited`, `vendor_key_invalid`, `vendor_timeout` (not finished within `timeoutMs`), `vendor_error` or `unsupported_vendor`. Error messages never contain the api key.
+- Native name: `transcribePcm` in `@node-webrtc-rust/bindings`; it rejects with a message starting `<code>: `, which the SDK wrapper turns into `error.code`.
+
 ## Speech events
 
 | `SpeechEventType`              | When emitted                                                                                                                               | Typical use                                                                                                                                                                                                                                                                                                                                 |

@@ -64,7 +64,9 @@ for name in start:roundtrip-utterance-timing start:roundtrip-c1-timeouts start:r
   start:roundtrip-barge-in start:roundtrip-barge-in-buffered start:roundtrip-noisy-bystander start:roundtrip-noisy-bystander-nopause \
   start:roundtrip-counting-barge-recovery start:roundtrip-concurrent-multi-client start:roundtrip-load-ci start:roundtrip-barge-replay \
   start:roundtrip-counting-echo-lid-multi; do
-  printf '%s\n' "${serial[@]}" | grep -qx "$name" || fail "$name must be in the serial group"
+  # Here-string, not a pipe: under pipefail, grep -q exiting on an early match makes printf's next
+  # line-buffered write die with SIGPIPE (141), and the pipeline fails although the name is there.
+  grep -qx "$name" <<<"$(printf '%s\n' "${serial[@]}")" || fail "$name must be in the serial group"
 done
 for name in "${serial[@]}"; do
   case "$name" in
@@ -115,16 +117,16 @@ bash -c "ROOT='$ROOT'; source '$FIXTURE_HELPER'; declare -F ensure_speaker_fixtu
   || fail "$FIXTURE_HELPER must define ensure_speaker_fixtures"
 for flag in '--main-levels -26' '--min-turn-gap-ms 2500' '--bystander-db -15' '--babble-clear-ms 1000' '--babble-clear-pull' '--long-bystanders 2' '--long-bystander-db -6' '--only s3_test_m15'; do
   # Code lines only: the helper's header comment names the flags too.
-  grep -v '^[[:space:]]*#' "$FIXTURE_HELPER" | grep -qF -- "$flag" || fail "$FIXTURE_HELPER lost the scene arg: $flag"
+  grep -qF -- "$flag" <<<"$(grep -v '^[[:space:]]*#' "$FIXTURE_HELPER")" || fail "$FIXTURE_HELPER lost the scene arg: $flag"
 done
 for flag in '--other-to-caller 8' '--only s4_test_n' 'speaker-fixtures-nopause'; do
-  grep -v '^[[:space:]]*#' "$FIXTURE_HELPER" | grep -qF -- "$flag" || fail "$FIXTURE_HELPER lost the no-pause scene arg: $flag"
+  grep -qF -- "$flag" <<<"$(grep -v '^[[:space:]]*#' "$FIXTURE_HELPER")" || fail "$FIXTURE_HELPER lost the no-pause scene arg: $flag"
 done
 grep -qF 'ensure_speaker_fixtures nopause' "$CI_SCRIPT" \
   || fail "$CI_SCRIPT must generate the no-pause scenes before its roundtrip steps"
 # Re-roll mode: the stress workflow input reaches the helper, which then ignores the stamp and
 # generates from an empty cache (fresh Piper roll per iteration, as on fresh CI containers).
-grep -v '^[[:space:]]*#' "$FIXTURE_HELPER" | grep -qF -- '"${SPEAKER_FIXTURES_REROLL:-0}"' \
+grep -qF -- '"${SPEAKER_FIXTURES_REROLL:-0}"' <<<"$(grep -v '^[[:space:]]*#' "$FIXTURE_HELPER")" \
   || fail "$FIXTURE_HELPER must honour SPEAKER_FIXTURES_REROLL"
 grep -q 'args+=(--cache "$cache_dir")' "$FIXTURE_HELPER" \
   || fail "$FIXTURE_HELPER re-roll must pass a fresh --cache dir"

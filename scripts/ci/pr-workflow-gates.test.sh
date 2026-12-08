@@ -221,7 +221,7 @@ in_allowlist() {
 code_lines() { grep -Ev '^[[:space:]]*#' "$1" || true; }
 
 check_no_plain_self_hosted() {
-  if code_lines "$1" | grep -Eq '^[[:space:]]*runs-on:[[:space:]]*self-hosted[[:space:]]*$'; then
+  if grep -Eq '^[[:space:]]*runs-on:[[:space:]]*self-hosted[[:space:]]*$' <<<"$(code_lines "$1")"; then
     echo "$1: plain 'runs-on: self-hosted'; use \${{ vars.NWR_RUNNER_SMALL || 'nwr-small' }} (or _LARGE) with a container: block" >&2
     return 1
   fi
@@ -404,11 +404,11 @@ if ! grep -Eq '^suite_enabled\(\)' "$integration" || ! grep -Fq -- '-z "$CI_TEST
   echo "$integration: must define suite_enabled() with the empty-means-all rule (-z \"\$CI_TEST_SUITES\")" >&2
   exit 1
 fi
-if ! awk '
+if ! grep -Eq "default:[[:space:]]*''" <<<"$(awk '
   /^      test_suites:/ { in_input = 1; next }
   in_input && /^        default:/ { print; exit }
   in_input && /^      [a-z_]+:/ { exit }
-' "$reusable" | grep -Eq "default:[[:space:]]*''"; then
+' "$reusable")"; then
   echo "$reusable: input test_suites must default to '' (empty = all suites)" >&2
   exit 1
 fi
@@ -483,7 +483,7 @@ for step in 'Restore Cargo target/ (exact key)' 'Save Cargo target/ (exact key; 
   fi
 done
 tar_opts_lines="$(grep -rnE '^[[:space:]]*TAR_OPTIONS:|(^|[^A-Za-z0-9_])TAR_OPTIONS=' .github --include='*.yml' --include='*.yaml' | grep -Ev '^[^:]+:[0-9]+:[[:space:]]*#' || true)"
-if [ "$(grep -c . <<<"$tar_opts_lines")" != "2" ] || grep -v "^$native_action:" <<<"$tar_opts_lines" | grep -q .; then
+if [ "$(grep -c . <<<"$tar_opts_lines")" != "2" ] || grep -q . <<<"$(grep -v "^$native_action:" <<<"$tar_opts_lines")"; then
   echo "TAR_OPTIONS may only be set on the two target/ cache steps in $native_action; found:" >&2
   echo "$tar_opts_lines" >&2
   exit 1

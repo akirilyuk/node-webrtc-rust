@@ -40,7 +40,7 @@ else
   fi
   docker run "${docker_args[@]}" "$RUNTIME_IMAGE" \
     sh -c '
-      if ! ldconfig -p 2>/dev/null | grep -q libonnxruntime; then
+      if ! grep -q libonnxruntime <<<"$(ldconfig -p 2>/dev/null)"; then
         apk add --no-cache onnxruntime >/dev/null
       fi
       node -e "

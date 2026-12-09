@@ -164,9 +164,9 @@ async function main(): Promise<void> {
   }, WALL_MS)
 
   const server = new SignalingServer({ port: 0 })
-  await server.listen(0)
+  await server.listen(0, '127.0.0.1')
   const room = 'binary-mesh'
-  const url = `ws://localhost:${server.port}`
+  const url = `ws://127.0.0.1:${server.port}`
 
   const peers = ['pc1', 'pc2', 'pc3'].map((id) => createMeshPeer(id, url, room))
   for (const peer of peers) {

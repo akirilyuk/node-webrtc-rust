@@ -1,5 +1,7 @@
+import { readdirSync, readFileSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { join, relative, resolve } from 'node:path'
 
 import { afterEach, describe, expect, test } from 'vitest'
 import WebSocket from 'ws'
@@ -89,5 +91,80 @@ describe('SignalingServer loopback binding', () => {
 
     const outcome = await connectOutcome(server.port)
     expect(outcome).toBe('open')
+  })
+
+  // The reverse order: another process already holds 127.0.0.1:<port>, and a later wildcard
+  // listen is handed (or binds) that same port. macOS accepts this bind, so loopback clients reach
+  // the foreign listener ("socket hang up" / "Unexpected server response"). This is what broke the
+  // roundtrip-counting-echo-lid-multi harness while a container runtime held thousands of
+  // loopback ports.
+  test('wildcard listen on a port already held on 127.0.0.1 hands loopback clients to the holder (OS-dependent)', async (ctx) => {
+    const holder = await tryBindLoopbackShadow(0)
+    if (!holder) throw new Error('could not bind a 127.0.0.1 holder')
+    const port = (holder.address() as AddressInfo).port
+
+    const server = new SignalingServer({ pingIntervalMs: 0 })
+    signaling.push(server)
+    const bound = await server.listen(port).then(
+      () => true,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === 'EADDRINUSE') return false
+        throw error
+      },
+    )
+    if (!bound) {
+      ctx.skip(
+        'this OS rejects a wildcard bind on a port held on 127.0.0.1; hazard not reproducible here',
+      )
+      return
+    }
+
+    const outcome = await connectOutcome(port)
+    expect(outcome).toBe('Unexpected server response: 401')
+  })
+
+  test('listen(port, "127.0.0.1") refuses a port already held on 127.0.0.1', async () => {
+    const holder = await tryBindLoopbackShadow(0)
+    if (!holder) throw new Error('could not bind a 127.0.0.1 holder')
+    const port = (holder.address() as AddressInfo).port
+
+    const server = new SignalingServer({ pingIntervalMs: 0 })
+    signaling.push(server)
+    await expect(server.listen(port, '127.0.0.1')).rejects.toMatchObject({ code: 'EADDRINUSE' })
+  })
+})
+
+/** Repo root (packages/signaling/tests → ../../..). */
+const REPO_ROOT = resolve(__dirname, '../../..')
+const SCAN_ROOTS = ['examples', 'packages']
+const SKIP_DIRS = new Set(['node_modules', 'dist', 'target', '.models', '.test-logs'])
+const SELF = relative(REPO_ROOT, __filename)
+
+function* sourceFiles(dir: string): Generator<string> {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (!SKIP_DIRS.has(entry.name)) yield* sourceFiles(join(dir, entry.name))
+    } else if (/\.(ts|mts|js|mjs)$/.test(entry.name) && !entry.name.endsWith('.d.ts')) {
+      yield join(dir, entry.name)
+    }
+  }
+}
+
+describe('loopback harness servers bind 127.0.0.1 (source guard)', () => {
+  test('no example or package source calls listen(0) without a host', () => {
+    const offenders: string[] = []
+    for (const root of SCAN_ROOTS) {
+      for (const file of sourceFiles(join(REPO_ROOT, root))) {
+        const rel = relative(REPO_ROOT, file)
+        if (rel === SELF) continue
+        readFileSync(file, 'utf8')
+          .split('\n')
+          .forEach((line, index) => {
+            if (/\.listen\(\s*0\s*\)/.test(line))
+              offenders.push(`${rel}:${index + 1}: ${line.trim()}`)
+          })
+      }
+    }
+    expect(offenders).toEqual([])
   })
 })

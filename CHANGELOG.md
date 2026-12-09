@@ -8,6 +8,17 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.28.1] - 2026-12-10
+
+### Fixed
+
+- **core:** A message sent right before a data channel close could be dropped by the receiver.
+  When the peer's stream reset was processed before the receiving channel read the message
+  that had already arrived, the read reported end of stream and the message was lost (for
+  example a final "goodbye" sent just before `close()`). The vendored `webrtc-sctp` 0.17.1 now
+  reads every message already received before it reports end of stream.
+- **core (sherpa):** every new local Sherpa STT utterance stream now starts with 100 ms of silence (`STREAM_LEAD_IN_MS`). The Kroko English streaming model could return no text for an utterance whose speech began at the stream's first sample, which happens after a speaker split, a retained short burst or a quick follow-up. The first partial of an utterance now needs 100 ms more audio; finals are unchanged beyond at most one decode step.
+
 ## [0.28.0] - 2026-12-09
 
 ### Added

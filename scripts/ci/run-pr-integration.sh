@@ -112,6 +112,7 @@ if suite_enabled rust; then
     cargo test --no-run -p node-webrtc-rust-vendor-live-support
     cargo test --no-run --manifest-path third_party/dtls/Cargo.toml
     cargo test --no-run --manifest-path third_party/webrtc-ice/Cargo.toml
+    cargo test --no-run --lib --manifest-path third_party/webrtc-sctp/Cargo.toml
     cargo check --benches -p node-webrtc-rust-speech -p node-webrtc-rust-vendor-sherpa-onnx -p node-webrtc-rust-core
   }
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_BUILD_TIMEOUT_SEC" "cargo test build" -- \
@@ -176,6 +177,10 @@ if suite_enabled rust; then
   # after the state handler saw Checking/Connected (agent_state_delivery_test).
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendored webrtc-ice" -- \
     cargo test --manifest-path third_party/webrtc-ice/Cargo.toml -- agent_stun_send_test agent_failover_test agent_state_delivery_test stun_retransmit_test
+  # Vendored webrtc-sctp (third_party/webrtc-sctp), same reason. Guards a message received before
+  # the peer's stream reset still being readable (data channel last message before close).
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendored webrtc-sctp" -- \
+    cargo test --lib --manifest-path third_party/webrtc-sctp/Cargo.toml -- test_assoc_reset_after_unread_message_still_reads_message
   # Perf benches only compile here; timing thresholds are not a PR gate (scripts/perf/).
   # Type-check benches only: `cargo bench --no-run` compiles in the release profile, which CI
   # does not cache, and exceeded the 180 s step timeout on a cold cache (#311, #313).

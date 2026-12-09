@@ -416,6 +416,13 @@ interface ClientSession {
    * and nothing is produced or queued; the agent's turn start (greeting) waits for the gate.
    */
   outboundGateClosed?: boolean
+  /**
+   * Answer-mode shape, but we offered ({@link VoiceAgentSessionHost.createOfferForExternal}): the
+   * transport-ready notification also waits for the outbound gate.
+   */
+  externalOffer?: boolean
+  /** Overrides the host's `answerTimeoutMs` for this session's offer (external offer only). */
+  answerTimeoutMsOverride?: number
   /** Answer mode: `speak` calls dropped while the outbound gate was closed. */
   ttsDroppedBeforeGate?: number
   /**
@@ -522,6 +529,22 @@ export interface AcceptOfferOptions {
   gatherTimeoutMs?: number
 }
 
+/** Default bound on waiting for the answer to an external offer. */
+export const EXTERNAL_OFFER_ANSWER_TIMEOUT_MS = 90_000
+
+/** Options for {@link VoiceAgentSessionHost.createOfferForExternal}. */
+export interface ExternalOfferOptions {
+  /** Bound on full ICE gathering before the offer is returned. Default {@link ACCEPT_OFFER_GATHER_TIMEOUT_MS}. */
+  gatherTimeoutMs?: number
+  /** Bound on waiting for the answer. Default {@link EXTERNAL_OFFER_ANSWER_TIMEOUT_MS}. */
+  answerTimeoutMs?: number
+}
+
+interface ExternalOfferInput {
+  gatherTimeoutMs?: number
+  answerTimeoutMs: number
+}
+
 interface AnswerModeInput {
   offerSdp: string
   dtlsRole?: AcceptOfferOptions['dtlsRole']
@@ -535,6 +558,9 @@ export type AcceptOfferErrorCode =
   | 'data_only'
   | 'rejected'
   | 'gather_timeout'
+  | 'no_session'
+  | 'not_offering'
+  | 'already_applied'
 
 /** Thrown by {@link VoiceAgentSessionHost.acceptOffer}; nothing is left open when it throws. */
 export class AcceptOfferError extends Error {
@@ -930,6 +956,88 @@ export class VoiceAgentSessionHost {
   }
 
   /**
+   * External offer: we offer to a remote peer that answers out of band (for example a business
+   * call over a telephony provider). Same session shape as {@link acceptOffer} (audio only, no
+   * data channels, outbound gate closed), but the transport-ready notification also waits for
+   * {@link setOutboundEnabled}. Gathers ICE fully (bounded) and resolves with the non-trickle
+   * offer SDP. Apply the answer with {@link applyExternalAnswer}; the answer is bounded by
+   * `answerTimeoutMs` (default {@link EXTERNAL_OFFER_ANSWER_TIMEOUT_MS}).
+   *
+   * @throws {AcceptOfferError} `host_closing`, `peer_exists`, `data_only`, `rejected` or
+   *   `gather_timeout`. Anything half-built is closed before it throws.
+   */
+  async createOfferForExternal(peerId: string, opts?: ExternalOfferOptions): Promise<string> {
+    if (this.sessionMode === 'data-only') {
+      throw new AcceptOfferError('data_only', 'createOfferForExternal needs a voice session mode')
+    }
+    return this.enqueuePeerOp(peerId, async () => {
+      if (this.hostClosing) throw new AcceptOfferError('host_closing', 'host is closing')
+      if (this.sessions.has(peerId)) {
+        throw new AcceptOfferError('peer_exists', `peer ${peerId} already has a session`)
+      }
+      let offer: string | undefined
+      try {
+        offer = await this.connectClientInner(peerId, {
+          externalOffer: {
+            gatherTimeoutMs: opts?.gatherTimeoutMs,
+            answerTimeoutMs: opts?.answerTimeoutMs ?? EXTERNAL_OFFER_ANSWER_TIMEOUT_MS,
+          },
+        })
+      } catch (error: unknown) {
+        this.log(
+          `[voice ${peerId}] createOfferForExternal failed: ${error instanceof Error ? error.name : 'Error'}`,
+        )
+        await this.closeClientInner(peerId)
+        throw error
+      }
+      if (offer === undefined) {
+        throw new AcceptOfferError(
+          'rejected',
+          'peer not admitted (host closing, recycle required or session budget full)',
+        )
+      }
+      return offer
+    })
+  }
+
+  /**
+   * Applies the remote answer to an offer made by {@link createOfferForExternal}.
+   *
+   * @throws {AcceptOfferError} `no_session` (unknown peer, or it already closed, for example on
+   *   the answer timeout), `not_offering` (the peer was not created by an external offer) or
+   *   `already_applied`. An SDP error from the peer connection closes the peer and is rethrown.
+   */
+  async applyExternalAnswer(peerId: string, answerSdp: string): Promise<void> {
+    return this.enqueuePeerOp(peerId, async () => {
+      const session = this.sessions.get(peerId)
+      if (!session) throw new AcceptOfferError('no_session', `no session for peer ${peerId}`)
+      if (!session.externalOffer || !session.offerSent) {
+        throw new AcceptOfferError('not_offering', `peer ${peerId} has no external offer pending`)
+      }
+      if (session.remoteDescriptionSet) {
+        throw new AcceptOfferError('already_applied', `peer ${peerId} already has its answer`)
+      }
+      try {
+        await session.pc.setRemoteDescription(
+          new RTCSessionDescription({ type: 'answer', sdp: answerSdp }),
+        )
+      } catch (error: unknown) {
+        this.log(
+          `[voice ${peerId}] applyExternalAnswer failed: ${error instanceof Error ? error.name : 'Error'}`,
+        )
+        await this.closeClientInner(peerId)
+        throw error
+      }
+      session.remoteDescriptionSet = true
+      this.clientMixer?.setListenerReceivesStereo(peerId, opusStereoPreference(answerSdp))
+      this.log(
+        `[voice ${peerId}] external answer applied, connectionState=${session.pc.connectionState}`,
+      )
+      this.noteAnswerApplied(peerId, session)
+    })
+  }
+
+  /**
    * Opens the outbound media gate of an answer-mode peer (for example after the gateway's
    * `accept` returned 200). The agent then starts once the peer is connected, and its first
    * output is paced from the start. `false` keeps a not-yet-opened gate closed; closing an open
@@ -963,6 +1071,8 @@ export class VoiceAgentSessionHost {
       `[voice ${peerId}] outbound gate open droppedTtsBeforeGate=${session.ttsDroppedBeforeGate ?? 0} droppedInboundBeforeGate=${droppedInbound}`,
     )
     if (this.sessions.get(peerId) !== session) return
+    // An external-offer peer held its transport-ready notification for the gate.
+    if (session.externalOffer) this.maybeNotifyPeerLifecycle(peerId, session)
     this.maybeStartAgentWhenTransportReady(peerId, session)
   }
 
@@ -1158,7 +1268,11 @@ export class VoiceAgentSessionHost {
 
   private async connectClientInner(
     peerId: string,
-    opts?: { reoffer?: boolean; answer?: AnswerModeInput },
+    opts?: {
+      reoffer?: boolean
+      answer?: AnswerModeInput
+      externalOffer?: ExternalOfferInput
+    },
   ): Promise<string | undefined> {
     if (this.hostClosing) {
       this.log(`[voice ${peerId}] connect skipped — host is closing`)
@@ -1208,6 +1322,7 @@ export class VoiceAgentSessionHost {
       return await this.connectClientBuildSession(peerId, budgetLease, {
         reoffer: opts?.reoffer,
         answer: opts?.answer,
+        externalOffer: opts?.externalOffer,
         onPeerCreated: (pc) => {
           partial.pc = pc
         },
@@ -1278,16 +1393,21 @@ export class VoiceAgentSessionHost {
       reoffer?: boolean
       /** Answer mode: answer this remote offer instead of offering. */
       answer?: AnswerModeInput
+      /** External offer: offer to a remote peer that answers out of band. */
+      externalOffer?: ExternalOfferInput
       onPeerCreated: (pc: RTCPeerConnection) => void
       onAgentCreated: (agent: VoiceAgent) => void
       onRegistered: (built: { pc: RTCPeerConnection; agent?: VoiceAgent }) => void
     },
   ): Promise<string | undefined> {
-    const answerMode = hooks.answer
+    const answerInput = hooks.answer
+    const externalInput = hooks.externalOffer
+    // Both shapes: no signaling, no data channels, outbound gate closed.
+    const answerMode = answerInput ?? externalInput
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers,
       iceTransportPolicy: resolveIceTransportPolicy(this.options.iceTransportPolicy),
-      ...(answerMode?.dtlsRole ? { dtlsRole: answerMode.dtlsRole } : {}),
+      ...(answerInput?.dtlsRole ? { dtlsRole: answerInput.dtlsRole } : {}),
     })
     hooks.onPeerCreated(pc)
     const dataOnly = this.sessionMode === 'data-only'
@@ -1336,6 +1456,9 @@ export class VoiceAgentSessionHost {
       peerSignalingJoined: !answerMode,
       participantKind: answerMode ? undefined : this.takeJoinedPeerKind(peerId),
       ...(answerMode ? { answerMode: true, outboundGateClosed: true } : {}),
+      ...(externalInput
+        ? { externalOffer: true, answerTimeoutMsOverride: externalInput.answerTimeoutMs }
+        : {}),
       remoteDescriptionSet: false,
       offerSent: false,
       pendingAnswer: null,
@@ -1445,8 +1568,11 @@ export class VoiceAgentSessionHost {
       }
     }
 
-    if (answerMode) {
-      return this.completeAnswer(peerId, session, answerMode)
+    if (externalInput) {
+      return this.completeExternalOffer(peerId, session, externalInput)
+    }
+    if (answerInput) {
+      return this.completeAnswer(peerId, session, answerInput)
     }
     if (!controlChannel) throw new Error('control channel missing in offer mode')
 
@@ -1634,6 +1760,48 @@ export class VoiceAgentSessionHost {
   }
 
   /**
+   * External offer: create the offer, gather fully (bounded) and return the offer SDP. The answer
+   * timer starts now; the answer arrives through {@link applyExternalAnswer}.
+   */
+  private async completeExternalOffer(
+    peerId: string,
+    session: ClientSession,
+    input: ExternalOfferInput,
+  ): Promise<string> {
+    const { pc } = session
+    await pc.setLocalDescription(await pc.createOffer())
+    const timeoutMs = input.gatherTimeoutMs ?? ACCEPT_OFFER_GATHER_TIMEOUT_MS
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const startedAt = Date.now()
+    try {
+      await Promise.race([
+        pc.gatheringComplete(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new AcceptOfferError(
+                  'gather_timeout',
+                  `ICE gathering did not complete within ${timeoutMs}ms`,
+                ),
+              ),
+            timeoutMs,
+          )
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    const sdp = pc.localDescription?.sdp ?? ''
+    session.offerSent = true
+    this.armAnswerTimer(peerId, session)
+    this.log(
+      `[voice ${peerId}] external offer ready sdp_len=${sdp.length} gatherMs=${Date.now() - startedAt} (audio only, outbound gate closed)`,
+    )
+    return sdp
+  }
+
+  /**
    * Idempotent readiness transitions: transport-ready (PC + control open), then
    * connected (voice: `agentStarted`; data-only: transport-ready alone).
    * Safe to call from PC state changes, control `onopen`, and agent start completion.
@@ -1642,6 +1810,8 @@ export class VoiceAgentSessionHost {
     if (session.pc.connectionState !== 'connected') return
     // Answer mode has no control channel: the transport is ready on `connected`.
     if (session.controlChannel && session.controlChannel.readyState !== 'open') return
+    // External offer: the call is not live until the embedder opens the outbound gate.
+    if (session.externalOffer && session.outboundGateClosed) return
 
     const ctx = this.createSessionContext(
       peerId,
@@ -2271,7 +2441,7 @@ export class VoiceAgentSessionHost {
       clearTimeout(session.answerTimer)
       session.answerTimer = undefined
     }
-    const timeoutMs = this.answerTimeoutMs
+    const timeoutMs = session.answerTimeoutMsOverride ?? this.answerTimeoutMs
     if (!(timeoutMs > 0) || session.remoteDescriptionSet) return
     session.answerTimer = setTimeout(() => {
       session.answerTimer = undefined

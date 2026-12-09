@@ -31,6 +31,7 @@ import {
   AcceptOfferError,
   VoiceAgentSessionHost,
   type AcceptOfferOptions,
+  type ExternalOfferOptions,
   type TtsSourceLostFields,
   type VoiceAgentSessionHostOptions,
 } from './voice-agent-session-host.js'
@@ -650,6 +651,34 @@ export class SessionPod {
     const slot = this.slots.get(sessionId)
     if (!slot) throw new AcceptOfferError('rejected', `no session slot ${sessionId}`)
     return slot.host.acceptOffer(peerId, offerSdp, opts)
+  }
+
+  /**
+   * External offer on a prepared session slot: offers to a remote peer that answers out of band
+   * (see {@link VoiceAgentSessionHost.createOfferForExternal}). Prepare the slot first with
+   * {@link ensureSession}.
+   *
+   * @throws {AcceptOfferError} `rejected` when the slot does not exist, plus the host's codes.
+   */
+  async createOfferForExternal(
+    sessionId: string,
+    peerId: string,
+    opts?: ExternalOfferOptions,
+  ): Promise<string> {
+    const slot = this.slots.get(sessionId)
+    if (!slot) throw new AcceptOfferError('rejected', `no session slot ${sessionId}`)
+    return slot.host.createOfferForExternal(peerId, opts)
+  }
+
+  /**
+   * Applies the remote answer to an external offer; see {@link VoiceAgentSessionHost.applyExternalAnswer}.
+   *
+   * @throws {AcceptOfferError} `no_session` when the slot does not exist, plus the host's codes.
+   */
+  async applyExternalAnswer(sessionId: string, peerId: string, answerSdp: string): Promise<void> {
+    const slot = this.slots.get(sessionId)
+    if (!slot) throw new AcceptOfferError('no_session', `no session slot ${sessionId}`)
+    return slot.host.applyExternalAnswer(peerId, answerSdp)
   }
 
   /** Opens (or keeps closed) an answer-mode peer's outbound media gate; see {@link VoiceAgentSessionHost.setOutboundEnabled}. */

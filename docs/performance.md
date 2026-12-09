@@ -151,7 +151,7 @@ These are micro benchmarks of the code that runs for every audio frame. They run
 | --------------- | ------------------------------------------------------- | ----------------: |
 | `inbound_frame` | One `process_inbound_pcm` call, silent frame            |           4.03 µs |
 | `inbound_frame` | One `process_inbound_pcm` call, voiced frame            |           4.04 µs |
-| `inbound_frame` | Allocations per voiced frame                            |              7.06 |
+| `inbound_frame` | Allocations per voiced frame                            |             8.872 |
 | `resample`      | 10 s of 22,050 Hz mono to 48 kHz stereo, one-shot       |           1.05 ms |
 | `resample`      | Same audio, streaming in 0.5 s pushes                   |           0.89 ms |
 | `resample`      | Peak heap, one-shot / streaming                         | 4.28 MB / 0.14 MB |
@@ -161,6 +161,8 @@ These are micro benchmarks of the code that runs for every audio frame. They run
 | `idle_agents`   | CPU time per second per agent, 100 idle agents          |          129.5 µs |
 
 A 20 ms frame arrives 50 times per second, so Opus encoding of one session's outbound audio takes 111.6 µs per 20 ms, or **0.56% of one core per session**. Draining TTS audio adds about 0.11% (21.7 µs per 20 ms frame), and an idle agent costs about 0.013% of a core. The `idle_agents` probe varied by 9.7% across its 7 runs, the others by 1% or less.
+
+The allocation probe paces frames at 20 ms on a paused tokio clock, so the STT actor's timers fire at audio rate. Values before this change (7.06) came from frames fed back to back and are not comparable.
 
 | Bench           | Kind      | What it measures                                                                                                                                                     |
 | --------------- | --------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

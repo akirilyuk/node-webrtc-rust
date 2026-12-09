@@ -123,21 +123,33 @@ pub const ALLOC_WARMUP_FRAMES: usize = 50;
 pub const ALLOC_MEASURED_FRAMES: usize = 500;
 
 /// Allocations per `process_inbound_pcm` call over 500 voiced frames after 50 warm-up frames.
-/// Runs on its own `current_thread` runtime so the thread-local counter sees all agent work.
+///
+/// Runs on its own `current_thread` runtime so the thread-local counter sees all agent work,
+/// including the STT actor and the event tasks spawned on that runtime. The runtime clock is
+/// paused and every frame is followed by a 20 ms `sleep`, which tokio auto-advances only once
+/// every task on the runtime is idle. Frames are paced at audio rate on a virtual clock: how
+/// often the actor's timers fire (poll, deadlines, delayed results) depends on the frame count,
+/// not on how fast the host runs the loop. On the wall clock, frames run faster than 1 ms apart
+/// and the timer-driven work fired a different number of times per run (3517-3525 allocations
+/// on an idle host, 3553 once each frame took 1 ms or more).
 pub fn measure_inbound_allocs_per_frame() -> f64 {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
+        .start_paused(true)
         .build()
         .unwrap();
     rt.block_on(async {
         let agent = started_agent(inbound_config()).await;
         let frame = tone_frame();
+        let pace = std::time::Duration::from_millis(20);
         for _ in 0..ALLOC_WARMUP_FRAMES {
             agent.process_inbound_pcm(frame.clone(), 20).await.unwrap();
+            tokio::time::sleep(pace).await;
         }
         let before = allocs_now();
         for _ in 0..ALLOC_MEASURED_FRAMES {
             agent.process_inbound_pcm(frame.clone(), 20).await.unwrap();
+            tokio::time::sleep(pace).await;
         }
         let after = allocs_now();
         agent.stop().await.unwrap();

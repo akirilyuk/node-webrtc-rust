@@ -4,7 +4,7 @@
 //!
 //! Emits criterion benches `inbound_frame_silence_ns` and `inbound_frame_voiced_ns`, and one
 //! `perf_probe` line with `inbound_frame_allocs` (allocations per voiced frame, thread-local
-//! counting allocator, current-thread runtime; deterministic).
+//! counting allocator, current-thread runtime, paused clock, frames paced 20 ms; deterministic).
 
 #[path = "support/probe.rs"]
 mod probe;

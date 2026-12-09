@@ -1494,6 +1494,62 @@ async fn final_waiting_for_verdict_does_not_stall_frames() {
     rig.agent.stop().await.unwrap();
 }
 
+/// Three callers in one session each run their own gate (runner multi-client, staging run
+/// 48198252695): all three finals arrive while their checks are still pending, in `Drop` mode
+/// (the runner's `auto`). Every agent still emits its final, with `unknown`, once its own
+/// `verifyTimeoutMs` passes; one agent's timeout never swallows another's final.
+#[tokio::test(start_paused = true)]
+async fn three_agents_each_emit_their_final_after_a_verify_timeout() {
+    let mut rigs = Vec::new();
+    for _ in 0..3 {
+        let mut cfg = agent_config(gate_cfg(SpeakerMismatchAction::Drop));
+        cfg.tts = None;
+        let mut rig = rig_with(cfg).await;
+        rig.enroll().await;
+        *rig.default.lock().unwrap() = Behavior::Pending;
+        rig.script.lock().unwrap().final_on_finalize = Some("final before verdict".into());
+        rigs.push(rig);
+    }
+    let before: Vec<usize> = rigs.iter().map(|r| r.finals().len()).collect();
+    let loud = loud_stereo_frame();
+    let silent = silent_stereo_frame();
+    // Interleave the three callers frame by frame: they talk at the same moment.
+    for i in 0..45 {
+        let frame = if i < 15 { &loud } else { &silent };
+        for rig in &rigs {
+            rig.agent
+                .process_inbound_pcm(Bytes::from(frame.clone()), 20)
+                .await
+                .unwrap();
+        }
+    }
+    for rig in &rigs {
+        assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    }
+    for (n, rig) in rigs.iter_mut().enumerate() {
+        rig.drain();
+        assert_eq!(
+            rig.finals().len(),
+            before[n] + 1,
+            "agent {n} emitted no final"
+        );
+        assert_eq!(
+            rig.finals().last().unwrap().speaker.as_deref(),
+            Some("unknown"),
+            "agent {n}"
+        );
+        assert!(
+            !rig.log
+                .iter()
+                .any(|e| e.kind == SpeechEventKind::UserSpeechIgnored),
+            "agent {n}: an unknown verdict is never dropped"
+        );
+    }
+    for rig in rigs {
+        rig.agent.stop().await.unwrap();
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn embeddings_are_never_logged() {
     let mut rig = rig_with(agent_config(gate_cfg(SpeakerMismatchAction::Flag))).await;

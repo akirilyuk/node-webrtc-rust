@@ -837,7 +837,7 @@ async function runSplitProcess(): Promise<SessionRoundResult[]> {
   console.log('')
 
   const signalingServer = new SignalingServer({ port: 0 })
-  await signalingServer.listen(0)
+  await signalingServer.listen(0, '127.0.0.1')
   const wsUrl = `ws://127.0.0.1:${signalingServer.port}`
 
   const echoWire = wireEchoServerChild({
@@ -996,7 +996,7 @@ async function runSingleProcess(): Promise<SessionRoundResult[]> {
   console.log('')
 
   const signalingServer = new SignalingServer({ port: 0 })
-  await signalingServer.listen(0)
+  await signalingServer.listen(0, '127.0.0.1')
   const wsUrl = `ws://127.0.0.1:${signalingServer.port}`
 
   const sessions = await Promise.all(

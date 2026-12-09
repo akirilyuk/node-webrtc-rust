@@ -80,7 +80,7 @@ export async function createBidirectionalLoopback(): Promise<{
   cleanup: () => Promise<void>
 }> {
   const server = new SignalingServer({ port: 0 })
-  await server.listen(0)
+  await server.listen(0, '127.0.0.1')
 
   // Both peers run in this process; host candidates are enough, and an external STUN host makes
   // ICE gathering wait on DNS (CI run 37816046524).
@@ -94,12 +94,12 @@ export async function createBidirectionalLoopback(): Promise<{
   await userPc.addTrack(userOut)
 
   const sigAgent = new SignalingClient({
-    url: `ws://localhost:${server.port}`,
+    url: `ws://127.0.0.1:${server.port}`,
     room: 'voice-demo',
     peerId: 'agent',
   })
   const sigUser = new SignalingClient({
-    url: `ws://localhost:${server.port}`,
+    url: `ws://127.0.0.1:${server.port}`,
     room: 'voice-demo',
     peerId: 'user',
   })

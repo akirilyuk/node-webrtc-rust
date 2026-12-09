@@ -15,6 +15,7 @@ import { SignalingServer } from '@node-webrtc-rust/signaling'
 import { readInboundAudioStats } from '../src/inbound-audio-stats.js'
 import { PCM_FRAME_DURATION_MS, PCM_FULL_FRAME_BYTES } from '../src/pcm.js'
 import { SessionPod } from '../src/session-pod.js'
+import { AcceptOfferError } from '../src/voice-agent-session-host.js'
 import type { PeerDisconnectReason } from '../src/voice-session-handler.js'
 import { VoiceSessionBudget, resetProcessVoiceSessionBudget } from '../src/voice-session-budget.js'
 import { defaultIceConfig } from './mix-three-client-helpers.js'
@@ -200,5 +201,45 @@ describe.skipIf(typeof RTCPeerConnection !== 'function')('session host external 
     } finally {
       await answerer.pc.close()
     }
+  }, 30_000)
+
+  it('an answer for a peer created by acceptOffer throws not_offering', async () => {
+    const sessionId = 'session-ext-notoffer'
+    await pod.ensureSession(sessionId)
+    const offerer = new RTCPeerConnection(defaultIceConfig)
+    await offerer.addTrack(new LocalAudioTrack('notoffer-mic', 'notoffer'))
+    try {
+      await offerer.setLocalDescription(await offerer.createOffer())
+      await offerer.gatheringComplete()
+      const offererSdp = offerer.localDescription!.sdp
+      await pod.acceptOffer(sessionId, 'inbound-1', offererSdp)
+      await expect(
+        pod.applyExternalAnswer(sessionId, 'inbound-1', offererSdp),
+      ).rejects.toMatchObject({ name: 'AcceptOfferError', code: 'not_offering' })
+      await pod.hangup(sessionId, 'inbound-1')
+    } finally {
+      await offerer.close()
+    }
+  }, 30_000)
+
+  it('an unparsable answer closes the peer, rethrows and frees the slot', async () => {
+    const sessionId = 'session-ext-badsdp'
+    const peerId = 'ext-bad-sdp'
+    await pod.ensureSession(sessionId)
+    const before = budget.snapshot().active
+    await pod.createOfferForExternal(sessionId, peerId)
+    const error = await pod.applyExternalAnswer(sessionId, peerId, 'v=0\r\n').then(
+      () => undefined,
+      (e: unknown) => e,
+    )
+    expect(error).toBeDefined()
+    expect(error).not.toBeInstanceOf(AcceptOfferError)
+    await waitFor(() => lost.some((d) => d.peerId === peerId), 5_000, 'signaling lost')
+    await sleep(300)
+    expect(lost.filter((d) => d.peerId === peerId)).toHaveLength(1)
+    await waitFor(() => budget.snapshot().active === before, 5_000, 'budget lease released')
+    await expect(pod.applyExternalAnswer(sessionId, peerId, 'v=0')).rejects.toMatchObject({
+      code: 'no_session',
+    })
   }, 30_000)
 })

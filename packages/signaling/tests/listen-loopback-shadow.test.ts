@@ -150,8 +150,33 @@ function* sourceFiles(dir: string): Generator<string> {
   }
 }
 
+/**
+ * True when a source line starts a server on an ephemeral port without naming a host, so it binds
+ * the wildcard address: `listen(0)`, `listen(0, callback)`, `listen({ port: 0 })` or
+ * `new WebSocketServer({ port: 0 })` with no `host`.
+ */
+export function isWildcardEphemeralListen(line: string): boolean {
+  if (/\.listen\(\s*0\s*(\)|,(?!\s*['"`]))/.test(line)) return true
+  const hasHost = /\bhost\b/.test(line)
+  if (!hasHost && /\.listen\(\s*\{[^}]*\bport:\s*0\b/.test(line)) return true
+  if (!hasHost && /new\s+WebSocketServer\(\s*\{[^}]*\bport:\s*0\b/.test(line)) return true
+  return false
+}
+
 describe('loopback harness servers bind 127.0.0.1 (source guard)', () => {
-  test('no example or package source calls listen(0) without a host', () => {
+  test.each([
+    ['server.listen(0)', true],
+    ['httpServer.listen(0, () => r())', true],
+    ['srv.listen({ port: 0 })', true],
+    ['new WebSocketServer({ port: 0 })', true],
+    ["server.listen(0, '127.0.0.1')", false],
+    ["srv.listen({ port: 0, host: '127.0.0.1' })", false],
+    ['server.listen(PORT)', false],
+  ])('isWildcardEphemeralListen flags every wildcard ephemeral form: %s → %s', (line, expected) => {
+    expect(isWildcardEphemeralListen(line)).toBe(expected)
+  })
+
+  test('no example or package source starts a wildcard ephemeral listener', () => {
     const offenders: string[] = []
     for (const root of SCAN_ROOTS) {
       for (const file of sourceFiles(join(REPO_ROOT, root))) {
@@ -160,7 +185,7 @@ describe('loopback harness servers bind 127.0.0.1 (source guard)', () => {
         readFileSync(file, 'utf8')
           .split('\n')
           .forEach((line, index) => {
-            if (/\.listen\(\s*0\s*\)/.test(line))
+            if (isWildcardEphemeralListen(line))
               offenders.push(`${rel}:${index + 1}: ${line.trim()}`)
           })
       }

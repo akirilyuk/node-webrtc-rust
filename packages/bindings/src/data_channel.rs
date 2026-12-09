@@ -78,6 +78,9 @@ impl MessageDeliveryGate {
 const CLOSE_AFTER_SENDS_BOUND: Duration = Duration::from_secs(5);
 /// How often `close()` re-reads the send buffer while it waits for it to drain.
 const CLOSE_DRAIN_POLL: Duration = Duration::from_millis(5);
+/// How often a pending send or close re-reads whether the channel is still open. The bindings own
+/// the channel's only `on_close` handler (it forwards to JS), so the state is polled instead.
+const OPEN_STATE_POLL: Duration = Duration::from_millis(5);
 
 enum SendPayload {
     Text(String),
@@ -115,9 +118,26 @@ impl SendQueue {
             while let Some(op) = rx.recv().await {
                 match op {
                     SendOp::Send { payload, done } => {
-                        let result = match payload {
-                            SendPayload::Text(text) => inner.send_text(&text).await,
-                            SendPayload::Binary(bytes) => inner.send_binary(bytes).await,
+                        let send = async {
+                            match payload {
+                                SendPayload::Text(text) => inner.send_text(&text).await,
+                                SendPayload::Binary(bytes) => inner.send_binary(bytes).await,
+                            }
+                        };
+                        let result = match inner.ready_state() {
+                            // A native send on a dead association never returns: race it against
+                            // the channel leaving open, and reject it then.
+                            DataChannelState::Open => tokio::select! {
+                                result = send => result,
+                                () = wait_until_not_open(&inner) => Err(closed_for_send(inner.label())),
+                            },
+                            // Core rejects a send on a channel that is not open yet.
+                            DataChannelState::Connecting => send.await,
+                            // Every send queued behind a close is rejected without touching the
+                            // native channel, so the queue drains at once.
+                            DataChannelState::Closing | DataChannelState::Closed => {
+                                Err(closed_for_send(inner.label()))
+                            }
                         };
                         worker_pending.fetch_sub(1, Ordering::SeqCst);
                         let _ = done.send(result);
@@ -158,6 +178,13 @@ impl SendQueue {
         let (reached, rx) = oneshot::channel();
         let _ = self.tx.send(SendOp::Barrier { reached });
         rx
+    }
+}
+
+/// Resolves once the channel is no longer open (closing, closed, or its transport died).
+async fn wait_until_not_open(inner: &DataChannel) {
+    while inner.ready_state() == DataChannelState::Open {
+        tokio::time::sleep(OPEN_STATE_POLL).await;
     }
 }
 
@@ -280,9 +307,24 @@ impl JsRTCDataChannel {
                 let started = Instant::now();
                 // Closing resets the SCTP stream, which drops data the peer has not acknowledged,
                 // so the close also waits for the send buffer to drain. One bound covers both.
+                // Last buffered amount the drain read, for the timeout notice. The notice never
+                // reads it again: on a dead transport that read can block.
+                let last_buffered = AtomicU64::new(0);
                 let drained = tokio::time::timeout(CLOSE_AFTER_SENDS_BOUND, async {
-                    let _ = barrier.await;
-                    while inner.buffered_amount().await > 0 {
+                    // A channel that is no longer open cannot deliver anything: stop waiting.
+                    // This is not a timeout, so no notice.
+                    tokio::select! {
+                        _ = barrier => {}
+                        () = wait_until_not_open(&inner) => return,
+                    }
+                    // Only an open channel can still deliver its buffer. A channel the peer or
+                    // the peer connection already closed goes straight to the core close.
+                    while inner.ready_state() == DataChannelState::Open {
+                        let buffered = inner.buffered_amount().await;
+                        last_buffered.store(buffered as u64, Ordering::SeqCst);
+                        if buffered == 0 {
+                            break;
+                        }
                         tokio::time::sleep(CLOSE_DRAIN_POLL).await;
                     }
                 })
@@ -295,7 +337,7 @@ impl JsRTCDataChannel {
                         "data channel {}: close proceeding before {} earlier sends finished, {} bytes buffered (waitedMs={})",
                         inner.label(),
                         pending.load(Ordering::SeqCst),
-                        inner.buffered_amount().await,
+                        last_buffered.load(Ordering::SeqCst),
                         started.elapsed().as_millis()
                     );
                     eprintln!("{notice}");

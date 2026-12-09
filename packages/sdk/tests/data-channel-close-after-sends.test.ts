@@ -24,6 +24,8 @@ const ROUNDS = Number(process.env.DC_CLOSE_AFTER_SENDS_ROUNDS ?? 3)
 const ORDERED_SENDS = 2000
 /** Far below the 5 s close bound: a close with nothing pending does not wait for it. */
 const IDLE_CLOSE_MAX_MS = 1000
+/** Sends pending on a channel the remote closed settle within this of the channel leaving open. */
+const SENDS_SETTLE_MAX_MS = 1000
 
 function nativeOf(channel: RTCDataChannel): NativeDataChannel {
   const native = (channel as unknown as { native: NativeDataChannel | null }).native
@@ -62,12 +64,15 @@ describe('RTCDataChannel sends before close', () => {
     const room = `${name}-${Date.now()}-${Math.random().toString(36).slice(2)}`
     const sig1 = new SignalingClient({ url: `ws://127.0.0.1:${server.port}`, room, peerId: 'pc1' })
     const sig2 = new SignalingClient({ url: `ws://127.0.0.1:${server.port}`, room, peerId: 'pc2' })
-    const dispose = (): void => {
-      pc1.close()
-      pc2.close()
-      sig1.disconnect()
-      sig2.disconnect()
-    }
+    const dispose = Object.assign(
+      (): void => {
+        pc1.close()
+        pc2.close()
+        sig1.disconnect()
+        sig2.disconnect()
+      },
+      { remotePc: pc2 },
+    )
     try {
       const dc1 = pc1.createDataChannel(name)
       autoNegotiate({ pc: pc1, signaling: sig1, polite: false })
@@ -153,6 +158,47 @@ describe('RTCDataChannel sends before close', () => {
       const closing = sender.close()
       await expect(sender.send('late')).rejects.toThrow(/is closed/)
       await closing
+    } finally {
+      dispose()
+    }
+  })
+
+  test('close() on a channel the remote already closed is not delayed', async () => {
+    const { dc1, dispose } = await openPair('remote-closed')
+    try {
+      const sender = nativeOf(dc1)
+      // Large sends so bytes may still sit in the send buffer when the remote goes away.
+      const chunk = Buffer.alloc(16 * 1024, 7)
+      const sends = Array.from({ length: 64 }, () => sender.send(chunk))
+      // Attach handlers now: sends rejected when the channel leaves open must not go unhandled.
+      const settled = Promise.allSettled(sends)
+      const remotePc = (dispose as unknown as { remotePc?: RTCPeerConnection }).remotePc
+      if (!remotePc) throw new Error('remote pc not exposed')
+      remotePc.close()
+      const leftOpenBy = Date.now() + 10_000
+      while (sender.readyState === 'open') {
+        if (Date.now() > leftOpenBy) throw new Error('local channel stayed open after remote close')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      const leftOpenAt = Date.now()
+      const started = Date.now()
+      await sender.close().catch(() => undefined)
+      expect(Date.now() - started).toBeLessThan(IDLE_CLOSE_MAX_MS)
+
+      // Every send settles soon after the channel left open: resolved, or rejected as closed.
+      const outcome = await Promise.race([
+        settled,
+        new Promise<'pending'>((resolve) =>
+          setTimeout(
+            () => resolve('pending'),
+            Math.max(0, leftOpenAt + SENDS_SETTLE_MAX_MS - Date.now()),
+          ),
+        ),
+      ])
+      expect(outcome).not.toBe('pending')
+      for (const result of outcome as PromiseSettledResult<void>[]) {
+        if (result.status === 'rejected') expect(String(result.reason)).toMatch(/is closed/)
+      }
     } finally {
       dispose()
     }

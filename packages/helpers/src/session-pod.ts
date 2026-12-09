@@ -17,6 +17,7 @@ import type {
   ClientMixGraph,
   ClientMixStatus,
   ClientMixerWarn,
+  TtsSourceOptions,
 } from './client-audio-mixer.js'
 import { PCM_FULL_FRAME_BYTES } from './pcm.js'
 
@@ -27,7 +28,10 @@ import {
 } from './voice-session-budget.js'
 import {
   VOICE_AGENT_SERVER_PEER_ID,
+  AcceptOfferError,
   VoiceAgentSessionHost,
+  type AcceptOfferOptions,
+  type ExternalOfferOptions,
   type TtsSourceLostFields,
   type VoiceAgentSessionHostOptions,
 } from './voice-agent-session-host.js'
@@ -68,6 +72,8 @@ export interface SessionPodOptions {
    */
   iceServers: IceServersOption
   voiceConfig: VoiceAgentConfig
+  /** Per-peer voice config; see {@link VoiceAgentSessionHostOptions.voiceConfigForPeer}. */
+  voiceConfigForPeer?: VoiceAgentSessionHostOptions['voiceConfigForPeer']
   /** When true (default), tear down the session slot once the last client disconnects. */
   teardownIdleSessions?: boolean
   /**
@@ -418,6 +424,7 @@ export class SessionPod {
     const clientMixGraph = this.resolveClientMixGraph()
     const host = new VoiceAgentSessionHost(signaling, iceServers, {
       voiceConfig: this.options.voiceConfig,
+      voiceConfigForPeer: this.options.voiceConfigForPeer,
       sessionMode: this.options.sessionMode,
       sessionBudget: this.sessionBudget,
       voiceHandler,
@@ -629,6 +636,73 @@ export class SessionPod {
   }
 
   /**
+   * Answer mode on a prepared session slot: answers a remote SDP offer for `peerId` with no
+   * signaling and no data channels (see {@link VoiceAgentSessionHost.acceptOffer}). Prepare the
+   * slot first with {@link ensureSession}.
+   *
+   * @throws {AcceptOfferError} `rejected` when the slot does not exist, plus the host's codes.
+   */
+  async acceptOffer(
+    sessionId: string,
+    peerId: string,
+    offerSdp: string,
+    opts?: AcceptOfferOptions,
+  ): Promise<string> {
+    const slot = this.slots.get(sessionId)
+    if (!slot) throw new AcceptOfferError('rejected', `no session slot ${sessionId}`)
+    return slot.host.acceptOffer(peerId, offerSdp, opts)
+  }
+
+  /**
+   * External offer on a prepared session slot: offers to a remote peer that answers out of band
+   * (see {@link VoiceAgentSessionHost.createOfferForExternal}). Prepare the slot first with
+   * {@link ensureSession}.
+   *
+   * @throws {AcceptOfferError} `rejected` when the slot does not exist, plus the host's codes.
+   */
+  async createOfferForExternal(
+    sessionId: string,
+    peerId: string,
+    opts?: ExternalOfferOptions,
+  ): Promise<string> {
+    const slot = this.slots.get(sessionId)
+    if (!slot) throw new AcceptOfferError('rejected', `no session slot ${sessionId}`)
+    return slot.host.createOfferForExternal(peerId, opts)
+  }
+
+  /**
+   * Applies the remote answer to an external offer; see {@link VoiceAgentSessionHost.applyExternalAnswer}.
+   *
+   * @throws {AcceptOfferError} `no_session` when the slot does not exist, plus the host's codes.
+   */
+  async applyExternalAnswer(sessionId: string, peerId: string, answerSdp: string): Promise<void> {
+    const slot = this.slots.get(sessionId)
+    if (!slot) throw new AcceptOfferError('no_session', `no session slot ${sessionId}`)
+    return slot.host.applyExternalAnswer(peerId, answerSdp)
+  }
+
+  /** Opens (or keeps closed) an answer-mode peer's outbound media gate; see {@link VoiceAgentSessionHost.setOutboundEnabled}. */
+  setOutboundEnabled(sessionId: string, peerId: string, enabled: boolean): boolean {
+    const slot = this.slots.get(sessionId)
+    if (!slot) return false
+    return slot.host.setOutboundEnabled(peerId, enabled)
+  }
+
+  /**
+   * Ends a peer because the remote side hung up (reason `hangup`). Tears down the room when
+   * this was the last peer, like {@link disconnectPeer}.
+   */
+  async hangup(sessionId: string, peerId: string, endReason?: string): Promise<void> {
+    const slot = this.slots.get(sessionId)
+    if (!slot) return
+
+    await slot.host.hangup(peerId)
+    if (slot.host.activeClientCount === 0) {
+      this.scheduleIdleTeardown(sessionId, endReason)
+    }
+  }
+
+  /**
    * Disconnect one browser peer. Tears down the room when this was the last peer.
    * Awaits host peer cleanup (native close) before checking idle teardown.
    */
@@ -686,10 +760,10 @@ export class SessionPod {
    * (`null` = nobody). Throws for an unknown session, or `TTS_BROADCAST_REQUIRES_OPTION` without
    * `ttsBroadcast`.
    */
-  setTtsSource(sessionId: string, clientId: string | null): number {
+  setTtsSource(sessionId: string, clientId: string | null, options?: TtsSourceOptions): number {
     const slot = this.slots.get(sessionId)
     if (!slot) throw new Error(`SessionPod.setTtsSource: unknown session ${sessionId}`)
-    return slot.host.setTtsSource(clientId)
+    return slot.host.setTtsSource(clientId, options)
   }
 
   /** Per-listener mute via the shared pod mix graph. */

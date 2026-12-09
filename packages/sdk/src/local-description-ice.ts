@@ -8,6 +8,24 @@ import {
 import type { RTCSessionDescription } from './RTCSessionDescription'
 import type { RTCOfferOptions } from './types'
 
+/**
+ * The local **answer** has no `a=ice-ufrag` / `a=ice-pwd` after gathering. An answerer cannot
+ * restart ICE (only the offerer can), so there is no retry: the caller must reject the call or
+ * ask the remote for a new offer.
+ */
+export class AnswerIceCredentialsMissingError extends Error {
+  readonly code = 'ERR_ANSWER_ICE_CREDENTIALS_MISSING' as const
+  readonly sdpLen: number
+
+  constructor(meta: SdpIceMeta) {
+    super(
+      `local answer SDP missing ICE credentials after gathering (sdp_len=${meta.sdpLen}); an answerer cannot restart ICE`,
+    )
+    this.name = 'AnswerIceCredentialsMissingError'
+    this.sdpLen = meta.sdpLen
+  }
+}
+
 /** Max ICE-restart retries after gather when local SDP lacks credentials. */
 export const LOCAL_DESCRIPTION_ICE_MAX_RETRIES = 2
 
@@ -28,7 +46,8 @@ export type LocalDescriptionIceRetryOptions = {
 
 /**
  * Ensures {@link getLocalDescription} includes `a=ice-ufrag` and `a=ice-pwd`.
- * Retries with ICE restart when credentials are missing after gathering.
+ * Retries an **offer** with ICE restart when credentials are missing after gathering. A local
+ * **answer** without credentials throws {@link AnswerIceCredentialsMissingError} at once.
  */
 export async function ensureLocalDescriptionHasIceCredentials(
   deps: LocalDescriptionIceRetryDeps,
@@ -48,6 +67,10 @@ export async function ensureLocalDescriptionHasIceCredentials(
       return
     }
 
+    if (kind === 'answer') {
+      throw new AnswerIceCredentialsMissingError(meta)
+    }
+
     if (attempt >= maxRetries) {
       assertSdpHasIceCredentials(local?.sdp, kind as SdpIceKind)
       return
@@ -55,14 +78,8 @@ export async function ensureLocalDescriptionHasIceCredentials(
 
     options?.onRetry?.(attempt + 1, meta)
 
-    if (kind === 'offer') {
-      const offer = await deps.createOffer({ iceRestart: true })
-      await deps.setLocalDescription(offer)
-    } else {
-      await deps.restartIce()
-      const answer = await deps.createAnswer()
-      await deps.setLocalDescription(answer)
-    }
+    const offer = await deps.createOffer({ iceRestart: true })
+    await deps.setLocalDescription(offer)
     await deps.gatherAndRefreshLocalDescription()
   }
 }

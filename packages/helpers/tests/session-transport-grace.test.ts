@@ -579,6 +579,32 @@ describe('transport disconnect grace', () => {
       expect(host.sessions.has('client-1')).toBe(false)
     })
 
+    it('answer-mode peer: transport loss never re-offers and closes after grace', async () => {
+      vi.useFakeTimers()
+      const logs: string[] = []
+      const host = createHost({ logs })
+      const connect = vi.spyOn(host, 'connectClientInner').mockResolvedValue(undefined)
+      const session = {
+        ...createFakeSession(),
+        controlChannel: undefined,
+        peerSignalingJoined: false,
+        answerMode: true,
+        outboundGateClosed: true,
+      }
+      host.sessions.set('client-1', session as unknown as FakeSession)
+      host.scheduleTransportDisconnect('client-1', session as unknown as FakeSession)
+
+      await vi.advanceTimersByTimeAsync(3_000)
+      expect(connect).not.toHaveBeenCalled()
+      expect(session.pc.close).not.toHaveBeenCalled()
+      expect(logs.some((l) => l.includes('answer-mode peer is never re-offered'))).toBe(true)
+
+      await vi.advanceTimersByTimeAsync(7_001)
+      expect(connect).not.toHaveBeenCalled()
+      expect(session.pc.close).toHaveBeenCalledTimes(1)
+      expect(host.sessions.has('client-1')).toBe(false)
+    })
+
     it('one-way loss the client has not noticed: the server re-offers before the window ends', async () => {
       vi.useFakeTimers()
       const pod = new SessionPod({} as never, {

@@ -230,6 +230,10 @@ run_rust_ignored() {
     "bindings transcribe_pcm tests (incl. sherpa cuts)" -- \
     cargo test -p node-webrtc-rust-bindings --lib speech::transcribe::tests -- \
       --nocapture --test-threads=1
+  # dtlsRole parsing at the NAPI boundary: unknown values are InvalidArg, never a silent `auto`.
+  bash "$CI_STEP" --timeout "$DEFAULT_SHERPA_RUST_IGNORED_TIMEOUT_SEC" \
+    "bindings dtls_role tests" -- \
+    cargo test -p node-webrtc-rust-bindings --lib config::dtls_role_tests -- --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_SHERPA_RUST_IGNORED_TIMEOUT_SEC" \
     "sherpa rust stt_concurrent_equals_serial_test --ignored" -- \
     cargo test -p node-webrtc-rust-vendor-sherpa-onnx --test stt_concurrent_equals_serial_test -- \
@@ -293,16 +297,20 @@ run_one_roundtrip() {
   local script="$1" idx="$2" total="$3"
   local step_timeout
   step_timeout="$(sherpa_roundtrip_timeout_sec "$script")"
+  # Headroom wait runs outside the step cap: a starved host is INCONCLUSIVE (75), not a 124 timeout.
+  if [[ -f "$ROOT/scripts/ci/host-load-guard.sh" ]]; then
+    bash "$ROOT/scripts/ci/host-load-guard.sh" wait "$script" || return $?
+  fi
   local cmd=(bash "$ROOT/scripts/ci/run-sherpa-roundtrip-e2e.sh" "$script")
   if [[ -n "${SHERPA_E2E_DRY_COMMAND:-}" ]]; then
     cmd=(bash -c "$SHERPA_E2E_DRY_COMMAND" sherpa-e2e-dry "$script")
   fi
-  SHERPA_ROUNDTRIP_STEP_TIMEOUT_SEC="$step_timeout" CI_STEP_INDEX=$idx CI_STEP_TOTAL=$total \
+  HOST_LOAD_WAIT_DONE=1 SHERPA_ROUNDTRIP_STEP_TIMEOUT_SEC="$step_timeout" CI_STEP_INDEX=$idx CI_STEP_TOTAL=$total \
     bash "$CI_STEP" --timeout "$step_timeout" \
       "sherpa e2e $script" -- "${cmd[@]}" || return $?
   # Barge-in also runs with the opt-in adaptive VAD (same assertions, same step budget).
   if [[ "$script" == "start:roundtrip-barge-in" ]]; then
-    SHERPA_VAD_PROVIDER=adaptive SHERPA_ROUNDTRIP_STEP_TIMEOUT_SEC="$step_timeout" \
+    SHERPA_VAD_PROVIDER=adaptive HOST_LOAD_WAIT_DONE=1 SHERPA_ROUNDTRIP_STEP_TIMEOUT_SEC="$step_timeout" \
       CI_STEP_INDEX=$idx CI_STEP_TOTAL=$total \
       bash "$CI_STEP" --timeout "$step_timeout" \
         "sherpa e2e $script (adaptive VAD)" -- "${cmd[@]}"
@@ -325,6 +333,7 @@ POOL_PIDS=()
 POOL_NAMES=()
 POOL_DONE=()
 POOL_FAILED=()
+POOL_INCONCLUSIVE=0
 POOL_RUNNING=0
 POOL_LOG_DIR=""
 
@@ -348,6 +357,8 @@ pool_report_finished() {
     cat "$POOL_LOG_DIR/$name.log" 2>/dev/null || true
     if [[ "$status" != "0" ]]; then
       POOL_FAILED+=("$name (exit $status)")
+      # 75 = INCONCLUSIVE (host load, host-load-guard.sh); kept apart from a real failure.
+      if [[ "$status" == "75" ]]; then POOL_INCONCLUSIVE=$((POOL_INCONCLUSIVE + 1)); fi
     fi
   done
 }
@@ -382,6 +393,7 @@ run_roundtrips_parallel() {
   POOL_NAMES=()
   POOL_DONE=()
   POOL_FAILED=()
+  POOL_INCONCLUSIVE=0
   POOL_RUNNING=0
   trap pool_cleanup EXIT
 
@@ -413,6 +425,8 @@ run_roundtrips_parallel() {
 
   if [[ ${#POOL_FAILED[@]} -gt 0 ]]; then
     echo "==> [sherpa e2e parallel] FAILED (${#POOL_FAILED[@]}/${#scripts[@]}): ${POOL_FAILED[*]}" >&2
+    # Only when every failure is INCONCLUSIVE does the group exit 75; a real failure wins.
+    if [[ "$POOL_INCONCLUSIVE" -eq "${#POOL_FAILED[@]}" ]]; then return 75; fi
     return 1
   fi
   return 0
@@ -443,7 +457,7 @@ run_roundtrips() {
   if [[ ${#parallel[@]} -gt 0 ]]; then
     if [[ "$width" -gt 1 ]]; then
       echo "==> Sherpa roundtrips, parallel group (${#parallel[@]} scripts, up to $width at a time)"
-      run_roundtrips_parallel "$width" 0 "$total" "${parallel[@]}" || return 1
+      run_roundtrips_parallel "$width" 0 "$total" "${parallel[@]}" || return $?
     else
       echo "==> Sherpa roundtrips, parallel group run serially (SHERPA_E2E_PARALLEL=1)"
       for script in "${parallel[@]}"; do

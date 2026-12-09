@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 
 import { RTCSessionDescription } from '../src/RTCSessionDescription'
 import {
+  AnswerIceCredentialsMissingError,
   ensureLocalDescriptionHasIceCredentials,
   LOCAL_DESCRIPTION_ICE_MAX_RETRIES,
 } from '../src/local-description-ice'
@@ -98,5 +99,32 @@ describe('ensureLocalDescriptionHasIceCredentials', () => {
       `offer SDP missing a=ice-ufrag (sdp_len=${incompleteOfferSdp.length})`,
     )
     expect(deps.createOffer).toHaveBeenCalledTimes(LOCAL_DESCRIPTION_ICE_MAX_RETRIES)
+  })
+
+  it('an answer without ICE credentials throws AnswerIceCredentialsMissingError and never restarts ICE', async () => {
+    const createOffer = vi.fn()
+    const createAnswer = vi.fn()
+    const restartIce = vi.fn()
+    const gather = vi.fn()
+    const err = await ensureLocalDescriptionHasIceCredentials({
+      createOffer,
+      createAnswer,
+      setLocalDescription: vi.fn(),
+      gatherAndRefreshLocalDescription: gather,
+      restartIce,
+      getLocalDescription: () =>
+        new RTCSessionDescription({
+          type: 'answer',
+          sdp: 'v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=-\r\n',
+        }),
+    }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(AnswerIceCredentialsMissingError)
+    expect((err as AnswerIceCredentialsMissingError).code).toBe(
+      'ERR_ANSWER_ICE_CREDENTIALS_MISSING',
+    )
+    expect(restartIce).not.toHaveBeenCalled()
+    expect(createOffer).not.toHaveBeenCalled()
+    expect(createAnswer).not.toHaveBeenCalled()
+    expect(gather).not.toHaveBeenCalled()
   })
 })

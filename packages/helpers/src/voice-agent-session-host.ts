@@ -40,10 +40,13 @@ import { resolveIceTransportPolicy, type IceTransportPolicy } from './ice-transp
 import { createKickFrame, PCM_KICK_DURATION_MS } from './pcm.js'
 import {
   ClientAudioMixer,
+  normalizeTtsAudience,
   type ClientMixerWarn,
   type ClientMixGraph,
   type ClientMixStatus,
   type MixPumpOutboundTrack,
+  type TtsAudience,
+  type TtsSourceOptions,
 } from './client-audio-mixer.js'
 import { AudioClipController, type PlayAudioRequest } from './audio-clip-controller.js'
 import type { ClipPlayerStatus } from '@node-webrtc-rust/sdk/player'
@@ -134,7 +137,20 @@ export interface ConnectStallFields {
 /** Control data-channel message type (`{ "type": "client_hangup" }`) a client sends to end its session at once. */
 export const CLIENT_HANGUP_MESSAGE_TYPE = 'client_hangup'
 /** Bound native peer cleanup so session budget release cannot hang forever. */
-const PEER_NATIVE_CLOSE_TIMEOUT_MS = 5_000
+export const PEER_NATIVE_CLOSE_TIMEOUT_MS = 5_000
+/**
+ * How long a teardown waits for an in-flight `VoiceAgent.start` to settle before it stops the
+ * agent. A stop that arrives while start is still running fails with "voice agent not running",
+ * which used to quarantine the lease. Its own bound, separate from
+ * {@link PEER_NATIVE_CLOSE_TIMEOUT_MS} (the stop itself), because a start loads the STT/TTS
+ * models and a stop does not.
+ *
+ * Measured 2026-12-08, Apple M4 Pro (14 cores, 48 GB), `VoiceAgent.start` with local Sherpa
+ * STT + Piper TTS (`start:roundtrip-barge-in`, listener agent): 1169 ms idle, 872 ms with host
+ * load1 about 60 at the start (other sessions' jobs). Worst observed 1169 ms. The bound is
+ * max(30 s, 3 x worst) = 30 s, rounded up to 5 s. The runner logs no start duration.
+ */
+export const AGENT_START_SETTLE_TIMEOUT_MS = 30_000
 /** Bound on the native data channel create finishing before the offer is built. */
 const DATA_CHANNEL_CREATE_TIMEOUT_MS = 5_000
 
@@ -242,9 +258,39 @@ async function awaitPeerConnectionClosed(
 async function awaitAgentStopped(
   agent: { stop: () => Promise<void> } | undefined,
   timeoutMs: number,
+  /** Settles when an in-flight `VoiceAgent.start` ends; never rejects. */
+  startSettled?: Promise<'ok' | 'failed'>,
+  startTimeoutMs: number = AGENT_START_SETTLE_TIMEOUT_MS,
 ): Promise<AgentStopRaceResult> {
   if (!agent) {
     return { status: 'absent' }
+  }
+  if (startSettled) {
+    // `stop` on an agent whose start is still running fails with NotRunning, so wait for start.
+    let startTimer: ReturnType<typeof setTimeout> | undefined
+    const outcome = await Promise.race([
+      startSettled,
+      new Promise<'timed_out'>((resolve) => {
+        startTimer = setTimeout(() => resolve('timed_out'), startTimeoutMs)
+      }),
+    ])
+    if (startTimer) clearTimeout(startTimer)
+    if (outcome === 'timed_out') {
+      // Start hangs: report it as a timed-out stop (quarantine). If start ever settles, the late
+      // observer stops the agent and can release the lease.
+      const pending = startSettled.then(async (late): Promise<'ok' | 'failed'> => {
+        if (late === 'failed') return 'ok'
+        try {
+          await agent.stop()
+          return 'ok'
+        } catch {
+          return 'failed'
+        }
+      })
+      return { status: 'timed_out', pending }
+    }
+    // Start failed: the agent never ran, so there is nothing to stop and the release is clean.
+    if (outcome === 'failed') return { status: 'ok' }
   }
   let timedOut = false
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -360,7 +406,30 @@ interface IceServerConfig {
 
 interface ClientSession {
   pc: RTCPeerConnection
-  controlChannel: RTCDataChannel
+  /** Absent in answer mode ({@link VoiceAgentSessionHost.acceptOffer}): no data channels. */
+  controlChannel?: RTCDataChannel
+  /** Answer mode: the remote offered; no signaling, no data channels, never re-offered. */
+  answerMode?: boolean
+  /**
+   * Answer mode only: outbound media gate, closed until {@link VoiceAgentSessionHost.setOutboundEnabled}.
+   * While closed the single outbound writer (agent / mix pump) is not started, so no RTP is sent
+   * and nothing is produced or queued; the agent's turn start (greeting) waits for the gate.
+   */
+  outboundGateClosed?: boolean
+  /**
+   * Answer-mode shape, but we offered ({@link VoiceAgentSessionHost.createOfferForExternal}): the
+   * transport-ready notification also waits for the outbound gate.
+   */
+  externalOffer?: boolean
+  /** Overrides the host's `answerTimeoutMs` for this session's offer (external offer only). */
+  answerTimeoutMsOverride?: number
+  /** Answer mode: `speak` calls dropped while the outbound gate was closed. */
+  ttsDroppedBeforeGate?: number
+  /**
+   * Answer mode: reads caller audio while the outbound gate is closed and discards it, so the
+   * agent's STT never gets a burst of pre-gate audio when it attaches. Stopped at gate open.
+   */
+  inboundDiscard?: { stop: () => Promise<number> }
   syncChannel?: RTCDataChannel
   agent?: VoiceAgent
   /** False when `vad.bargeIn.flushTts` is false: barge_in does not stop the agent reply. */
@@ -389,6 +458,8 @@ interface ClientSession {
   agentStarted: boolean
   /** Guards concurrent `startAgentSession` attempts; cleared on failure so a retry can proceed. */
   agentStartInProgress: boolean
+  /** Settles (never rejects) when the in-flight `VoiceAgent.start` ends; teardown waits on it. */
+  agentStartSettled?: Promise<'ok' | 'failed'>
   peerTransportReadyNotified: boolean
   peerConnectedNotified: boolean
   peerSignalingJoined: boolean
@@ -441,8 +512,85 @@ interface ClientSession {
   inboundPromise?: Promise<RemoteAudioTrack>
 }
 
+/** Bound on waiting for the pre-gate inbound discard reader's in-flight read at gate open. */
+const INBOUND_DISCARD_STOP_WAIT_MS = 200
+
+/** Default bound on full ICE gathering for {@link VoiceAgentSessionHost.acceptOffer}. */
+export const ACCEPT_OFFER_GATHER_TIMEOUT_MS = 5_000
+
+/** Options for {@link VoiceAgentSessionHost.acceptOffer}. */
+export interface AcceptOfferOptions {
+  /**
+   * DTLS role of the answer (`a=setup`): `auto` (default; `passive` to an ICE-lite offer, else
+   * `active`), `client` (`active`) or `server` (`passive`).
+   */
+  dtlsRole?: 'auto' | 'client' | 'server'
+  /** Bound on full ICE gathering before the answer is returned. Default {@link ACCEPT_OFFER_GATHER_TIMEOUT_MS}. */
+  gatherTimeoutMs?: number
+}
+
+/** Default bound on waiting for the answer to an external offer. */
+export const EXTERNAL_OFFER_ANSWER_TIMEOUT_MS = 90_000
+
+/** Options for {@link VoiceAgentSessionHost.createOfferForExternal}. */
+export interface ExternalOfferOptions {
+  /** Bound on full ICE gathering before the offer is returned. Default {@link ACCEPT_OFFER_GATHER_TIMEOUT_MS}. */
+  gatherTimeoutMs?: number
+  /** Bound on waiting for the answer. Default {@link EXTERNAL_OFFER_ANSWER_TIMEOUT_MS}. */
+  answerTimeoutMs?: number
+}
+
+interface ExternalOfferInput {
+  gatherTimeoutMs?: number
+  answerTimeoutMs: number
+}
+
+interface AnswerModeInput {
+  offerSdp: string
+  dtlsRole?: AcceptOfferOptions['dtlsRole']
+  gatherTimeoutMs?: number
+}
+
+/** Why {@link VoiceAgentSessionHost.acceptOffer} did not produce an answer. */
+export type AcceptOfferErrorCode =
+  | 'host_closing'
+  | 'peer_exists'
+  | 'data_only'
+  | 'rejected'
+  | 'gather_timeout'
+  | 'no_session'
+  | 'not_offering'
+  | 'already_applied'
+
+/** Thrown by {@link VoiceAgentSessionHost.acceptOffer}; nothing is left open when it throws. */
+export class AcceptOfferError extends Error {
+  constructor(
+    readonly code: AcceptOfferErrorCode,
+    message: string,
+  ) {
+    super(message)
+    this.name = 'AcceptOfferError'
+  }
+}
+
+/** Input to {@link VoiceAgentSessionHostOptions.voiceConfigForPeer}. */
+export interface VoiceConfigForPeerContext {
+  sessionId: string
+  peerId: string
+}
+
 export interface VoiceAgentSessionHostOptions {
   voiceConfig: VoiceAgentConfig
+  /**
+   * Per-peer {@link VoiceAgentConfig}. Called synchronously, once per agent, right before the
+   * agent is constructed (also for a same-peer reconnect), so the peer's pipeline (for example
+   * its STT/TTS language) is fixed before the agent starts and its STT stream opens. Return
+   * `undefined` to use {@link VoiceAgentSessionHostOptions.voiceConfig}. If it throws, the host
+   * logs a metadata-only warning (no error text) and uses the project config; the peer still
+   * connects. Keep it synchronous and cheap: look the config up in a store filled before the
+   * peer connects, never await a network call here.
+   */
+  voiceConfigForPeer?: (ctx: VoiceConfigForPeerContext) => VoiceAgentConfig | undefined
   /** `data-only` skips audio tracks and VoiceAgent (DataChannels only). */
   sessionMode?: 'voice' | 'voice+data' | 'data-only'
   /** Peer id prefix for clients that receive an agent (default `client-`). */
@@ -759,6 +907,232 @@ export class VoiceAgentSessionHost {
     return this.enqueuePeerOp(peerId, () => this.closeClientInner(peerId))
   }
 
+  /**
+   * Answer mode: answer a remote SDP offer for `peerId` (for example a telephony gateway's
+   * offer) without signaling or data channels. Gathers ICE fully (bounded by
+   * `gatherTimeoutMs`) and resolves with the non-trickle answer SDP.
+   *
+   * The agent starts when the peer is `connected` **and** {@link setOutboundEnabled} opened the
+   * outbound gate; until then no RTP is sent and the agent produces nothing. The peer is never
+   * re-offered: a transport loss past the disconnect grace closes it. End it with {@link hangup}.
+   *
+   * @throws {AcceptOfferError} `host_closing`, `peer_exists`, `data_only`, `rejected` (recycle or
+   *   session budget full) or `gather_timeout`; SDP errors from the peer connection are rethrown.
+   *   Anything half-built is closed before it throws.
+   */
+  async acceptOffer(peerId: string, offerSdp: string, opts?: AcceptOfferOptions): Promise<string> {
+    if (this.sessionMode === 'data-only') {
+      throw new AcceptOfferError('data_only', 'acceptOffer needs a voice session mode')
+    }
+    return this.enqueuePeerOp(peerId, async () => {
+      if (this.hostClosing) throw new AcceptOfferError('host_closing', 'host is closing')
+      if (this.sessions.has(peerId)) {
+        throw new AcceptOfferError('peer_exists', `peer ${peerId} already has a session`)
+      }
+      let answer: string | undefined
+      try {
+        answer = await this.connectClientInner(peerId, {
+          answer: {
+            offerSdp,
+            dtlsRole: opts?.dtlsRole,
+            gatherTimeoutMs: opts?.gatherTimeoutMs,
+          },
+        })
+      } catch (error: unknown) {
+        this.log(
+          `[voice ${peerId}] acceptOffer failed: ${error instanceof Error ? error.name : 'Error'}`,
+        )
+        await this.closeClientInner(peerId)
+        throw error
+      }
+      if (answer === undefined) {
+        throw new AcceptOfferError(
+          'rejected',
+          'peer not admitted (host closing, recycle required or session budget full)',
+        )
+      }
+      return answer
+    })
+  }
+
+  /**
+   * External offer: we offer to a remote peer that answers out of band (for example a business
+   * call over a telephony provider). Same session shape as {@link acceptOffer} (audio only, no
+   * data channels, outbound gate closed), but the transport-ready notification also waits for
+   * {@link setOutboundEnabled}. Gathers ICE fully (bounded) and resolves with the non-trickle
+   * offer SDP. Apply the answer with {@link applyExternalAnswer}; the answer is bounded by
+   * `answerTimeoutMs` (default {@link EXTERNAL_OFFER_ANSWER_TIMEOUT_MS}).
+   *
+   * @throws {AcceptOfferError} `host_closing`, `peer_exists`, `data_only`, `rejected` or
+   *   `gather_timeout`. Anything half-built is closed before it throws.
+   */
+  async createOfferForExternal(peerId: string, opts?: ExternalOfferOptions): Promise<string> {
+    if (this.sessionMode === 'data-only') {
+      throw new AcceptOfferError('data_only', 'createOfferForExternal needs a voice session mode')
+    }
+    return this.enqueuePeerOp(peerId, async () => {
+      if (this.hostClosing) throw new AcceptOfferError('host_closing', 'host is closing')
+      if (this.sessions.has(peerId)) {
+        throw new AcceptOfferError('peer_exists', `peer ${peerId} already has a session`)
+      }
+      let offer: string | undefined
+      try {
+        offer = await this.connectClientInner(peerId, {
+          externalOffer: {
+            gatherTimeoutMs: opts?.gatherTimeoutMs,
+            answerTimeoutMs: opts?.answerTimeoutMs ?? EXTERNAL_OFFER_ANSWER_TIMEOUT_MS,
+          },
+        })
+      } catch (error: unknown) {
+        this.log(
+          `[voice ${peerId}] createOfferForExternal failed: ${error instanceof Error ? error.name : 'Error'}`,
+        )
+        await this.closeClientInner(peerId)
+        throw error
+      }
+      if (offer === undefined) {
+        throw new AcceptOfferError(
+          'rejected',
+          'peer not admitted (host closing, recycle required or session budget full)',
+        )
+      }
+      return offer
+    })
+  }
+
+  /**
+   * Applies the remote answer to an offer made by {@link createOfferForExternal}.
+   *
+   * @throws {AcceptOfferError} `no_session` (unknown peer, or it already closed, for example on
+   *   the answer timeout), `not_offering` (the peer was not created by an external offer) or
+   *   `already_applied`. An SDP error from the peer connection closes the peer and is rethrown.
+   */
+  async applyExternalAnswer(peerId: string, answerSdp: string): Promise<void> {
+    return this.enqueuePeerOp(peerId, async () => {
+      const session = this.sessions.get(peerId)
+      if (!session) throw new AcceptOfferError('no_session', `no session for peer ${peerId}`)
+      if (!session.externalOffer || !session.offerSent) {
+        throw new AcceptOfferError('not_offering', `peer ${peerId} has no external offer pending`)
+      }
+      if (session.remoteDescriptionSet) {
+        throw new AcceptOfferError('already_applied', `peer ${peerId} already has its answer`)
+      }
+      try {
+        await session.pc.setRemoteDescription(
+          new RTCSessionDescription({ type: 'answer', sdp: answerSdp }),
+        )
+      } catch (error: unknown) {
+        this.log(
+          `[voice ${peerId}] applyExternalAnswer failed: ${error instanceof Error ? error.name : 'Error'}`,
+        )
+        await this.closeClientInner(peerId)
+        throw error
+      }
+      session.remoteDescriptionSet = true
+      this.clientMixer?.setListenerReceivesStereo(peerId, opusStereoPreference(answerSdp))
+      this.log(
+        `[voice ${peerId}] external answer applied, connectionState=${session.pc.connectionState}`,
+      )
+      this.noteAnswerApplied(peerId, session)
+    })
+  }
+
+  /**
+   * Opens the outbound media gate of an answer-mode peer (for example after the gateway's
+   * `accept` returned 200). The agent then starts once the peer is connected, and its first
+   * output is paced from the start. `false` keeps a not-yet-opened gate closed; closing an open
+   * gate is not supported. Offer-mode peers are always open, so this is a no-op for them.
+   *
+   * @returns `false` when there is no session for `peerId`.
+   * @throws {Error} when asked to close a gate that is already open.
+   */
+  setOutboundEnabled(peerId: string, enabled: boolean): boolean {
+    const session = this.sessions.get(peerId)
+    if (!session) return false
+    if (!session.answerMode) return true
+    if (!enabled) {
+      if (!session.outboundGateClosed) {
+        throw new Error(`outbound gate for ${peerId} is already open and cannot close again`)
+      }
+      return true
+    }
+    if (!session.outboundGateClosed) return true
+    session.outboundGateClosed = false
+    void this.openOutboundGate(peerId, session)
+    return true
+  }
+
+  /** Gate open: stop and drain the pre-gate inbound reader, log the counters, start the agent. */
+  private async openOutboundGate(peerId: string, session: ClientSession): Promise<void> {
+    const discard = session.inboundDiscard
+    session.inboundDiscard = undefined
+    const droppedInbound = discard ? await discard.stop() : 0
+    this.log(
+      `[voice ${peerId}] outbound gate open droppedTtsBeforeGate=${session.ttsDroppedBeforeGate ?? 0} droppedInboundBeforeGate=${droppedInbound}`,
+    )
+    if (this.sessions.get(peerId) !== session) return
+    // An external-offer peer held its transport-ready notification for the gate.
+    if (session.externalOffer) this.maybeNotifyPeerLifecycle(peerId, session)
+    this.maybeStartAgentWhenTransportReady(peerId, session)
+  }
+
+  /**
+   * Answer mode, gate closed: reads and discards caller audio so it does not queue up for STT.
+   * One reader at a time: `stop` waits (bounded) for the in-flight read before the agent attaches.
+   */
+  private startInboundDiscard(session: ClientSession, track: RemoteAudioTrack): void {
+    let stopped = false
+    let dropped = 0
+    let inflight: Promise<void> | undefined
+    const loop = async () => {
+      while (!stopped) {
+        inflight = track.readSample().then(
+          () => {
+            dropped += 1
+          },
+          () => {
+            stopped = true
+          },
+        )
+        await inflight
+      }
+    }
+    void loop()
+    session.inboundDiscard = {
+      stop: async () => {
+        stopped = true
+        if (inflight) {
+          let timer: ReturnType<typeof setTimeout> | undefined
+          await Promise.race([
+            inflight,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, INBOUND_DISCARD_STOP_WAIT_MS)
+            }),
+          ])
+          if (timer) clearTimeout(timer)
+        }
+        return dropped
+      },
+    }
+  }
+
+  /**
+   * Ends a peer because the remote side hung up (for example a provider `terminate`). The
+   * disconnect reason reported to the voice handler is `hangup`. Same teardown as
+   * {@link disconnectPeer}.
+   */
+  async hangup(peerId: string): Promise<PeerCloseOutcome> {
+    const session = this.sessions.get(peerId)
+    if (session) session.clientHangup = true
+    // Set again inside the queued op: a session registered by an acceptOffer still queued ahead
+    // of this hangup did not exist when the line above ran.
+    return this.enqueuePeerOp(peerId, () => {
+      const queued = this.sessions.get(peerId)
+      if (queued) queued.clientHangup = true
+      return this.closeClientInner(peerId)
+    })
+  }
+
   /** Current process session budget plus host quarantine / recycle signal. */
   get sessionBudgetSnapshot(): VoiceSessionBudgetSnapshot {
     const snap = this.sessionBudget.snapshot()
@@ -892,7 +1266,14 @@ export class VoiceAgentSessionHost {
     }
   }
 
-  private async connectClientInner(peerId: string, opts?: { reoffer?: boolean }): Promise<void> {
+  private async connectClientInner(
+    peerId: string,
+    opts?: {
+      reoffer?: boolean
+      answer?: AnswerModeInput
+      externalOffer?: ExternalOfferInput
+    },
+  ): Promise<string | undefined> {
     if (this.hostClosing) {
       this.log(`[voice ${peerId}] connect skipped — host is closing`)
       return
@@ -938,8 +1319,10 @@ export class VoiceAgentSessionHost {
       registered: boolean
     } = { budgetLease, registered: false }
     try {
-      await this.connectClientBuildSession(peerId, budgetLease, {
+      return await this.connectClientBuildSession(peerId, budgetLease, {
         reoffer: opts?.reoffer,
+        answer: opts?.answer,
+        externalOffer: opts?.externalOffer,
         onPeerCreated: (pc) => {
           partial.pc = pc
         },
@@ -1008,21 +1391,34 @@ export class VoiceAgentSessionHost {
     hooks: {
       /** True for a replacement offered after transport loss; widens the connect-stall bound. */
       reoffer?: boolean
+      /** Answer mode: answer this remote offer instead of offering. */
+      answer?: AnswerModeInput
+      /** External offer: offer to a remote peer that answers out of band. */
+      externalOffer?: ExternalOfferInput
       onPeerCreated: (pc: RTCPeerConnection) => void
       onAgentCreated: (agent: VoiceAgent) => void
       onRegistered: (built: { pc: RTCPeerConnection; agent?: VoiceAgent }) => void
     },
-  ): Promise<void> {
+  ): Promise<string | undefined> {
+    const answerInput = hooks.answer
+    const externalInput = hooks.externalOffer
+    // Both shapes: no signaling, no data channels, outbound gate closed.
+    const answerMode = answerInput ?? externalInput
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers,
       iceTransportPolicy: resolveIceTransportPolicy(this.options.iceTransportPolicy),
+      ...(answerInput?.dtlsRole ? { dtlsRole: answerInput.dtlsRole } : {}),
     })
     hooks.onPeerCreated(pc)
     const dataOnly = this.sessionMode === 'data-only'
 
-    const controlChannel = pc.createDataChannel(VOICE_CONTROL_CHANNEL_LABEL, { ordered: true })
+    // Answer mode negotiates audio only: the remote offer decides the m-lines.
+    const controlChannel = answerMode
+      ? undefined
+      : pc.createDataChannel(VOICE_CONTROL_CHANNEL_LABEL, { ordered: true })
     const syncEnabled =
-      this.sessionMode === 'voice+data' || (this.options.syncChannel?.enabled ?? false)
+      !answerMode &&
+      (this.sessionMode === 'voice+data' || (this.options.syncChannel?.enabled ?? false))
     const syncChannel = syncEnabled
       ? pc.createDataChannel(this.options.syncChannel?.label ?? VOICE_SYNC_CHANNEL_LABEL, {
           ordered: this.options.syncChannel?.ordered ?? false,
@@ -1030,6 +1426,7 @@ export class VoiceAgentSessionHost {
       : undefined
 
     let agent: VoiceAgent | undefined
+    let agentConfig: VoiceAgentConfig = this.options.voiceConfig
     let agentOut: LocalAudioTrack | undefined
     let inboundPromise: Promise<RemoteAudioTrack> | undefined
 
@@ -1037,7 +1434,8 @@ export class VoiceAgentSessionHost {
       this.log(`[data ${peerId}] negotiating DataChannels only (no audio)`)
     } else {
       agentOut = new LocalAudioTrack(`agent-out-${peerId}`, 'voice-agent')
-      agent = new VoiceAgent(this.options.voiceConfig)
+      agentConfig = this.resolveVoiceConfigForPeer(peerId)
+      agent = new VoiceAgent(agentConfig)
       this.wrapAgentFlushTts(peerId, agent)
       hooks.onAgentCreated(agent)
       await pc.addTrack(agentOut)
@@ -1049,14 +1447,18 @@ export class VoiceAgentSessionHost {
       controlChannel,
       syncChannel,
       agent,
-      bargeFlushesTts: (this.options.voiceConfig.vad?.bargeIn?.flushTts ?? true) !== false,
+      bargeFlushesTts: (agentConfig.vad?.bargeIn?.flushTts ?? true) !== false,
       budgetLease,
       agentStarted: false,
       agentStartInProgress: false,
       peerTransportReadyNotified: false,
       peerConnectedNotified: false,
-      peerSignalingJoined: true,
-      participantKind: this.takeJoinedPeerKind(peerId),
+      peerSignalingJoined: !answerMode,
+      participantKind: answerMode ? undefined : this.takeJoinedPeerKind(peerId),
+      ...(answerMode ? { answerMode: true, outboundGateClosed: true } : {}),
+      ...(externalInput
+        ? { externalOffer: true, answerTimeoutMsOverride: externalInput.answerTimeoutMs }
+        : {}),
       remoteDescriptionSet: false,
       offerSent: false,
       pendingAnswer: null,
@@ -1080,6 +1482,9 @@ export class VoiceAgentSessionHost {
       pc.ontrack = (event) => {
         if (event.track.kind !== 'audio') return
         this.clearMicTrackTimer(session)
+        if (session.answerMode && session.outboundGateClosed && !session.inboundDiscard) {
+          this.startInboundDiscard(session, event.track as RemoteAudioTrack)
+        }
         session.resolveMicTrack?.(event.track as RemoteAudioTrack)
         session.resolveMicTrack = undefined
         session.rejectMicTrack = undefined
@@ -1087,6 +1492,8 @@ export class VoiceAgentSessionHost {
     }
 
     pc.onicecandidate = (event) => {
+      // Answer mode is non-trickle: candidates go in the answer SDP after full gathering.
+      if (answerMode) return
       if (event.candidate) {
         this.signaling.sendIceCandidate(peerId, event.candidate.toJSON())
       }
@@ -1160,6 +1567,14 @@ export class VoiceAgentSessionHost {
         this.voidCloseClient(peerId, session)
       }
     }
+
+    if (externalInput) {
+      return this.completeExternalOffer(peerId, session, externalInput)
+    }
+    if (answerInput) {
+      return this.completeAnswer(peerId, session, answerInput)
+    }
+    if (!controlChannel) throw new Error('control channel missing in offer mode')
 
     const previousControlOnClose = controlChannel.onclose
     controlChannel.onclose = (event) => {
@@ -1292,6 +1707,98 @@ export class VoiceAgentSessionHost {
       session.pendingAnswer = null
       await this.applyAnswer(peerId, sdp)
     }
+    return undefined
+  }
+
+  /**
+   * Answer mode: apply the remote offer, answer, gather fully (bounded) and return the answer
+   * SDP. The agent starts on `connected` once the outbound gate is open.
+   */
+  private async completeAnswer(
+    peerId: string,
+    session: ClientSession,
+    answer: AnswerModeInput,
+  ): Promise<string> {
+    const { pc } = session
+    await pc.setRemoteDescription(
+      new RTCSessionDescription({ type: 'offer', sdp: answer.offerSdp }),
+    )
+    session.remoteDescriptionSet = true
+    // Same as offer mode's applyAnswer: the remote description says whether it decodes stereo.
+    this.clientMixer?.setListenerReceivesStereo(peerId, opusStereoPreference(answer.offerSdp))
+    const local = await pc.createAnswer()
+    await pc.setLocalDescription(local)
+    const timeoutMs = answer.gatherTimeoutMs ?? ACCEPT_OFFER_GATHER_TIMEOUT_MS
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const startedAt = Date.now()
+    try {
+      await Promise.race([
+        pc.gatheringComplete(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new AcceptOfferError(
+                  'gather_timeout',
+                  `ICE gathering did not complete within ${timeoutMs}ms`,
+                ),
+              ),
+            timeoutMs,
+          )
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    const sdp = pc.localDescription?.sdp ?? ''
+    this.log(
+      `[voice ${peerId}] answer ready sdp_len=${sdp.length} gatherMs=${Date.now() - startedAt} (answer mode, audio only, outbound gate closed)`,
+    )
+    // The connect bound starts now, as after an applied answer in offer mode.
+    this.noteAnswerApplied(peerId, session)
+    return sdp
+  }
+
+  /**
+   * External offer: create the offer, gather fully (bounded) and return the offer SDP. The answer
+   * timer starts now; the answer arrives through {@link applyExternalAnswer}.
+   */
+  private async completeExternalOffer(
+    peerId: string,
+    session: ClientSession,
+    input: ExternalOfferInput,
+  ): Promise<string> {
+    const { pc } = session
+    await pc.setLocalDescription(await pc.createOffer())
+    const timeoutMs = input.gatherTimeoutMs ?? ACCEPT_OFFER_GATHER_TIMEOUT_MS
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const startedAt = Date.now()
+    try {
+      await Promise.race([
+        pc.gatheringComplete(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new AcceptOfferError(
+                  'gather_timeout',
+                  `ICE gathering did not complete within ${timeoutMs}ms`,
+                ),
+              ),
+            timeoutMs,
+          )
+        }),
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+    const sdp = pc.localDescription?.sdp ?? ''
+    session.offerSent = true
+    this.armAnswerTimer(peerId, session)
+    this.log(
+      `[voice ${peerId}] external offer ready sdp_len=${sdp.length} gatherMs=${Date.now() - startedAt} (audio only, outbound gate closed)`,
+    )
+    return sdp
   }
 
   /**
@@ -1301,7 +1808,10 @@ export class VoiceAgentSessionHost {
    */
   private maybeNotifyPeerLifecycle(peerId: string, session: ClientSession): void {
     if (session.pc.connectionState !== 'connected') return
-    if (session.controlChannel.readyState !== 'open') return
+    // Answer mode has no control channel: the transport is ready on `connected`.
+    if (session.controlChannel && session.controlChannel.readyState !== 'open') return
+    // External offer: the call is not live until the embedder opens the outbound gate.
+    if (session.externalOffer && session.outboundGateClosed) return
 
     const ctx = this.createSessionContext(
       peerId,
@@ -1351,7 +1861,12 @@ export class VoiceAgentSessionHost {
       return
     }
     if (session.pc.connectionState !== 'connected') return
-    if (session.controlChannel.readyState !== 'open') return
+    if (session.answerMode) {
+      // The agent's first output (greeting) waits for the outbound gate.
+      if (session.outboundGateClosed) return
+    } else if (session.controlChannel?.readyState !== 'open') {
+      return
+    }
 
     const inboundPromise = session.inboundPromise
     delete session.inboundPromise
@@ -1456,17 +1971,21 @@ export class VoiceAgentSessionHost {
         sessionId: this.signaling.room,
         peerId,
       })
-      if (startCtx !== undefined) {
-        await session.agent.start(startCtx)
-      } else {
-        await session.agent.start()
-      }
+      // Teardown may have run while attach awaited. Starting now would leak a running agent that
+      // teardown already treated as never started. No await between this check and the call.
+      if (this.sessions.get(peerId) !== session) return
+      const startCall =
+        startCtx !== undefined ? session.agent.start(startCtx) : session.agent.start()
+      session.agentStartSettled = startCall.then(
+        () => 'ok' as const,
+        () => 'failed' as const,
+      )
+      await startCall
       agentRunning = true
 
-      if (this.sessions.get(peerId) !== session) {
-        await session.agent.stop().catch(() => undefined)
-        return
-      }
+      // Teardown removed the session while start ran. It waits for start (agentStartSettled)
+      // and stops the agent itself; a second stop here would race it into NotRunning.
+      if (this.sessions.get(peerId) !== session) return
 
       session.unwireSpeechForward?.()
       session.unwireSpeechForward = this.wireSpeechEvents(peerId, session)
@@ -1491,7 +2010,7 @@ export class VoiceAgentSessionHost {
   private createSessionContext(
     peerId: string,
     agent: VoiceAgent | undefined,
-    controlChannel: RTCDataChannel,
+    controlChannel: RTCDataChannel | undefined,
     syncChannel: RTCDataChannel | undefined,
     pc: RTCPeerConnection,
   ): VoiceSessionContext {
@@ -1499,7 +2018,7 @@ export class VoiceAgentSessionHost {
       const target =
         channel === 'sync' && syncChannel?.readyState === 'open'
           ? syncChannel
-          : controlChannel.readyState === 'open'
+          : controlChannel?.readyState === 'open'
             ? controlChannel
             : null
       if (!target) return
@@ -1511,8 +2030,14 @@ export class VoiceAgentSessionHost {
       agent,
       speak: (text: string, options?) => {
         if (!agent) return Promise.resolve()
+        const live = this.sessions.get(peerId)
+        if (live?.answerMode && live.outboundGateClosed) {
+          live.ttsDroppedBeforeGate = (live.ttsDroppedBeforeGate ?? 0) + 1
+          this.log(`[voice ${peerId}] tts dropped before outbound gate`)
+          return Promise.resolve()
+        }
         const trimmed = text.trim()
-        if (trimmed.length > 0 && controlChannel.readyState === 'open') {
+        if (trimmed.length > 0 && controlChannel?.readyState === 'open') {
           controlChannel.send(
             JSON.stringify(agentSpeakToControlMessage(trimmed, { ts: new Date().toISOString() })),
           )
@@ -1520,10 +2045,11 @@ export class VoiceAgentSessionHost {
         return agent.sendTextToTTS(text, options)
       },
       sendToClient: (payload: unknown) => {
-        if (controlChannel.readyState !== 'open') return
+        if (controlChannel?.readyState !== 'open') return
         controlChannel.send(JSON.stringify(payload))
       },
-      flushToClient: () => flushVoiceControlChannel(controlChannel),
+      flushToClient: () =>
+        controlChannel ? flushVoiceControlChannel(controlChannel) : Promise.resolve(true),
       sendBinaryToClient: (data, channel) => sendBinary(data, channel),
       // Captures this session's pc (not a peerId lookup) so a replacement session never leaks in
       // and the context still works from the disconnect hook after the session leaves the map.
@@ -1620,6 +2146,11 @@ export class VoiceAgentSessionHost {
     return this.clientMixer?.ttsBroadcastStats().source ?? null
   }
 
+  /** Current `ttsBroadcast` audience (`'all'` when there is no source). */
+  private ttsAudience(): TtsAudience {
+    return this.clientMixer?.ttsBroadcastStats().audience ?? 'all'
+  }
+
   /**
    * `ttsBroadcast` (N4): keeps listeners' shared-reply flags in step with the speaker's playback,
    * and turns a listener's `barge_in` into a flush of the speaker's reply for everyone. Returns
@@ -1633,11 +2164,14 @@ export class VoiceAgentSessionHost {
   ): boolean {
     const source = this.ttsSourcePeer()
     if (source == null) return true
+    // 'self' audience: the reply is private to the source. No listener carries the shared-reply
+    // flag and no listener's barge flushes it; only the source's own native barge-in can.
+    const sharedWithListeners = this.ttsAudience() === 'all'
     if (peerId === source) {
       if (event.type === SPEECH_EVENT_TYPE.agentSpeakingStart) {
         session.hostFlushesPending = 0
         session.sharedBargeTaken = false
-        this.setListenersSharedReply(source, true)
+        if (sharedWithListeners) this.setListenersSharedReply(source, true)
       } else if (event.type === SPEECH_EVENT_TYPE.agentSpeakingEnd) {
         this.setListenersSharedReply(source, false)
       } else if (
@@ -1649,7 +2183,11 @@ export class VoiceAgentSessionHost {
       }
       return true
     }
-    if (event.type === SPEECH_EVENT_TYPE.bargeIn && session.bargeFlushesTts) {
+    if (
+      sharedWithListeners &&
+      event.type === SPEECH_EVENT_TYPE.bargeIn &&
+      session.bargeFlushesTts
+    ) {
       const speaker = this.sessions.get(source)
       // One interrupt per shared reply: a second listener's barge on it is dropped.
       if (speaker?.sharedBargeTaken) return false
@@ -1681,6 +2219,20 @@ export class VoiceAgentSessionHost {
     }
   }
 
+  /** The config for one peer's agent: the per-peer option, else the project config. */
+  private resolveVoiceConfigForPeer(peerId: string): VoiceAgentConfig {
+    const fn = this.options.voiceConfigForPeer
+    if (!fn) return this.options.voiceConfig
+    try {
+      return fn({ sessionId: this.signaling.room, peerId }) ?? this.options.voiceConfig
+    } catch {
+      this.log(
+        `[voice ${peerId}] voiceConfigForPeer threw; using the project voice config (session=${this.signaling.room})`,
+      )
+      return this.options.voiceConfig
+    }
+  }
+
   /** Manual `flushTts()` emits no barge_in, so the host discards the mix queue itself. */
   private wrapAgentFlushTts(peerId: string, agent: VoiceAgent): void {
     const nativeFlushTts = agent.flushTts.bind(agent)
@@ -1697,7 +2249,11 @@ export class VoiceAgentSessionHost {
     mixer.discardQueuedTts(peerId)
   }
 
-  private sendSpeechEventToControlChannel(channel: RTCDataChannel, event: SpeechEvent): void {
+  private sendSpeechEventToControlChannel(
+    channel: RTCDataChannel | undefined,
+    event: SpeechEvent,
+  ): void {
+    if (!channel) return
     if (this.options.speechEventFilter && !this.options.speechEventFilter(event)) return
     if (channel.readyState !== 'open') return
     channel.send(
@@ -1885,7 +2441,7 @@ export class VoiceAgentSessionHost {
       clearTimeout(session.answerTimer)
       session.answerTimer = undefined
     }
-    const timeoutMs = this.answerTimeoutMs
+    const timeoutMs = session.answerTimeoutMsOverride ?? this.answerTimeoutMs
     if (!(timeoutMs > 0) || session.remoteDescriptionSet) return
     session.answerTimer = setTimeout(() => {
       session.answerTimer = undefined
@@ -2116,6 +2672,13 @@ export class VoiceAgentSessionHost {
   private maybeReofferAfterTransportLoss(peerId: string, session: ClientSession): void {
     if (this.hostClosing || this.sessions.get(peerId) !== session || session.clientHangup) return
     const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
+    if (session.answerMode) {
+      // The remote offered; we cannot re-offer to it. The disconnect grace closes the peer.
+      this.log(
+        `[${tag} ${peerId}] transport down — answer-mode peer is never re-offered (closing after ${this.transportDisconnectGraceMs}ms unless ICE recovers)`,
+      )
+      return
+    }
     if (session.signalingLeft) {
       this.log(`[${tag} ${peerId}] transport down — not re-offering (client left signaling)`)
       return
@@ -2373,7 +2936,9 @@ export class VoiceAgentSessionHost {
         .catch((error: unknown) => {
           console.error(`[session ${peerId}] voiceHandler.onPeerDisconnected failed:`, error)
         })
-    } else if (session.peerSignalingJoined) {
+    } else if (session.peerSignalingJoined || session.answerMode) {
+      // Answer mode has no signaling join; a peer closed before transport-ready still reports
+      // its reason here, so the embedder learns why the call ended.
       const ctx = this.createSessionContext(
         peerId,
         session.agent,
@@ -2439,7 +3004,14 @@ export class VoiceAgentSessionHost {
     // Bound PC close and agent stop independently; release only when both confirm.
     const [closeResult, agentResult] = await Promise.all([
       awaitPeerConnectionClosed(session.pc, PEER_NATIVE_CLOSE_TIMEOUT_MS),
-      awaitAgentStopped(agent, PEER_NATIVE_CLOSE_TIMEOUT_MS),
+      awaitAgentStopped(
+        agent,
+        PEER_NATIVE_CLOSE_TIMEOUT_MS,
+        // Start in flight: wait for it. Start queued but not called yet: it never will be (it
+        // re-checks the session map first), so the agent never ran and a stop is a clean release.
+        session.agentStartSettled ??
+          (session.agentStartInProgress ? Promise.resolve('failed' as const) : undefined),
+      ),
     ])
     if (agentResult.status === 'failed' && agentResult.error !== undefined) {
       console.error(`[${tag} ${peerId}] VoiceAgent.stop failed:`, agentResult.error)
@@ -2529,15 +3101,25 @@ export class VoiceAgentSessionHost {
    * nobody). Set by the embedder (e.g. the first client, or a remaining peer after
    * {@link VoiceAgentSessionHostOptions.onTtsSourceLost}); throws without `ttsBroadcast`. Moving
    * the source discards the old speaker's queued reply in every listener queue and returns the
-   * number of frames discarded, so the two replies never overlap.
+   * number of frames discarded, so the two replies never overlap. `options.audience` is `'all'`
+   * (default: every peer hears the reply) or `'self'` (only `clientId` hears it; other peers get
+   * no frames and cannot interrupt it). The same client with a changed audience is a source
+   * change: the queued reply is dropped and counted.
    */
-  setTtsSource(clientId: string | null): number {
+  setTtsSource(clientId: string | null, options?: TtsSourceOptions): number {
     if (!this.options.ttsBroadcast) throw new Error(TTS_BROADCAST_REQUIRES_OPTION)
     const mixer = this.ensureClientMixer()
     if (!mixer) throw new Error(TTS_POSE_REQUIRES_VOICE)
+    // Validate before any state changes.
+    const requested = normalizeTtsAudience(options?.audience)
+    const audience = clientId == null ? 'all' : requested
     const peerId = clientId == null ? null : this.resolveParticipantId(clientId)
-    if (peerId !== mixer.ttsBroadcastStats().source) this.setListenersSharedReply(null, false)
-    return mixer.setTtsSource(peerId)
+    const before = mixer.ttsBroadcastStats()
+    // A changed peer or audience drops the old reply, so the listeners' shared-reply flags reset.
+    if (peerId !== before.source || audience !== before.audience) {
+      this.setListenersSharedReply(null, false)
+    }
+    return mixer.setTtsSource(peerId, { audience })
   }
 
   private assertTtsPoseCapable(): void {

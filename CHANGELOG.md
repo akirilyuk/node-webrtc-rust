@@ -8,6 +8,63 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.27.1] - 2026-12-09
+
+### Fixed
+
+- **bindings:** A data channel's `onclose` could run before `onmessage` for messages that arrived ahead of the close. This happened when the remote peer sent a burst and closed while the JS thread was busy (for example under CPU throttling), because messages and the close were dispatched through separate native queues. The close is now delivered only after every message received before it has reached JS. The wait is bounded at 30 s. If the bound is hit, the close is still delivered and a notice is written to stderr.
+
+## [0.27.0] - 2026-12-08
+
+### Added
+
+- **helpers:** answer mode. `VoiceAgentSessionHost.acceptOffer(peerId, offerSdp, { dtlsRole, gatherTimeoutMs })` (and `SessionPod.acceptOffer(sessionId, …)`) answers a remote SDP offer, for example a telephony gateway's call, with no signaling and no data channels. ICE is gathered fully (bounded, default 5 s) and the answer SDP is returned, so the caller sends one non-trickle answer. The agent starts on `connected` once the outbound gate is open: answer-mode peers start with the gate closed (no RTP is sent and the agent produces nothing, so the greeting is not lost) until `setOutboundEnabled(peerId, true)`. An answer-mode peer is never re-offered; a transport loss past `transportDisconnectGraceMs` closes it. `hangup(peerId)` ends it with reason `hangup`. Failures throw a typed `AcceptOfferError` (`host_closing`, `peer_exists`, `data_only`, `rejected`, `gather_timeout`) after closing anything half-built. Offer-mode peers are unchanged.
+- **sdk / bindings / core:** `RTCConfiguration.dtlsRole` (`auto` | `client` | `server`, default `auto`) sets the DTLS role used when the peer answers (`a=setup:active` for `client`, `passive` for `server`; `auto` keeps the stack default, `passive` to an ICE-lite offer). An unknown value throws `InvalidDtlsRoleError` in the SDK and an `InvalidArg` error at the native boundary.
+- **examples:** `voice-agent-echo-pod` `start:answer-mode` shows `acceptOffer`, the outbound gate and `hangup` against a local peer that plays the gateway.
+- **helpers:** `AGENT_START_SETTLE_TIMEOUT_MS` export.
+
+### Changed
+
+- **sdk:** `RTCPeerConnection.gatheringComplete()` on a local **answer** without ICE credentials throws `AnswerIceCredentialsMissingError` instead of retrying with an ICE restart (an answerer cannot restart ICE). Offers still retry as before.
+- **examples:** The sherpa roundtrip test phrases were requalified against the recognizer with two independent 3000-synthesis sweeps each, using exactly the criterion their record declares (similarity threshold, and `--keyword` only where the record used it). The record `stt-phrase-qualification.json` now lists each sweep in `sweepResults`, and `stt-phrase-qualification.test.ts` fails a judged phrase that missed in any of them.
+- **examples:** The concurrent roundtrip leg "bravo four five six" (keyword `four`) is replaced by "just a moment please" (keyword `moment`), because "bravo" missed its keyword once in 3000 in one of the two sweeps. "wait a moment please" (keyword `wait`, 3 misses in 6000) left the record, and "just a moment please" had no miss in 2 x 3000.
+
+### Fixed
+
+- **helpers:** a peer that disconnects or hangs up while `VoiceAgent.start` is still running (offer mode and answer mode) no longer quarantines the session lease or asks for a pod recycle. Teardown waits for start to settle, bounded by `AGENT_START_SETTLE_TIMEOUT_MS` (30 s), then stops the agent; a start that failed counts as a clean release. Only a stop that fails, or a start that hangs past the bound, still quarantines, and a start that settles late clears that quarantine once the agent is stopped.
+
+## [0.26.0] - 2026-12-08
+
+### Added
+
+- **helpers:** `setTtsSource(clientId | null, { audience })` on `ClientAudioMixer`, `VoiceAgentSessionHost` and `SessionPod` (`setTtsSource(sessionId, clientId | null, { audience })`). `audience` is `'all'` (default, behaviour unchanged: every peer hears the reply) or `'self'` (only the source peer hears it; every other listener's queue and track get no reply frame, and the source's own pump stays the only writer of its track). The same peer with a changed audience counts as a source change: the queued reply is dropped and counted in `handoverDiscardedFrames`. `ClientAudioMixer.ttsBroadcastStats()` now also reports `audience`. An unknown audience throws before any state changes; `setTtsSource(null)` resets the audience to `'all'`. Exports the `TtsAudience` and `TtsSourceOptions` types.
+- **helpers:** Shared barge-in follows the audience. With `'self'` no listener's agent gets the shared-reply flag and no listener's `barge_in` flushes the reply, so other peers speaking during a private reply neither interrupt it nor produce a `barge_in`; only the source peer's own barge-in interrupts it. With `'all'` the shared barge-in is unchanged.
+- **helpers:** `VoiceAgentSessionHost` and `SessionPod` take a `voiceConfigForPeer({ sessionId, peerId })` option. It is called synchronously right before each peer's agent is constructed (including a same-peer reconnect) and returns a `VoiceAgentConfig` for that peer, or `undefined` for the project `voiceConfig`. A throw logs a metadata-only warning, uses the project config and still connects the peer. This lets each caller get its own STT/TTS language before its STT stream opens.
+
+## [0.25.0] - 2026-12-07
+
+### Added
+
+- **helpers:** `ttsBroadcast` option on `ClientAudioMixer` and `VoiceAgentSessionHost`, with `setTtsSource(peerId | null)`. The agent TTS of the chosen speaker peer is mixed into every peer's outbound pump (each listener reads its own queue; the pump stays the only writer of its track, pacing unchanged); TTS from any other peer is dropped and counted (`ClientAudioMixer.ttsBroadcastStats()`). Discarding the speaker's TTS (barge-in, `flushTts`) empties every listener's queue. Until a source is set, no agent TTS is heard; the source clears when that peer unregisters.
+- **sdk:** `VoiceAgent.setSharedReplyActive(active)`. A multi-party listener's agent treats another agent's reply as its own playback for barge-in: the VAD barge, the STT-partial token rule, the playback guard (from the moment the flag is set) and speaker-gate held barges all apply unchanged. The barge clears the flag, so a shared reply is interrupted once.
+- **helpers:** shared barge-in for `ttsBroadcast`. The host sets every listener's shared-reply flag while the speaker's agent speaks (cleared on `agent_speaking_end`, hand-over and speaker leave). A listener's `barge_in` empties every listener's queue and flushes the speaker's agent; the listener's `barge_in` is the only interrupt event (a `barge_in` the speaker's agent emits for that flush is not forwarded).
+- **helpers:** `ttsBroadcast` speaker hand-over. When the speaker peer leaves, its in-flight reply is discarded from every listener queue (counted in `ClientAudioMixer.ttsBroadcastStats().handoverDiscardedFrames`), no source is set, and the new host option `onTtsSourceLost({ peerId, discardedFrames })` (SessionPod: `onTtsSourceLost(sessionId, fields)`) tells the embedder to pick a remaining peer with `setTtsSource`. The host never picks one itself. `setTtsSource` to a different peer now discards the old speaker's queued reply everywhere and returns the number of frames discarded, so two replies never overlap; setting the current source again is a no-op.
+- **signaling:** Optional `resume` flag on the `join` frame (`SignalingClientOptions.resume`). Only `true` is kept; any other value is treated as absent, never rejected. The server now announces each joining peer with its validated `participantKind` and, when the join carried it, `resume: true` on `peer-joined`. `SignalingClient` passes both to `peer-joined` listeners as a second argument (`PeerJoinedInfo`). Older clients and servers ignore the extra fields.
+- **signaling:** `SignalingClientOptions.participantKind` sends the join's `participantKind`.
+- **helpers:** `defaultMixGroupId` option on `VoiceAgentSessionHost`: every voice peer joins that mix group when it registers, so the peers of one session hear each other (never themselves) plus the agent. `createMixGroup`, `addClientToMix` and `removeClientFromMix` now work in `voice` mode as well as `voice+data` (data-only throws `MIX_GROUPS_REQUIRE_VOICE`); the other mix APIs still require `voice+data`.
+- **helpers:** `SessionPod` passes `ttsBroadcast` to each session's host and `defaultMixGroupId` as `"<prefix>:<sessionId>"` (`sessionMixGroupId`), so peers of different sessions never share a group on a pod-wide mix graph. `SessionPod.setTtsSource(sessionId, clientId | null)` picks a session's speaker.
+
+- **sdk:** `transcribePcm(config, pcm, sampleRate, options?)` in `@node-webrtc-rust/sdk/voice` transcribes a recorded clip (a voice note, up to 10 minutes) in one call, with the same STT settings as `VoiceAgent`. The clip is resampled, sent without real-time pacing and finalized so the last word is never cut. Works with local Sherpa, OpenAI file transcription models, Groq and Azure (clips up to 60 s); vendors that only offer a realtime streaming socket reject with `unsupported_vendor`. Failures are a typed `TranscribePcmError` (`invalid_input`, `vendor_rate_limited`, `vendor_key_invalid`, `vendor_timeout`, `vendor_error`, `unsupported_vendor`) whose message never contains the API key.
+
+### Changed
+
+- **helpers:** `VoiceAgentSessionHost` resumes a phone peer after a signaling-only drop. When a peer re-joins with the same `peerId`, `participantKind: "phone"` and `resume: true` while its peer connection is still `connected` (ICE connected, completed or disconnected), the host re-attaches signaling to the existing session. It keeps the same peer connection, VoiceAgent, mix membership and tracks, sends no new offer, and does not call `onPeerDisconnected` / `onPeerConnected`. Any other re-join (no `resume`, a browser client, a transport that is down, failed or closed, a client hangup, or a peer already closing) replaces the peer with a fresh offer, as before. Browser clients that reconnect with a new peer connection keep working unchanged.
+- **helpers:** `VoiceAgentSessionHost` never re-offers a `phone` peer after a transport loss (a SIP leg cannot take a re-offer); `transportDisconnectGraceMs` bounds its recovery and closes it if ICE does not return. Browser peers are re-offered as before.
+
+### Fixed
+
+- **vendor-openai:** A failed file transcription request (connect error or non-2xx response) while `poll_transcript` was waiting is now returned as an error instead of an empty result with no text and no error.
+
 ## [0.24.0] - 2026-12-07
 
 ### Added

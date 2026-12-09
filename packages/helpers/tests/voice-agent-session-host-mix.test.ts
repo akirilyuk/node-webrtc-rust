@@ -162,11 +162,81 @@ describe('VoiceAgentSessionHost mix APIs', () => {
     expect(host.getClientMixer()!.ttsBroadcastStats()).toEqual({
       enabled: true,
       source: 'A',
+      audience: 'all',
       droppedFrames: 0,
       handoverDiscardedFrames: 0,
     })
     host.setTtsSource(null)
     expect(host.getClientMixer()!.ttsBroadcastStats().source).toBeNull()
+  })
+
+  it("N6: 'self' audience sets no shared-reply flag and a listener's barge neither flushes nor is dropped; 'all' keeps both", async () => {
+    const host = createHost('voice', createMockMixGraph(), undefined, { ttsBroadcast: true })
+    const agent = (): Record<string, unknown> => ({
+      setSharedReplyActive: vi.fn(async () => undefined),
+      flushTts: vi.fn(async () => undefined),
+    })
+    const sessions = new Map<string, Record<string, unknown>>()
+    for (const id of ['A', 'B']) sessions.set(id, { agent: agent(), bargeFlushesTts: true })
+    ;(host as unknown as { sessions: unknown }).sessions = sessions
+    const h = host as unknown as {
+      onBroadcastSpeechEvent(peer: string, session: unknown, event: { type: string }): boolean
+      resolveParticipantId: (id: string) => string
+      setTtsSource(id: string | null, o?: { audience?: 'all' | 'self' }): number
+    }
+    h.resolveParticipantId = (id) => id
+    const calls = (id: string, fn: string): number =>
+      (sessions.get(id)!.agent as Record<string, ReturnType<typeof vi.fn>>)[fn]!.mock.calls.length
+    /** Flag-on calls only: setTtsSource resets the flags to false on a source change. */
+    const flagOn = async (id: string): Promise<number> => {
+      await sessions.get(id)!.sharedReplyChain
+      const fn = (sessions.get(id)!.agent as Record<string, ReturnType<typeof vi.fn>>)
+        .setSharedReplyActive!
+      return fn.mock.calls.filter((c) => c[0] === true).length
+    }
+
+    // 'self' on A: A starts speaking → B gets no flag; B's barge → no flush, forwarded as speech.
+    h.setTtsSource('A', { audience: 'self' })
+    expect(h.onBroadcastSpeechEvent('A', sessions.get('A'), { type: 'agent_speaking_start' })).toBe(
+      true,
+    )
+    expect(h.onBroadcastSpeechEvent('B', sessions.get('B'), { type: 'barge_in' })).toBe(true)
+    expect(await flagOn('B')).toBe(0)
+    expect(calls('A', 'flushTts')).toBe(0)
+    expect(sessions.get('A')!.sharedBargeTaken).toBe(false)
+
+    // 'all' on A: B gets the flag, and B's barge flushes A once (second barge dropped).
+    h.setTtsSource('A', { audience: 'all' })
+    h.onBroadcastSpeechEvent('A', sessions.get('A'), { type: 'agent_speaking_start' })
+    expect(await flagOn('B')).toBeGreaterThanOrEqual(1)
+    expect(h.onBroadcastSpeechEvent('B', sessions.get('B'), { type: 'barge_in' })).toBe(true)
+    expect(calls('A', 'flushTts')).toBe(1)
+    expect(h.onBroadcastSpeechEvent('B', sessions.get('B'), { type: 'barge_in' })).toBe(false)
+    expect(calls('A', 'flushTts')).toBe(1)
+  })
+
+  it('N6: an invalid audience throws before any state changes; null resets to all', () => {
+    const host = createHost('voice', createMockMixGraph(), undefined, { ttsBroadcast: true })
+    host.setTtsSource('A', { audience: 'self' })
+    expect(() => host.setTtsSource('B', { audience: 'target' as never })).toThrow(
+      /invalid audience/,
+    )
+    expect(host.getClientMixer()!.ttsBroadcastStats()).toMatchObject({
+      source: 'A',
+      audience: 'self',
+    })
+    expect(() => host.setTtsSource(null, { audience: 'bogus' as never })).toThrow(
+      /invalid audience/,
+    )
+    expect(host.getClientMixer()!.ttsBroadcastStats()).toMatchObject({
+      source: 'A',
+      audience: 'self',
+    })
+    host.setTtsSource(null)
+    expect(host.getClientMixer()!.ttsBroadcastStats()).toMatchObject({
+      source: null,
+      audience: 'all',
+    })
   })
 
   it('N3: the speaker leaving reports onTtsSourceLost once; a non-speaker leaving does not', () => {

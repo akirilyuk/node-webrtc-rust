@@ -5864,6 +5864,12 @@ mod tests {
 
     /// (c) Flag on: a caller -> other split leaves U1 reporting one window, not re-checked; the
     /// other key (U2) starts fresh.
+    ///
+    /// Key 2's counters are read after its `begin` but one frame before its first window is
+    /// complete, so no key-2 check can be in flight while they are read. The verifier task
+    /// scores that window as soon as it is sent; reading after the full window raced it (CI run
+    /// 48063765862 read `windows_scored(2) == 1`). The last frame then sends the window, and the
+    /// score that lands is key 2's own window 1.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn flag_on_caller_to_other_split_u1_reports_one_window() {
         let (gate, got) =
@@ -5873,9 +5879,23 @@ mod tests {
         assert!(!gate.rechecked(1));
         assert_eq!(gate.windows_scored(1), 1);
         assert_eq!(gate.watch_windows_scored(1), 2);
-        start(&gate, 2, 10);
+        start(&gate, 2, 9);
         assert!(!gate.rechecked(2));
         assert_eq!(gate.windows_scored(2), 0);
+        assert_eq!(gate.watch_windows_scored(2), 0);
+        gate.push_frame(&[2_u8; FRAME]);
+        for _ in 0..1000 {
+            if gate.windows_scored(2) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            gate.windows_scored(2),
+            1,
+            "key 2's first window is its window 1"
+        );
+        assert!(!gate.rechecked(2));
         assert_eq!(gate.watch_windows_scored(2), 0);
     }
 

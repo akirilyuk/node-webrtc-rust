@@ -12,10 +12,12 @@
 //!
 //! - Main voice: `vits-piper-en_US-amy-low` (`--main-tts`), sid 0. Main text = the phrases of
 //!   `--phrases` with `below075 == 0` and `keywordMissing` 0 or null (a clean entry in the checked-in
-//!   3000-run sweep), so recognized text is a valid oracle.
+//!   3000-run sweep) and no `sweepResults[]` entry (a requalification sweep) with `below075` above
+//!   0, so recognized text is a valid oracle.
 //!   S3 caller turns use only those that also have a clean `phrase_sweep --babble` entry (1000
-//!   rolls at -20 and -26 dBFS over babble 15 dB below, zero misses; [`s3_phrases`]): S3 judges
-//!   them over babble, which the clean sweep does not cover.
+//!   rolls at -20 and -26 dBFS over babble 15 dB below, zero misses, also in every
+//!   `babble.sweepResults[]` requalification sweep; [`s3_phrases`]): S3 judges them over babble,
+//!   which the clean sweep does not cover.
 //! - Other voices (Piper bundles under `--voices-root`, default: the parent of `--models`), split
 //!   so a threshold is never tuned on the voices it is tested on:
 //!   - tune set: `en_US-ryan-medium`, `en_US-kristin-medium`, `en_US-hfc_male-medium`,
@@ -255,7 +257,15 @@ fn qualified_phrases(json_text: &str) -> Result<Vec<String>, String> {
             entry.get("keywordMissing"),
             None | Some(Json::Null) | Some(Json::Num(0.0))
         );
-        if below && keyword_ok {
+        // A requalification sweep with a similarity miss excludes the phrase. Keyword misses are
+        // ignored on purpose: the scene judges by similarity, not by the record's keyword.
+        let requal_ok = match entry.get("sweepResults") {
+            Some(Json::Arr(sweeps)) => sweeps
+                .iter()
+                .all(|s| matches!(s.get("below075"), Some(Json::Num(n)) if *n == 0.0)),
+            _ => true,
+        };
+        if below && keyword_ok && requal_ok {
             out.push(phrase);
         }
     }
@@ -288,6 +298,18 @@ fn babble_clean(entry: &Json) -> bool {
     let Some(Json::Arr(levels)) = babble.get("levels") else {
         return false;
     };
+    // Every requalification babble sweep must be clean too.
+    if let Some(Json::Arr(sweeps)) = babble.get("sweepResults") {
+        let all_clean = sweeps.iter().all(|sweep| match sweep.get("levels") {
+            Some(Json::Arr(levels)) => levels
+                .iter()
+                .all(|l| matches!(l.get("misses"), Some(Json::Num(m)) if *m == 0.0)),
+            _ => false,
+        });
+        if !all_clean {
+            return false;
+        }
+    }
     BABBLE_SWEEP_LEVELS.iter().all(|want| {
         levels.iter().any(|level| {
             matches!(level.get("callerDb"), Some(Json::Num(db)) if *db == f64::from(*want))
@@ -2335,6 +2357,32 @@ mod tests {
             {"phrase":"d","below075":0,"keywordMissing":2},
             {"phrase":"e","below075":0,"keywordMissing":0}]}"#;
         assert_eq!(qualified_phrases(json).unwrap(), vec!["a \"b\"", "e"]);
+    }
+
+    #[test]
+    fn requal_sweep_misses_exclude_phrase() {
+        let entry = |sweep: &str| {
+            format!("{{\"phrase\":\"p\",\"below075\":0,\"keywordMissing\":0,\"sweepResults\":[{sweep}]}}")
+        };
+        let json =
+            |e: String| format!("{{\"phrases\":[{e},{{\"phrase\":\"other\",\"below075\":0}}]}}");
+        let sim_miss = json(entry("{\"below075\":1,\"keywordMissing\":0}"));
+        assert_eq!(qualified_phrases(&sim_miss).unwrap(), vec!["other"]);
+        let kw_miss = json(entry("{\"below075\":0,\"keywordMissing\":1}"));
+        assert_eq!(qualified_phrases(&kw_miss).unwrap(), vec!["p", "other"]);
+        let level = |misses: u32| {
+            format!("{{\"callerDb\":-20,\"n\":1000,\"misses\":{misses}}},{{\"callerDb\":-26,\"n\":1000,\"misses\":0}}")
+        };
+        let babble = |sweep_misses: u32| {
+            parse_json(&format!(
+                "{{\"phrase\":\"p\",\"babble\":{{\"relDb\":-15,\"levels\":[{}],\"sweepResults\":[{{\"seed\":1,\"levels\":[{}]}}]}}}}",
+                level(0),
+                level(sweep_misses)
+            ))
+            .unwrap()
+        };
+        assert!(babble_clean(&babble(0)));
+        assert!(!babble_clean(&babble(1)));
     }
 
     #[test]

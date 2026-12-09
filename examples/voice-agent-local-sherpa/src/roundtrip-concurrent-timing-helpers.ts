@@ -65,32 +65,28 @@ export function evaluateRelativeSpread(
 // Qualified in `stt-phrase-qualification.json`; `alpha` was misheard as "Halfa"/"half a" in 4 of 300 clean syntheses.
 export const LEG_CATALOG = [
   { phrase: 'charlie one two three', keyword: 'charlie' },
-  { phrase: 'bravo four five six', keyword: 'four' },
+  // Not 'bravo four five six' (keyword 'four'): 1 keyword miss in one of two requalification sweeps
+  // of 3000 (stt-phrase-qualification.json), so it no longer decides a leg.
+  { phrase: 'just a moment please', keyword: 'moment' },
   // Not 'delta seven eight nine': "delta" was misheard ("fell to", "belt a") in 5 of 3000 clean
   // syntheses (stt-phrase-qualification.json).
   // Not 'victor seven eight nine' as a judged leg: with speech onset at the agent's 450-650 ms
   // (phrase_sweep --lead-range-ms agent) "victor" went missing in 1 of 3000 clean syntheses.
   { phrase: 'golf sixteen seventeen eighteen', keyword: 'sixteen' },
-  { phrase: 'echo ten eleven twelve', keyword: 'ten' },
-  { phrase: 'foxtrot thirteen fourteen fifteen', keyword: 'thirteen' },
-  { phrase: 'victor seven eight nine', keyword: 'victor' },
+  // Not 'echo ten eleven twelve' (keyword 'ten'): the keyword went missing in 16 and 18 of two
+  // 3000-synthesis sweeps.
+  // Not 'foxtrot thirteen fourteen fifteen' (keyword 'thirteen'): missing in 4 and 6 of two
+  // 3000-synthesis sweeps.
 ] as const
 
 /**
- * Known Sherpa STT confusions for concurrent-roundtrip keywords.
- * Keys and values are matched after {@link normalizeForKeyword}.
+ * Whole-token match on the normalized text, like `phrase_sweep` (`keyword_is_token`): "Echo tend"
+ * does not contain "ten" and "momentous" does not contain "moment". No aliases: a misrecognition is
+ * not accepted by widening the oracle (rule `stt-test-phrase-qualified`).
  */
-const KEYWORD_ALIASES: Record<string, readonly string[]> = {
-  // "four" and "for" are homophones; STT cannot tell them apart (test.wrong-oracle).
-  four: ['for'],
-}
-
 export function finalContainsKeyword(finalText: string, keyword: string): boolean {
-  const haystack = normalizeForKeyword(finalText)
-  const needle = normalizeForKeyword(keyword)
-  if (haystack.includes(needle)) return true
-  const aliases = KEYWORD_ALIASES[needle] ?? []
-  return aliases.some((alias) => haystack.includes(normalizeForKeyword(alias)))
+  const haystack = ` ${normalizeForKeyword(finalText)} `
+  return haystack.includes(` ${normalizeForKeyword(keyword)} `)
 }
 
 function normalizeForKeyword(text: string): string {

@@ -22,8 +22,10 @@ export { debugEvent, debugFn, isDebugEnabled, setDebugEnabled } from './debug'
 export { assertSdpHasIceCredentials, describeSdpIce } from './sdp-ice-guard'
 export { opusStereoPreference } from './opus-fmtp'
 export { prewarmIceServers } from './prewarm-ice-servers'
+export { DtlsRoleChangeError, InvalidDtlsRoleError } from './RTCPeerConnection'
 export type { SdpIceKind, SdpIceMeta } from './sdp-ice-guard'
 export {
+  AnswerIceCredentialsMissingError,
   ensureLocalDescriptionHasIceCredentials,
   LOCAL_DESCRIPTION_ICE_MAX_RETRIES,
 } from './local-description-ice'

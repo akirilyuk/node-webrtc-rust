@@ -24,11 +24,30 @@ interface PeerPairHandles {
   clientSig: SignalingClient
 }
 
+/**
+ * Everything a test run created. {@link connectPeerPair} registers each pair and track here
+ * as soon as it exists, so a connect that throws (timeout) still leaves them to
+ * {@link releaseResources}. Leaked peers kept ICE running into the next test.
+ */
+interface CreatedResources {
+  pairs: PeerPairHandles[]
+  tracks: Array<LocalAudioTrack | RemoteAudioTrack>
+}
+
+interface ConnectOptions {
+  /** Bound on each `waitForConnection` (default: the helper's 20 s). */
+  connectTimeoutMs?: number
+  /** Puts the receiver in another room so the pair never negotiates (timeout test). */
+  receiverRoom?: string
+}
+
 async function connectPeerPair(
   wsUrl: string,
   room: string,
   clientId: string,
   role: 'client-sends' | 'host-sends',
+  created: CreatedResources,
+  options: ConnectOptions = {},
 ): Promise<{
   pair: PeerPairHandles
   hostOutbound?: LocalAudioTrack
@@ -38,6 +57,9 @@ async function connectPeerPair(
 }> {
   const hostPc = new RTCPeerConnection(defaultIceConfig)
   const clientPc = new RTCPeerConnection(defaultIceConfig)
+  // Registered before anything below can throw; the signaling clients are filled in next.
+  const pair = { hostPc, clientPc } as PeerPairHandles
+  created.pairs.push(pair)
 
   let hostOutbound: LocalAudioTrack | undefined
   let clientOutbound: LocalAudioTrack | undefined
@@ -50,6 +72,7 @@ async function connectPeerPair(
     role === 'client-sends' ? `${clientId}-out` : `${clientId}-host-out`,
     `stream-${clientId}`,
   )
+  created.tracks.push(outbound)
   await senderPc.addTrack(outbound)
   if (role === 'client-sends') {
     clientOutbound = outbound
@@ -57,16 +80,19 @@ async function connectPeerPair(
     hostOutbound = outbound
   }
 
+  const receiverRoom = options.receiverRoom ?? room
   const hostSig = new SignalingClient({
     url: wsUrl,
-    room,
+    room: role === 'client-sends' ? receiverRoom : room,
     peerId: `host-${clientId}`,
   })
   const clientSig = new SignalingClient({
     url: wsUrl,
-    room,
+    room: role === 'client-sends' ? room : receiverRoom,
     peerId: clientId,
   })
+  pair.hostSig = hostSig
+  pair.clientSig = clientSig
 
   const senderSig = role === 'client-sends' ? clientSig : hostSig
   const receiverSig = role === 'client-sends' ? hostSig : clientSig
@@ -83,11 +109,12 @@ async function connectPeerPair(
 
   await senderSig.connect()
   await receiverSig.connect()
-  await waitForConnection(senderPc)
-  await waitForConnection(receiverPc)
+  await waitForConnection(senderPc, options.connectTimeoutMs)
+  await waitForConnection(receiverPc, options.connectTimeoutMs)
 
   await outbound.writeSample(Buffer.alloc(960), 5)
   const inbound = await remoteTrackPromise
+  created.tracks.push(inbound)
   if (role === 'client-sends') {
     hostInbound = inbound
   } else {
@@ -95,7 +122,7 @@ async function connectPeerPair(
   }
 
   return {
-    pair: { hostPc, clientPc, hostSig, clientSig },
+    pair,
     hostOutbound,
     hostInbound,
     clientOutbound,
@@ -125,13 +152,17 @@ function setupMixGraph(c1X: number, c3X: number): AudioMixGraph {
 async function closePeerPair(pair: PeerPairHandles): Promise<void> {
   await Promise.all([pair.hostPc.closeAsync(), pair.clientPc.closeAsync()])
   await Promise.all([waitForClosed(pair.hostPc), waitForClosed(pair.clientPc)])
-  pair.hostSig.disconnect()
-  pair.clientSig.disconnect()
+  pair.hostSig?.disconnect()
+  pair.clientSig?.disconnect()
 }
 
-function stopTracks(...tracks: Array<LocalAudioTrack | RemoteAudioTrack | undefined>): void {
-  for (const track of tracks) {
-    track?.stop()
+/** Stops every created track, then closes every created pair (each pair once). */
+async function releaseResources(created: CreatedResources): Promise<void> {
+  for (const track of created.tracks) {
+    track.stop()
+  }
+  for (const pair of created.pairs) {
+    await closePeerPair(pair)
   }
 }
 
@@ -158,11 +189,14 @@ async function runThreePeerPositionalMix(
   await server.listen(0, '127.0.0.1')
   const wsUrl = `ws://127.0.0.1:${server.port}`
 
-  const c1 = await connectPeerPair(wsUrl, `mix-three-${runId}-c1`, 'c1', 'client-sends')
-  const c2 = await connectPeerPair(wsUrl, `mix-three-${runId}-c2`, 'c2', 'host-sends')
-  const c3 = await connectPeerPair(wsUrl, `mix-three-${runId}-c3`, 'c3', 'client-sends')
+  const created: CreatedResources = { pairs: [], tracks: [] }
 
   try {
+    // Inside the try: a connect that times out still closes every peer created so far.
+    const c1 = await connectPeerPair(wsUrl, `mix-three-${runId}-c1`, 'c1', 'client-sends', created)
+    const c2 = await connectPeerPair(wsUrl, `mix-three-${runId}-c2`, 'c2', 'host-sends', created)
+    const c3 = await connectPeerPair(wsUrl, `mix-three-${runId}-c3`, 'c3', 'client-sends', created)
+
     expect(c1.clientOutbound).toBeDefined()
     expect(c1.hostInbound).toBeDefined()
     expect(c2.hostOutbound).toBeDefined()
@@ -213,17 +247,7 @@ async function runThreePeerPositionalMix(
 
     assertTwoSinePanSides(Int16Array.from(left), Int16Array.from(right), expect440OnRight)
   } finally {
-    stopTracks(
-      c1.clientOutbound,
-      c1.hostInbound,
-      c2.hostOutbound,
-      c2.clientInbound,
-      c3.clientOutbound,
-      c3.hostInbound,
-    )
-    await closePeerPair(c1.pair)
-    await closePeerPair(c2.pair)
-    await closePeerPair(c3.pair)
+    await releaseResources(created)
     await server.close()
   }
 }
@@ -236,4 +260,43 @@ describe('three-peer WebRTC positional mix', () => {
   test('swapped source poses flip stereo sides over three-peer WebRTC path', async () => {
     await runThreePeerPositionalMix('swap', -3, 3, false)
   }, 90_000)
+
+  test('a connect that times out still closes every created peer, with ICE state in the error', async () => {
+    const server = new SignalingServer({ port: 0 })
+    await server.listen(0, '127.0.0.1')
+    const wsUrl = `ws://127.0.0.1:${server.port}`
+    const created: CreatedResources = { pairs: [], tracks: [] }
+    try {
+      // c1 connects; c2's receiver sits in another room, so c2 never negotiates and times out.
+      await connectPeerPair(wsUrl, 'mix-three-timeout-c1', 'c1', 'client-sends', created)
+      const error = await connectPeerPair(
+        wsUrl,
+        'mix-three-timeout-c2',
+        'c2',
+        'host-sends',
+        created,
+        {
+          connectTimeoutMs: 500,
+          receiverRoom: 'mix-three-timeout-elsewhere',
+        },
+      ).then(
+        () => undefined,
+        (e: unknown) => e,
+      )
+      expect(error).toBeInstanceOf(Error)
+      const message = (error as Error).message
+      expect(message).toMatch(/^timed out waiting for connection \(state=new\)/)
+      expect(message).toContain('iceConnectionState=new')
+      expect(message).toContain('iceGatheringState=')
+      expect(message).toMatch(/selectedPair=none pairs=0|pairs=unavailable/)
+      expect(created.pairs).toHaveLength(2)
+    } finally {
+      await releaseResources(created)
+      await server.close()
+    }
+    for (const pair of created.pairs) {
+      expect(pair.hostPc.connectionState).toBe('closed')
+      expect(pair.clientPc.connectionState).toBe('closed')
+    }
+  }, 30_000)
 })

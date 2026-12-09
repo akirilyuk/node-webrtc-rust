@@ -96,6 +96,7 @@ describe('ClientAudioMixer ttsBroadcast (JS pump)', () => {
     expect(mixer.ttsBroadcastStats()).toEqual({
       enabled: true,
       source: 'a',
+      audience: 'all',
       droppedFrames: 0,
       handoverDiscardedFrames: 0,
     })
@@ -227,5 +228,63 @@ describe('ClientAudioMixer ttsBroadcast (JS pump)', () => {
     mixer.setTtsSource('a')
     mixer.unregisterPeer('a')
     expect(mixer.ttsBroadcastStats().source).toBeNull()
+  })
+
+  it("audience 'self': only the source's own pump hears the reply, the others get no frame", async () => {
+    const mixer = new ClientAudioMixer({ graph: createSilentGraph(), ttsBroadcast: true })
+    const a = addListener(mixer, 'a')
+    const b = addListener(mixer, 'b')
+    const c = addListener(mixer, 'c')
+    mixer.setTtsSource('b', { audience: 'self' })
+    expect(mixer.ttsBroadcastStats()).toMatchObject({ source: 'b', audience: 'self' })
+
+    for (let i = 1; i <= 25; i++) {
+      b.sidecar.tee(tagged(i), PCM_FRAME_DURATION_MS)
+      await vi.advanceTimersByTimeAsync(PCM_FRAME_DURATION_MS)
+    }
+    await vi.advanceTimersByTimeAsync(10 * PCM_FRAME_DURATION_MS)
+
+    expect(heard(b)).toEqual(Array.from({ length: 25 }, (_, i) => i + 1))
+    expect(heard(a)).toEqual([])
+    expect(heard(c)).toEqual([])
+    // Same pacing as broadcast: one write per slot, no burst.
+    expect(b.written.length).toBeLessThanOrEqual(35)
+  })
+
+  it('the same peer with a changed audience drops the queued reply (counted)', async () => {
+    const mixer = new ClientAudioMixer({ graph: createSilentGraph(), ttsBroadcast: true })
+    addListener(mixer, 'a')
+    const b = addListener(mixer, 'b')
+    mixer.setTtsSource('b', { audience: 'self' })
+    for (let i = 1; i <= 10; i++) b.sidecar.tee(tagged(i), PCM_FRAME_DURATION_MS)
+    const discarded = mixer.setTtsSource('b', { audience: 'all' })
+    expect(discarded).toBeGreaterThan(0)
+    expect(mixer.ttsBroadcastStats()).toMatchObject({
+      source: 'b',
+      audience: 'all',
+      handoverDiscardedFrames: discarded,
+    })
+  })
+
+  it("setting the same source and audience again is a no-op; 'all' and omitted are the same", () => {
+    const mixer = new ClientAudioMixer({ graph: createSilentGraph(), ttsBroadcast: true })
+    addListener(mixer, 'a')
+    expect(mixer.setTtsSource('a', { audience: 'self' })).toBe(0)
+    expect(mixer.setTtsSource('a', { audience: 'self' })).toBe(0)
+    expect(mixer.ttsBroadcastStats().audience).toBe('self')
+    mixer.setTtsSource(null)
+    expect(mixer.ttsBroadcastStats().audience).toBe('all')
+    mixer.setTtsSource('a')
+    expect(mixer.ttsBroadcastStats().audience).toBe('all')
+  })
+
+  it('an invalid audience throws and changes nothing', () => {
+    const mixer = new ClientAudioMixer({ graph: createSilentGraph(), ttsBroadcast: true })
+    addListener(mixer, 'a')
+    mixer.setTtsSource('a')
+    expect(() => mixer.setTtsSource('a', { audience: 'target' as never })).toThrow(
+      /invalid audience/,
+    )
+    expect(mixer.ttsBroadcastStats()).toMatchObject({ source: 'a', audience: 'all' })
   })
 })

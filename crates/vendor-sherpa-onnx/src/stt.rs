@@ -31,6 +31,26 @@ pub(crate) const SAMPLE_RATE: i32 = 16_000;
 /// same padding before `InputFinished`, so offline replays decode like the product.
 pub const FINALIZE_TAIL_PADDING_MS: usize = 640;
 
+/// Zeros fed to every new utterance stream before its first audio. The Kroko English streaming
+/// zipformer can emit no token at all for an utterance whose speech starts at the stream's first
+/// sample: a 2 s "kilo nineteen twenty thirty" clip decoded to "" with no lead-in (also with 3 s
+/// of trailing zeros and the raw recognizer) and to "Hilo nineteen twenty thirty" with 100 or
+/// 300 ms (600 ms lost two words). The product reaches that shape: a speaker split seeds the
+/// next utterance with the post-split speech, and a retained short burst or a pre-roll ring that
+/// still holds the previous utterance starts the stream on speech. Cost: the first partial of an
+/// utterance needs 100 ms more stream audio; the final is unaffected beyond at most one decode
+/// step, because the finalize flush pads to the chunk grid anyway.
+pub const STREAM_LEAD_IN_MS: usize = 100;
+
+/// A fresh STT stream for a new utterance, primed with `STREAM_LEAD_IN_MS` of zeros. Every
+/// utterance stream (session open, after finalize, after abandon) and the replay tools use it.
+pub fn new_utterance_stream(recognizer: &OnlineRecognizer) -> OnlineStream {
+    let stream = recognizer.create_stream();
+    let lead_in = vec![0.0_f32; SAMPLE_RATE as usize * STREAM_LEAD_IN_MS / 1000];
+    stream.accept_waveform(SAMPLE_RATE, &lead_in);
+    stream
+}
+
 static SHERPA_PUSH_COUNT: AtomicU64 = AtomicU64::new(0);
 static SHERPA_GET_RESULT_COUNT: AtomicU64 = AtomicU64::new(0);
 static SHERPA_POLL_BLOCKING_HOPS: AtomicU64 = AtomicU64::new(0);
@@ -207,7 +227,7 @@ impl SttSessionState {
         if !text.is_empty() {
             self.pending.push_back(SttTranscript::Final(text));
         }
-        self.stream = recognizer.create_stream();
+        self.stream = new_utterance_stream(recognizer);
         self.last_emitted_text.clear();
         self.decoded_since_result = false;
         self.unread
@@ -414,7 +434,7 @@ impl SherpaStt {
         let shared = pool.get_or_create_stt(config)?;
         // Acquire before create_stream so a panic/error during stream init still decrements.
         let active = shared.track_session();
-        let stream = shared.create_stream();
+        let stream = shared.with_recognizer(new_utterance_stream);
         voice_debug("sherpa OnlineRecognizer ready (pooled)");
         Ok(SttSessionState {
             shared,
@@ -617,7 +637,7 @@ impl SttProvider for SherpaStt {
             let Some(session) = guard.session.as_mut() else {
                 return Ok(true);
             };
-            session.stream = session.shared.create_stream();
+            session.stream = session.shared.with_recognizer(new_utterance_stream);
             session.pending.clear();
             session.last_emitted_text.clear();
             session.decoded_since_result = false;

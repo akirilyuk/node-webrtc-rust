@@ -128,7 +128,7 @@ pub fn read_wav(path: &Path) -> Result<Vec<f32>, String> {
 }
 
 pub fn recognize(recognizer: &OnlineRecognizer, samples: &[f32]) -> String {
-    let stream = recognizer.create_stream();
+    let stream = node_webrtc_rust_vendor_sherpa_onnx::new_utterance_stream(recognizer);
     for chunk in samples.chunks(CHUNK_SAMPLES) {
         stream.accept_waveform(SAMPLE_RATE, chunk);
         while recognizer.is_ready(&stream) {

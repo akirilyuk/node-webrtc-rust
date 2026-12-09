@@ -181,10 +181,10 @@ impl Stream {
     /// Returns `(0, PayloadProtocolIdentifier::Unknown)` if the reading half of this stream is shutdown or it (the stream) was reset.
     pub async fn read_sctp(&self, p: &mut [u8]) -> Result<(usize, PayloadProtocolIdentifier)> {
         loop {
-            if self.read_shutdown.load(Ordering::SeqCst) {
-                return Ok((0, PayloadProtocolIdentifier::Unknown));
-            }
-
+            // Local change (README-vendored.md): read the reassembly queue before honouring
+            // `read_shutdown`. A peer's stream reset can be processed before this reader runs;
+            // upstream returned EOF then and dropped a message that had already arrived (a
+            // data channel's last message before close). EOF only when shut down and empty.
             let result = {
                 let mut reassembly_queue = self.reassembly_queue.lock().await;
                 reassembly_queue.read(p)
@@ -192,6 +192,9 @@ impl Stream {
 
             match result {
                 Ok(_) | Err(Error::ErrShortBuffer { .. }) => return result,
+                Err(_) if self.read_shutdown.load(Ordering::SeqCst) => {
+                    return Ok((0, PayloadProtocolIdentifier::Unknown));
+                }
                 Err(_) => {
                     // wait for the next chunk to become available
                     self.read_notifier.notified().await;

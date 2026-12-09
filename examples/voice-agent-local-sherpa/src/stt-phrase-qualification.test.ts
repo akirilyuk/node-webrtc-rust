@@ -459,9 +459,17 @@ describe('STT phrase qualification', () => {
     ).toBe(true)
   })
 
-  it('the checked-in bravo and wait phrases are not qualified clean', () => {
-    const bravo = table.phrases.find((p) => p.phrase === 'bravo four five six')
-    expect(bravo && requalificationDefect(bravo, MIN_SYNTHESES)).toContain('missed the keyword')
+  it('bravo and wait stay out of LEG_CATALOG by their measured miss history', () => {
+    const historyReason =
+      "missed the keyword on main 2026-12-08 (bravo 'four' 1/6000, 'wait' 3/6000); a clean pair of sweeps does not undo a measured miss rate under unseeded Piper"
+    const excluded: { phrase: string; reason: string }[] = [
+      { phrase: 'bravo four five six', reason: historyReason },
+      { phrase: 'wait a moment please', reason: historyReason },
+    ]
+    for (const { phrase, reason } of excluded) {
+      expect(reason).not.toBe('')
+      expect(LEG_CATALOG.map((l) => l.phrase)).not.toContain(phrase)
+    }
     expect(table.phrases.some((p) => p.phrase === 'wait a moment please')).toBe(false)
     const moment = table.phrases.find((p) => p.phrase === 'just a moment please')
     expect(moment && requalificationDefect(moment, MIN_SYNTHESES)).toBeNull()

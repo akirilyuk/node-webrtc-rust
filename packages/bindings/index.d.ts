@@ -680,7 +680,9 @@ export declare class JsRtcDataChannel {
   get id(): number
   get readyState(): string
   bufferedAmount(): Promise<number>
+  /** Sends a message. Sends reach the native channel in call order. */
   send(data: string | Buffer): Promise<void>
+  /** Closes the channel after every earlier `send()` reached the native channel (bounded). */
   close(): Promise<void>
   setBufferedAmountLowThreshold(threshold: number): void
   setOnBufferedAmountLow(callback: (...args: any[]) => any): void

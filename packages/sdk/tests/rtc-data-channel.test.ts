@@ -113,3 +113,27 @@ describe('RTCDataChannel.nativeReady', () => {
     }
   })
 })
+
+describe('RTCDataChannel.close', () => {
+  test('a native open after close() does not reopen the channel', () => {
+    let openCb: ((err: Error | null) => void) | undefined
+    const channel = new RTCDataChannel(
+      createMockNative({
+        readyState: 'connecting',
+        setOnOpen: (cb: (err: Error | null) => void) => {
+          openCb = cb
+        },
+        // The native close never settles: the channel stays in `closing`.
+        close: () => new Promise<void>(() => undefined),
+      }),
+    )
+    channel.onopen = vi.fn()
+
+    channel.close()
+    expect(openCb).toBeDefined()
+    openCb!(null)
+
+    expect(channel.readyState).toBe('closing')
+    expect(channel.onopen).not.toHaveBeenCalled()
+  })
+})

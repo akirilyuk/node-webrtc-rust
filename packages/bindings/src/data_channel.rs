@@ -1,19 +1,20 @@
 //! RTCDataChannel NAPI bindings.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::ThreadsafeFunctionCallMode;
 use napi::JsFunction;
+use napi::JsObject;
 use napi::JsUnknown;
 use napi_derive::napi;
 use node_webrtc_rust_core::{
-    debug_call, DataChannel, DataChannelMessage, DataChannelOptions, DataChannelState,
+    debug_call, CoreError, DataChannel, DataChannelMessage, DataChannelOptions, DataChannelState,
 };
-use tokio::sync::{mpsc, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 use crate::config::{core_err, to_js_unknown};
 use crate::events::{
@@ -70,6 +71,127 @@ impl MessageDeliveryGate {
     }
 }
 
+/// Upper bound on how long `close()` waits for earlier `send()` calls to reach the native channel.
+///
+/// The wait covers the queued sends and the drain of the SCTP send buffer, so it only outlasts
+/// this bound when the peer stops acknowledging. On timeout the close proceeds and is logged.
+const CLOSE_AFTER_SENDS_BOUND: Duration = Duration::from_secs(5);
+/// How often `close()` re-reads the send buffer while it waits for it to drain.
+const CLOSE_DRAIN_POLL: Duration = Duration::from_millis(5);
+/// How often a pending send or close re-reads whether the channel is still open. The bindings own
+/// the channel's only `on_close` handler (it forwards to JS), so the state is polled instead.
+const OPEN_STATE_POLL: Duration = Duration::from_millis(5);
+
+enum SendPayload {
+    Text(String),
+    Binary(Bytes),
+}
+
+enum SendOp {
+    Send {
+        payload: SendPayload,
+        done: oneshot::Sender<std::result::Result<(), CoreError>>,
+    },
+    /// Reached once every op queued before it has finished.
+    Barrier { reached: oneshot::Sender<()> },
+}
+
+/// Runs a data channel's sends in call order, and orders `close()` after them.
+///
+/// Each NAPI async call runs as its own task, so two sends, or a send and a close, used to reach
+/// the native channel in any order. A `session_close` sent right before `close()` was lost when
+/// the close won (`rt.fire-and-forget-dependent-call`). Ops are queued synchronously on the JS
+/// thread, in call order, and one worker hands them to the native channel one at a time.
+struct SendQueue {
+    tx: mpsc::UnboundedSender<SendOp>,
+    /// Sends queued and not yet finished.
+    pending: Arc<AtomicU64>,
+    close_requested: AtomicBool,
+}
+
+impl SendQueue {
+    fn new(inner: Arc<DataChannel>) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<SendOp>();
+        let pending = Arc::new(AtomicU64::new(0));
+        let worker_pending = Arc::clone(&pending);
+        napi::bindgen_prelude::spawn(async move {
+            while let Some(op) = rx.recv().await {
+                match op {
+                    SendOp::Send { payload, done } => {
+                        let send = async {
+                            match payload {
+                                SendPayload::Text(text) => inner.send_text(&text).await,
+                                SendPayload::Binary(bytes) => inner.send_binary(bytes).await,
+                            }
+                        };
+                        let result = match inner.ready_state() {
+                            // A native send on a dead association never returns: race it against
+                            // the channel leaving open, and reject it then.
+                            DataChannelState::Open => tokio::select! {
+                                result = send => result,
+                                () = wait_until_not_open(&inner) => Err(closed_for_send(inner.label())),
+                            },
+                            // Core rejects a send on a channel that is not open yet.
+                            DataChannelState::Connecting => send.await,
+                            // Every send queued behind a close is rejected without touching the
+                            // native channel, so the queue drains at once.
+                            DataChannelState::Closing | DataChannelState::Closed => {
+                                Err(closed_for_send(inner.label()))
+                            }
+                        };
+                        worker_pending.fetch_sub(1, Ordering::SeqCst);
+                        let _ = done.send(result);
+                    }
+                    SendOp::Barrier { reached } => {
+                        let _ = reached.send(());
+                    }
+                }
+            }
+        });
+        Self {
+            tx,
+            pending,
+            close_requested: AtomicBool::new(false),
+        }
+    }
+
+    /// Queues a send. `None` when the channel was already closed by `close()`.
+    fn enqueue_send(
+        &self,
+        payload: SendPayload,
+    ) -> Option<oneshot::Receiver<std::result::Result<(), CoreError>>> {
+        if self.close_requested.load(Ordering::SeqCst) {
+            return None;
+        }
+        let (done, rx) = oneshot::channel();
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.tx.send(SendOp::Send { payload, done }).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(rx)
+    }
+
+    /// Marks the channel closed for new sends and queues a barrier behind every earlier send.
+    fn enqueue_close(&self) -> oneshot::Receiver<()> {
+        self.close_requested.store(true, Ordering::SeqCst);
+        let (reached, rx) = oneshot::channel();
+        let _ = self.tx.send(SendOp::Barrier { reached });
+        rx
+    }
+}
+
+/// Resolves once the channel is no longer open (closing, closed, or its transport died).
+async fn wait_until_not_open(inner: &DataChannel) {
+    while inner.ready_state() == DataChannelState::Open {
+        tokio::time::sleep(OPEN_STATE_POLL).await;
+    }
+}
+
+fn closed_for_send(label: &str) -> CoreError {
+    CoreError::InvalidState(format!("data channel '{label}' is closed"))
+}
+
 /// WebRTC data channel exposed to JavaScript.
 #[napi]
 pub struct JsRTCDataChannel {
@@ -80,18 +202,22 @@ pub struct JsRTCDataChannel {
     error_wired: Mutex<bool>,
     buffered_amount_low_wired: Mutex<bool>,
     message_gate: Arc<MessageDeliveryGate>,
+    send_queue: SendQueue,
 }
 
 impl JsRTCDataChannel {
     pub(crate) fn new(inner: DataChannel) -> Self {
+        let inner = Arc::new(inner);
+        let send_queue = SendQueue::new(Arc::clone(&inner));
         Self {
-            inner: Arc::new(inner),
+            inner,
             open_wired: Mutex::new(false),
             message_wired: Mutex::new(false),
             close_wired: Mutex::new(false),
             error_wired: Mutex::new(false),
             buffered_amount_low_wired: Mutex::new(false),
             message_gate: Arc::new(MessageDeliveryGate::new()),
+            send_queue,
         }
     }
 }
@@ -123,42 +249,104 @@ impl JsRTCDataChannel {
         Ok(self.inner.buffered_amount().await as u32)
     }
 
-    #[napi]
-    pub async fn send(&self, data: Either<String, Buffer>) -> Result<()> {
-        match &data {
-            Either::A(text) => debug_call!(
-                "bindings::data_channel",
-                "send",
-                "label={}, text_bytes={}",
-                self.inner.label(),
-                text.len()
-            ),
-            Either::B(buffer) => debug_call!(
-                "bindings::data_channel",
-                "send",
-                "label={}, binary_bytes={}",
-                self.inner.label(),
-                buffer.len()
-            ),
-        }
-        match data {
-            Either::A(text) => self.inner.send_text(&text).await.map_err(core_err),
-            Either::B(buffer) => {
-                let bytes = Bytes::copy_from_slice(buffer.as_ref());
-                self.inner.send_binary(bytes).await.map_err(core_err)
+    /// Sends a message. Sends reach the native channel in call order.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn send(&self, env: Env, data: Either<String, Buffer>) -> Result<JsObject> {
+        let payload = match data {
+            Either::A(text) => {
+                debug_call!(
+                    "bindings::data_channel",
+                    "send",
+                    "label={}, text_bytes={}",
+                    self.inner.label(),
+                    text.len()
+                );
+                SendPayload::Text(text)
             }
-        }
+            Either::B(buffer) => {
+                debug_call!(
+                    "bindings::data_channel",
+                    "send",
+                    "label={}, binary_bytes={}",
+                    self.inner.label(),
+                    buffer.len()
+                );
+                SendPayload::Binary(Bytes::copy_from_slice(buffer.as_ref()))
+            }
+        };
+        let label = self.inner.label().to_string();
+        let queued = self.send_queue.enqueue_send(payload);
+        env.execute_tokio_future(
+            async move {
+                let Some(done) = queued else {
+                    return Err(core_err(closed_for_send(&label)));
+                };
+                match done.await {
+                    Ok(result) => result.map_err(core_err),
+                    Err(_) => Err(core_err(closed_for_send(&label))),
+                }
+            },
+            |env, ()| env.get_undefined(),
+        )
     }
 
-    #[napi]
-    pub async fn close(&self) -> Result<()> {
+    /// Closes the channel after every earlier `send()` reached the native channel (bounded).
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn close(&self, env: Env) -> Result<JsObject> {
         debug_call!(
             "bindings::data_channel",
             "close",
             "label={}",
             self.inner.label()
         );
-        self.inner.close().await.map_err(core_err)
+        let barrier = self.send_queue.enqueue_close();
+        let pending = Arc::clone(&self.send_queue.pending);
+        let inner = Arc::clone(&self.inner);
+        env.execute_tokio_future(
+            async move {
+                let started = Instant::now();
+                // Closing resets the SCTP stream, which drops data the peer has not acknowledged,
+                // so the close also waits for the send buffer to drain. One bound covers both.
+                // Last buffered amount the drain read, for the timeout notice. The notice never
+                // reads it again: on a dead transport that read can block.
+                let last_buffered = AtomicU64::new(0);
+                let drained = tokio::time::timeout(CLOSE_AFTER_SENDS_BOUND, async {
+                    // A channel that is no longer open cannot deliver anything: stop waiting.
+                    // This is not a timeout, so no notice.
+                    tokio::select! {
+                        _ = barrier => {}
+                        () = wait_until_not_open(&inner) => return,
+                    }
+                    // Only an open channel can still deliver its buffer. A channel the peer or
+                    // the peer connection already closed goes straight to the core close.
+                    while inner.ready_state() == DataChannelState::Open {
+                        let buffered = inner.buffered_amount().await;
+                        last_buffered.store(buffered as u64, Ordering::SeqCst);
+                        if buffered == 0 {
+                            break;
+                        }
+                        tokio::time::sleep(CLOSE_DRAIN_POLL).await;
+                    }
+                })
+                .await
+                .is_ok();
+                if !drained {
+                    // Same shape as the close-after-messages notice: stderr is always on
+                    // (container logs), `log::warn!` reaches the opt-in native trace.
+                    let notice = format!(
+                        "data channel {}: close proceeding before {} earlier sends finished, {} bytes buffered (waitedMs={})",
+                        inner.label(),
+                        pending.load(Ordering::SeqCst),
+                        last_buffered.load(Ordering::SeqCst),
+                        started.elapsed().as_millis()
+                    );
+                    eprintln!("{notice}");
+                    log::warn!("{notice}");
+                }
+                inner.close().await.map_err(core_err)
+            },
+            |env, ()| env.get_undefined(),
+        )
     }
 
     #[napi]

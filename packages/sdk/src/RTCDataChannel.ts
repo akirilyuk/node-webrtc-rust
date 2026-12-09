@@ -122,15 +122,24 @@ export class RTCDataChannel extends EventEmitter {
       .catch((error: unknown) => this.emitError(error))
   }
 
-  /** Closes the channel locally. */
+  /**
+   * Closes the channel locally. Messages sent before `close()` are still delivered: the native
+   * close runs after every earlier send reached the native channel. The state is `closing` until
+   * then, `closed` after.
+   */
   close(): void {
     debugFn('sdk::RTCDataChannel', 'close', `label=${this.label}`)
-    if (this.native) {
-      void swallowNativeClose(this.native.close(), 'sdk::RTCDataChannel', this.label, (error) =>
-        this.emitError(error),
-      )
+    if (this.readyState === 'closed') return
+    if (!this.native) {
+      this.readyState = 'closed'
+      return
     }
-    this.readyState = 'closed'
+    this.readyState = 'closing'
+    void swallowNativeClose(this.native.close(), 'sdk::RTCDataChannel', this.label, (error) =>
+      this.emitError(error),
+    ).finally(() => {
+      this.readyState = 'closed'
+    })
   }
 
   /** Threshold at which {@link onbufferedamountlow} fires. */
@@ -148,6 +157,8 @@ export class RTCDataChannel extends EventEmitter {
 
     native.setOnOpen((_err) => {
       debugEvent('sdk::RTCDataChannel', 'open', `label=${this.label}`)
+      // A local close() already started: the channel never goes back to open.
+      if (this.readyState === 'closing') return
       this.readyState = 'open'
       const event = new Event('open')
       this.onopen?.(event)

@@ -6,6 +6,7 @@ on:
 permissions:
   contents: read
   actions: read
+  packages: read
 jobs:
   replay:
     runs-on: nwr-large

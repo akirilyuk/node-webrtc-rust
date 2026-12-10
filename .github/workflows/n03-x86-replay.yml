@@ -1,0 +1,66 @@
+name: n03 x86 gate replay (debug, do not merge)
+on:
+  pull_request:
+    paths:
+      - .github/workflows/n03-x86-replay.yml
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: nwr-large
+    container:
+      image: ghcr.io/${{ github.repository }}/ci-build:test
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: safe.directory
+      GIT_CONFIG_VALUE_0: '*'
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+    steps:
+      - name: Host facts
+        shell: bash
+        run: |
+          echo "runner=${RUNNER_NAME:-unknown} nproc=$(nproc) uname -m=$(uname -m)"
+          grep -m1 'model name' /proc/cpuinfo || true
+          for f in avx2 avx512f avx512bw avx512vl avx512_vnni fma; do
+            if grep -qw "$f" /proc/cpuinfo; then echo "flag $f: yes"; else echo "flag $f: no"; fi
+          done
+          lscpu 2>/dev/null | grep -i 'flags' | tr ' ' '\n' | grep -E '^avx' | sort -u | tr '\n' ' ' || true
+          echo
+      - uses: actions/checkout@v4
+      - name: Download CI tap of run 47987754061
+        uses: actions/download-artifact@v4
+        with:
+          name: sherpa-audio-tap-47987754061-1
+          run-id: 47987754061
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: tap
+      - name: Build replay example (release)
+        shell: bash
+        run: cargo build --release -p node-webrtc-rust-vendor-sherpa-onnx --example n03_tap_replay
+      - name: onnxruntime version
+        shell: bash
+        run: |
+          grep -A1 -E '^name = "sherpa-onnx' Cargo.lock || true
+          for lib in $(find / -name 'libonnxruntime*.so*' 2>/dev/null | head -5) $(find target/release -name 'libonnxruntime*' 2>/dev/null | head -3); do
+            echo "$lib"; strings "$lib" 2>/dev/null | grep -m2 -E '^1\.[0-9]+\.[0-9]+$' || true
+          done
+      - name: Replay (FIT and SWEEP, num_threads 1 as the product gate)
+        shell: bash
+        run: |
+          set -euo pipefail
+          M=/opt/sherpa-models/speaker/nemo_en_titanet_small.onnx
+          ls -l "$M"
+          ENR=$(find tap -name 'stt-in-*-a4-utt1.wav' -path '*nopause-pass1*' | head -1)
+          U2=$(find tap -name 'stt-in-*-a4-stop.wav' -path '*nopause-pass1*' | head -1)
+          [[ -z "$ENR" ]] && ENR=$(find tap -name 'stt-in-*-a4-utt1.wav' | head -1)
+          [[ -z "$U2" ]] && U2=$(find tap -name 'stt-in-*-a4-stop.wav' | head -1)
+          echo "enroll=$ENR u2=$U2"; sha256sum "$ENR" "$U2"
+          B=target/release/examples/n03_tap_replay
+          echo "=== FIT PRE=0"; FIT=0.242,0.285,0.142,0.371,0.299,-0.170 PRE=0 "$B" "$M" "$ENR" "$U2"
+          echo "=== FIT PRE=300"; FIT=0.242,0.285,0.142,0.371,0.299,-0.170 PRE=300 "$B" "$M" "$ENR" "$U2"
+          echo "=== SWEEP"; SWEEP=1 "$B" "$M" "$ENR" "$U2"
+          echo "=== GRID"; "$B" "$M" "$ENR" "$U2"

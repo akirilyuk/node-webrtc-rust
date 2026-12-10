@@ -74,10 +74,12 @@ ensure_speaker_fixtures() {
     return 1
   fi
   # The stamp also carries the phrase table's hash: S3 caller phrases are the babble-clean entries
-  # of stt-phrase-qualification.json, so a new babble sweep result changes the scenes.
-  local phrases_sha
+  # of stt-phrase-qualification.json, so a new babble sweep result changes the scenes, and of
+  # stt-phrase-exclusions.json, whose phrases never drive a caller turn.
+  local phrases_sha exclusions_sha
   phrases_sha="$(shasum -a 256 "$ex/stt-phrase-qualification.json" 2>/dev/null | cut -d' ' -f1)"
-  local want="${args[*]} phrases-sha256=${phrases_sha:-missing}"
+  exclusions_sha="$(shasum -a 256 "$ex/stt-phrase-exclusions.json" 2>/dev/null | cut -d' ' -f1)"
+  local want="${args[*]} phrases-sha256=${phrases_sha:-missing} exclusions-sha256=${exclusions_sha:-missing}"
 
   local reroll="${SPEAKER_FIXTURES_REROLL:-0}"
   local rerolled_var="SPEAKER_FIXTURES_REROLLED"

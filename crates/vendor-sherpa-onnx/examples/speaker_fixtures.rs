@@ -13,7 +13,9 @@
 //! - Main voice: `vits-piper-en_US-amy-low` (`--main-tts`), sid 0. Main text = the phrases of
 //!   `--phrases` with `below075 == 0` and `keywordMissing` 0 or null (a clean entry in the checked-in
 //!   3000-run sweep) and no `sweepResults[]` entry (a requalification sweep) with `below075` above
-//!   0, so recognized text is a valid oracle.
+//!   0, so recognized text is a valid oracle. Phrases in
+//!   `examples/voice-agent-local-sherpa/stt-phrase-exclusions.json` (the list that also keeps them
+//!   out of `LEG_CATALOG`) are never main text.
 //!   S3 caller turns use only those that also have a clean `phrase_sweep --babble` entry (1000
 //!   rolls at -20 and -26 dBFS over babble 15 dB below, zero misses, also in every
 //!   `babble.sweepResults[]` requalification sweep; [`s3_phrases`]): S3 judges them over babble,
@@ -160,6 +162,25 @@ const S3_GAP_MIN_MS: usize = 1400;
 const S3_GAP_MAX_MS: usize = 2000;
 const MAIN_BUNDLE: &str = "vits-piper-en_US-amy-low";
 const BACKGROUND: &str = include_str!("support/background_sentences.txt");
+/// Phrases excluded from every judged turn by their measured keyword-miss history; shared with
+/// `LEG_CATALOG` (`stt-phrase-qualification.test.ts` guards that both read this file).
+const PHRASE_EXCLUSIONS: &str =
+    include_str!("../../../examples/voice-agent-local-sherpa/stt-phrase-exclusions.json");
+
+/// The `excluded[].phrase` entries of [`PHRASE_EXCLUSIONS`].
+fn excluded_phrases() -> Result<Vec<String>, String> {
+    let root = parse_json(PHRASE_EXCLUSIONS)?;
+    let Some(Json::Arr(entries)) = root.get("excluded") else {
+        return Err("phrase exclusions json: no \"excluded\" array".into());
+    };
+    entries
+        .iter()
+        .map(|e| match e.get("phrase") {
+            Some(Json::Str(s)) => Ok(s.clone()),
+            _ => Err("phrase exclusions json: entry without \"phrase\"".into()),
+        })
+        .collect()
+}
 const LONG: &str = include_str!("support/long_sentences.txt");
 const LONG_BACKGROUND: &str = include_str!("support/long_background_sentences.txt");
 const S2_PER_SET: usize = 60;
@@ -240,8 +261,10 @@ fn scene_seed(id: &str) -> u64 {
 // Phrases
 // ---------------------------------------------------------------------------------------------
 
-/// Main phrases: `below075 == 0` and `keywordMissing` 0 or null.
+/// Main phrases: `below075 == 0` and `keywordMissing` 0 or null, and not in
+/// [`PHRASE_EXCLUSIONS`].
 fn qualified_phrases(json_text: &str) -> Result<Vec<String>, String> {
+    let excluded = excluded_phrases()?;
     let root = parse_json(json_text)?;
     let Some(Json::Arr(entries)) = root.get("phrases") else {
         return Err("phrases json: no \"phrases\" array".into());
@@ -265,7 +288,7 @@ fn qualified_phrases(json_text: &str) -> Result<Vec<String>, String> {
                 .all(|s| matches!(s.get("below075"), Some(Json::Num(n)) if *n == 0.0)),
             _ => true,
         };
-        if below && keyword_ok && requal_ok {
+        if below && keyword_ok && requal_ok && !excluded.contains(&phrase) {
             out.push(phrase);
         }
     }
@@ -2357,6 +2380,26 @@ mod tests {
             {"phrase":"d","below075":0,"keywordMissing":2},
             {"phrase":"e","below075":0,"keywordMissing":0}]}"#;
         assert_eq!(qualified_phrases(json).unwrap(), vec!["a \"b\"", "e"]);
+    }
+
+    #[test]
+    fn qualified_phrases_drop_the_shared_exclusions() {
+        let excluded = excluded_phrases().unwrap();
+        assert!(excluded.contains(&"bravo four five six".to_string()));
+        assert!(excluded.contains(&"wait a moment please".to_string()));
+        let json = r#"{"phrases":[
+            {"phrase":"bravo four five six","below075":0,"keywordMissing":0},
+            {"phrase":"charlie one two three","below075":0,"keywordMissing":0}]}"#;
+        assert_eq!(qualified_phrases(json).unwrap(), vec!["charlie one two three"]);
+        let real = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/voice-agent-local-sherpa/stt-phrase-qualification.json"),
+        )
+        .unwrap();
+        let main = qualified_phrases(&real).unwrap();
+        for phrase in &excluded {
+            assert!(!main.contains(phrase), "{phrase} still drives a caller turn");
+        }
     }
 
     #[test]

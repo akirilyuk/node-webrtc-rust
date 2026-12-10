@@ -15,9 +15,54 @@ const QUEUE_BYTES_LIMIT: usize = 128 * 1024 * 1024;
 /// Maximum size of the pending queue, in bytes.
 #[cfg(not(test))]
 const QUEUE_BYTES_LIMIT: usize = 128 * 1024;
+/// Production queue size. Tests that need the production limits (and therefore the
+/// production `append_large` threshold) install it with [`set_test_queue_bytes_limit`].
+#[cfg(test)]
+pub(crate) const PRODUCTION_QUEUE_BYTES_LIMIT: usize = 128 * 1024;
+
 /// Total user data size, beyond which the packet will be split into chunks. The chunks will be
 /// added to the pending queue one by one.
-const QUEUE_APPEND_LARGE: usize = (QUEUE_BYTES_LIMIT * 2) / 3;
+const fn append_large_threshold(bytes_limit: usize) -> usize {
+    (bytes_limit * 2) / 3
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_QUEUE_BYTES_LIMIT: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Overrides the byte limit of every [`PendingQueue`] created afterwards on this thread
+/// (`None` restores the test default). Lets an association test run with the production limit.
+#[cfg(test)]
+pub(crate) fn set_test_queue_bytes_limit(limit: Option<usize>) {
+    TEST_QUEUE_BYTES_LIMIT.with(|l| l.set(limit));
+}
+
+#[cfg(test)]
+fn queue_bytes_limit() -> usize {
+    TEST_QUEUE_BYTES_LIMIT
+        .with(|l| l.get())
+        .unwrap_or(QUEUE_BYTES_LIMIT)
+}
+
+#[cfg(not(test))]
+fn queue_bytes_limit() -> usize {
+    QUEUE_BYTES_LIMIT
+}
+
+/// Test hook run in `append_large` right before it waits for the permits of the chunk at the
+/// given index (after `index` chunks are already queued). Returning `true` parks the append
+/// there forever, so a test can cancel the send at exactly that await.
+#[cfg(test)]
+pub(crate) struct AppendLargeWaitHook(pub(crate) Box<dyn Fn(usize) -> bool + Send + Sync>);
+
+#[cfg(test)]
+impl std::fmt::Debug for AppendLargeWaitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AppendLargeWaitHook")
+    }
+}
 
 /// Basic queue for either ordered or unordered chunks.
 pub(crate) type PendingBaseQueue = VecDeque<ChunkPayloadData>;
@@ -40,6 +85,16 @@ pub(crate) struct PendingQueue {
     n_bytes: AtomicUsize,
     selected: AtomicBool,
     unordered_is_selected: AtomicBool,
+
+    /// Messages of at least this many bytes are appended chunk by chunk (`append_large`).
+    append_large_threshold: usize,
+    /// Bytes queued without permits by a cancelled `append_large` (see [`AppendLargeGuard`]).
+    /// `pop` repays this debt before it returns permits to the semaphore, so the queue never
+    /// grants more than its limit once the debt is paid.
+    permit_debt: AtomicUsize,
+
+    #[cfg(test)]
+    pub(crate) append_large_wait_hook: std::sync::Mutex<Option<AppendLargeWaitHook>>,
 }
 
 impl Default for PendingQueue {
@@ -50,15 +105,20 @@ impl Default for PendingQueue {
 
 impl PendingQueue {
     pub(crate) fn new() -> Self {
+        let bytes_limit = queue_bytes_limit();
         Self {
             semaphore_lock: Mutex::default(),
-            semaphore: Semaphore::new(QUEUE_BYTES_LIMIT),
+            semaphore: Semaphore::new(bytes_limit),
             unordered_queue: Default::default(),
             ordered_queue: Default::default(),
             queue_len: Default::default(),
             n_bytes: Default::default(),
             selected: Default::default(),
             unordered_is_selected: Default::default(),
+            append_large_threshold: append_large_threshold(bytes_limit),
+            permit_debt: Default::default(),
+            #[cfg(test)]
+            append_large_wait_hook: std::sync::Mutex::new(None),
         }
     }
 
@@ -97,7 +157,7 @@ impl PendingQueue {
 
         let total_user_data_len = chunks.iter().fold(0, |acc, c| acc + c.user_data.len());
 
-        if total_user_data_len >= QUEUE_APPEND_LARGE {
+        if total_user_data_len >= self.append_large_threshold {
             self.append_large(chunks).await
         } else {
             let _sem_lock = self.semaphore_lock.lock().await;
@@ -112,25 +172,81 @@ impl PendingQueue {
     }
 
     // If this is a very large message we append chunks one by one to allow progress while we are appending
+    //
+    // A message can be larger than the whole queue (`max_message_size` is negotiated by the peer
+    // and may exceed the byte limit), so the permits for all chunks can not be acquired up front.
+    // Instead the append is made cancellation-safe: if the future is dropped at an await after
+    // the first chunk was queued, `AppendLargeGuard` queues the remaining chunks synchronously
+    // (as permit debt). The ordered queue therefore holds either all fragments of the message or
+    // none, and a beginning fragment can never wait for an ending fragment that will not come
+    // (which would keep `selected` set and starve every other stream on the association).
     async fn append_large(&self, chunks: Vec<ChunkPayloadData>) {
         // lock this for the whole duration
         let _sem_lock = self.semaphore_lock.lock().await;
 
-        for chunk in chunks.into_iter() {
-            let user_data_len = chunk.user_data.len();
+        // Declared after `_sem_lock`, so on cancellation it is dropped (and queues the rest)
+        // while the lock is still held: no other append can interleave its chunks.
+        let mut guard = AppendLargeGuard {
+            queue: self,
+            remaining: chunks.into(),
+            queued: 0,
+        };
+
+        while let Some(user_data_len) = guard.remaining.front().map(|c| c.user_data.len()) {
+            #[cfg(test)]
+            self.run_append_large_wait_hook(guard.queued).await;
+
             let permits = self.semaphore.acquire_many(user_data_len as u32).await;
             // unwrap ok because we never close the semaphore unless we have dropped self
             permits.unwrap().forget();
 
-            if chunk.unordered {
-                let mut unordered_queue = self.unordered_queue.write();
-                unordered_queue.push_back(chunk);
-            } else {
-                let mut ordered_queue = self.ordered_queue.write();
-                ordered_queue.push_back(chunk);
-            }
-            self.n_bytes.fetch_add(user_data_len, Ordering::SeqCst);
-            self.queue_len.fetch_add(1, Ordering::SeqCst);
+            let chunk = guard
+                .remaining
+                .pop_front()
+                .expect("front was checked above");
+            self.push_back_acquired(chunk);
+            guard.queued += 1;
+        }
+    }
+
+    /// Queues one chunk whose permits are already accounted for.
+    fn push_back_acquired(&self, chunk: ChunkPayloadData) {
+        let user_data_len = chunk.user_data.len();
+        if chunk.unordered {
+            let mut unordered_queue = self.unordered_queue.write();
+            unordered_queue.push_back(chunk);
+        } else {
+            let mut ordered_queue = self.ordered_queue.write();
+            ordered_queue.push_back(chunk);
+        }
+        self.n_bytes.fetch_add(user_data_len, Ordering::SeqCst);
+        self.queue_len.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    async fn run_append_large_wait_hook(&self, chunk_index: usize) {
+        let park = {
+            let hook = self.append_large_wait_hook.lock().unwrap();
+            hook.as_ref().is_some_and(|h| (h.0)(chunk_index))
+        };
+        if park {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// Returns `n` permits to the semaphore, after first repaying permit debt left by a
+    /// cancelled `append_large`.
+    fn release_permits(&self, n: usize) {
+        let mut give_back = n;
+        let _ = self
+            .permit_debt
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |debt| {
+                let repay = debt.min(n);
+                give_back = n - repay;
+                Some(debt - repay)
+            });
+        if give_back > 0 {
+            self.semaphore.add_permits(give_back);
         }
     }
 
@@ -240,7 +356,7 @@ impl PendingQueue {
             let user_data_len = p.user_data.len();
             self.n_bytes.fetch_sub(user_data_len, Ordering::SeqCst);
             self.queue_len.fetch_sub(1, Ordering::SeqCst);
-            self.semaphore.add_permits(user_data_len);
+            self.release_permits(user_data_len);
         }
 
         popped
@@ -256,5 +372,33 @@ impl PendingQueue {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+}
+
+/// Keeps a large append all-or-nothing when its future is dropped (see `append_large`).
+struct AppendLargeGuard<'a> {
+    queue: &'a PendingQueue,
+    remaining: VecDeque<ChunkPayloadData>,
+    /// Chunks of this message already queued.
+    queued: usize,
+}
+
+impl Drop for AppendLargeGuard<'_> {
+    fn drop(&mut self) {
+        if self.queued == 0 || self.remaining.is_empty() {
+            // Nothing of this message is queued yet (all of it is dropped with the guard), or
+            // all of it is queued.
+            return;
+        }
+        let owed: usize = self.remaining.iter().map(|c| c.user_data.len()).sum();
+        // Record the debt before the chunks become poppable, so `pop` repays it.
+        self.queue.permit_debt.fetch_add(owed, Ordering::SeqCst);
+        log::debug!(
+            "append_large cancelled mid-message: queueing the last {} chunks ({owed} bytes) without permits",
+            self.remaining.len()
+        );
+        for chunk in self.remaining.drain(..) {
+            self.queue.push_back_acquired(chunk);
+        }
     }
 }

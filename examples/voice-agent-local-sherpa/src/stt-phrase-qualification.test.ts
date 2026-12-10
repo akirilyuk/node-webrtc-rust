@@ -36,6 +36,12 @@ import { DEFAULT_PHRASE_TWO, PHRASE_TWO_KEYWORD } from './roundtrip-two-phrases.
 
 const SRC_DIR = dirname(fileURLToPath(import.meta.url))
 const EXAMPLE_DIR = join(SRC_DIR, '..')
+/** `stt-phrase-exclusions.json`: read by this guard and by `speaker_fixtures.rs` (include_str!). */
+const EXCLUDED = (
+  JSON.parse(readFileSync(join(EXAMPLE_DIR, 'stt-phrase-exclusions.json'), 'utf8')) as {
+    excluded: { phrase: string; reason: string }[]
+  }
+).excluded
 /**
  * Zero misses in 3000 syntheses bounds a phrase's miss rate below ~0.1 % (rule of three, 95 %).
  * 300 was not enough: "stop now please" was clean in 300 and misheard as "Sop now please" in 4 of
@@ -460,19 +466,28 @@ describe('STT phrase qualification', () => {
   })
 
   it('bravo and wait stay out of LEG_CATALOG by their measured miss history', () => {
-    const historyReason =
-      "missed the keyword on main 2026-12-08 (bravo 'four' 1/6000, 'wait' 3/6000); a clean pair of sweeps does not undo a measured miss rate under unseeded Piper"
-    const excluded: { phrase: string; reason: string }[] = [
-      { phrase: 'bravo four five six', reason: historyReason },
-      { phrase: 'wait a moment please', reason: historyReason },
-    ]
-    for (const { phrase, reason } of excluded) {
+    expect(EXCLUDED.map((e) => e.phrase).sort()).toEqual([
+      'bravo four five six',
+      'wait a moment please',
+    ])
+    for (const { phrase, reason } of EXCLUDED) {
       expect(reason).not.toBe('')
       expect(LEG_CATALOG.map((l) => l.phrase)).not.toContain(phrase)
     }
     expect(table.phrases.some((p) => p.phrase === 'wait a moment please')).toBe(false)
     const moment = table.phrases.find((p) => p.phrase === 'just a moment please')
     expect(moment && requalificationDefect(moment, MIN_SYNTHESES)).toBeNull()
+  })
+
+  it('speaker_fixtures reads the same exclusion list as LEG_CATALOG', () => {
+    const fixtures = readFileSync(
+      join(EXAMPLE_DIR, '../../crates/vendor-sherpa-onnx/examples/speaker_fixtures.rs'),
+      'utf8',
+    )
+    expect(fixtures).toContain(
+      'include_str!("../../../examples/voice-agent-local-sherpa/stt-phrase-exclusions.json")',
+    )
+    expect(fixtures).toMatch(/&& !excluded\.contains\(&phrase\)/)
   })
 
   it('reads the agent onset range from phrase_sweep.rs', () => {

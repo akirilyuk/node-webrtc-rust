@@ -1,0 +1,13 @@
+{
+  "note": "Phrases that never drive a judged turn: not a LEG_CATALOG leg (roundtrip-concurrent-timing-helpers.ts) and not a speaker_fixtures caller phrase (crates/vendor-sherpa-onnx/examples/speaker_fixtures.rs, include_str!). Guarded by stt-phrase-qualification.test.ts and speaker_fixtures tests.",
+  "excluded": [
+    {
+      "phrase": "bravo four five six",
+      "reason": "missed the keyword 'four' on main 2026-12-08 (1/6000); a clean pair of sweeps does not undo a measured miss rate under unseeded Piper"
+    },
+    {
+      "phrase": "wait a moment please",
+      "reason": "missed the keyword 'wait' on main 2026-12-08 (3/6000); a clean pair of sweeps does not undo a measured miss rate under unseeded Piper"
+    }
+  ]
+}

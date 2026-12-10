@@ -343,7 +343,12 @@ impl JsRTCDataChannel {
                     eprintln!("{notice}");
                     log::warn!("{notice}");
                 }
-                inner.close().await.map_err(core_err)
+                match inner.close().await {
+                    // Core already logged the timeout with waitedMs; the channel is being torn
+                    // down either way, so the JS close resolves as it does on a teardown error.
+                    Err(CoreError::DataChannelCloseTimeout { .. }) => Ok(()),
+                    other => other.map_err(core_err),
+                }
             },
             |env, ()| env.get_undefined(),
         )

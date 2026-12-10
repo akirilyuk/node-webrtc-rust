@@ -28,6 +28,17 @@ pub enum CoreError {
     /// Configuration is invalid or incomplete.
     #[error("Configuration error: {0}")]
     Config(String),
+
+    /// A data channel's native close did not finish within
+    /// [`crate::DATA_CHANNEL_CLOSE_BOUND`]: its stream reset waits for send queue space that a
+    /// dead transport never frees.
+    #[error("DataChannel close timeout: '{label}' did not close within {waited_ms} ms")]
+    DataChannelCloseTimeout {
+        /// Channel label.
+        label: String,
+        /// How long the close waited.
+        waited_ms: u128,
+    },
 }
 
 /// Returns true when a webrtc-rs error is expected during ICE/PC/data-channel teardown.

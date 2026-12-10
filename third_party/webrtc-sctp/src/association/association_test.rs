@@ -2612,7 +2612,9 @@ async fn test_assoc_reset_after_unread_message_still_reads_message() -> Result<(
         create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::NoDelay, 0).await?;
     let (s0, s1) = establish_session_pair(&br, &a0, &mut a1, SI).await?;
 
-    let n = s0.write_sctp(&MSG, PayloadProtocolIdentifier::String).await?;
+    let n = s0
+        .write_sctp(&MSG, PayloadProtocolIdentifier::String)
+        .await?;
     assert_eq!(n, MSG.len());
     s0.shutdown(Shutdown::Both).await?; // send reset right behind the data
 
@@ -2639,6 +2641,91 @@ async fn test_assoc_reset_after_unread_message_still_reads_message() -> Result<(
     // The queue is now empty: the next read reports EOF.
     let (n, ppi) = s1.read_sctp(&mut buf).await?;
     assert_eq!((n, ppi), (0, PayloadProtocolIdentifier::Unknown));
+
+    close_association_pair(&br, a0, a1).await;
+    Ok(())
+}
+
+/// nwr cancels a data channel send when the channel leaves Open (the remote closed it). A large
+/// ordered send (>= the production `append_large` threshold, 87,381 bytes) cancelled after part
+/// of the message was queued must not leave a beginning fragment without its end in the
+/// association's ordered queue: once popped it keeps `pending_queue.selected` set and starves
+/// the unordered streams of every other channel on the association.
+#[tokio::test]
+async fn test_assoc_cancelled_large_ordered_send_does_not_starve_other_streams() -> Result<()> {
+    use crate::queue::pending_queue::{
+        set_test_queue_bytes_limit, AppendLargeWaitHook, PRODUCTION_QUEUE_BYTES_LIMIT,
+    };
+
+    const SI_ORDERED: u16 = 1;
+    const SI_UNORDERED: u16 = 2;
+    const LARGE: usize = 100_000;
+    const PARK_AT_CHUNK: usize = 3;
+    const N_UNORDERED: usize = 5;
+
+    set_test_queue_bytes_limit(Some(PRODUCTION_QUEUE_BYTES_LIMIT));
+    let (br, ca, cb) = Bridge::new(0, None, None);
+    let pair =
+        create_new_association_pair(&br, Arc::new(ca), Arc::new(cb), AckMode::NoDelay, 0).await;
+    set_test_queue_bytes_limit(None);
+    let (a0, mut a1) = pair?;
+    a0.set_max_message_size(256 * 1024);
+
+    let (s0, s1) = establish_session_pair(&br, &a0, &mut a1, SI_ORDERED).await?;
+    let (u0, u1) = establish_session_pair(&br, &a0, &mut a1, SI_UNORDERED).await?;
+    u0.set_reliability_params(true, ReliabilityType::Reliable, 0);
+
+    // Park the large send at the await before chunk PARK_AT_CHUNK (chunks 0..3 are queued).
+    let parked = Arc::new(tokio::sync::Notify::new());
+    {
+        let parked = Arc::clone(&parked);
+        *s0.pending_queue.append_large_wait_hook.lock().unwrap() =
+            Some(AppendLargeWaitHook(Box::new(move |i| {
+                if i == PARK_AT_CHUNK {
+                    parked.notify_one();
+                    true
+                } else {
+                    false
+                }
+            })));
+    }
+    let big = Bytes::from(vec![0xabu8; LARGE]);
+    let mut send = Box::pin(s0.write_sctp(&big, PayloadProtocolIdentifier::Binary));
+    tokio::select! {
+        r = &mut send => panic!("large send finished before the park point: {r:?}"),
+        _ = parked.notified() => {}
+    }
+
+    // The remote closes the ordered channel; then the local side cancels the in-flight send.
+    s1.shutdown(Shutdown::Both).await?;
+    for _ in 0..10 {
+        br.process().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    drop(send);
+    *s0.pending_queue.append_large_wait_hook.lock().unwrap() = None;
+
+    // The other channel keeps delivering.
+    let mut buf = vec![0u8; 64];
+    for i in 0..N_UNORDERED {
+        let msg = Bytes::from(format!("unordered-{i}"));
+        u0.write_sctp(&msg, PayloadProtocolIdentifier::Binary)
+            .await?;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        let n = loop {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "unordered message {i} was not delivered within 3 s after the cancelled large send"
+            );
+            br.process().await;
+            if let Ok(r) =
+                tokio::time::timeout(Duration::from_millis(5), u1.read_sctp(&mut buf)).await
+            {
+                break r?.0;
+            }
+        };
+        assert_eq!(&buf[..n], &msg[..]);
+    }
 
     close_association_pair(&br, a0, a1).await;
     Ok(())

@@ -995,3 +995,89 @@ fn test_chunk_set_incomplete_chunk_set_no_contiguous_tsn() -> Result<()> {
     );
     Ok(())
 }
+
+/// A large append dropped while it waits for queue space (nwr cancels a data channel send when
+/// the channel leaves Open) must leave all fragments of the message in the queue, never a
+/// beginning fragment without its end. Permits for the chunks queued on cancellation are repaid
+/// by later pops, so the queue limit holds again afterwards.
+#[test]
+fn test_pending_queue_cancelled_append_large_queues_whole_message() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    use super::pending_queue::{set_test_queue_bytes_limit, PRODUCTION_QUEUE_BYTES_LIMIT};
+
+    const BLOCKER: usize = 100_000;
+    const CHUNK: usize = 1_000;
+    const N_CHUNKS: usize = 90; // 90,000 bytes >= the production append_large threshold (87,381)
+
+    set_test_queue_bytes_limit(Some(PRODUCTION_QUEUE_BYTES_LIMIT));
+    let pq = PendingQueue::new();
+    set_test_queue_bytes_limit(None);
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    // Fill the queue so the large append runs out of permits part-way.
+    rt.block_on(pq.push(ChunkPayloadData {
+        unordered: true,
+        beginning_fragment: true,
+        ending_fragment: true,
+        user_data: Bytes::from(vec![0u8; BLOCKER]),
+        ..Default::default()
+    }));
+
+    let chunks: Vec<ChunkPayloadData> = (0..N_CHUNKS)
+        .map(|i| ChunkPayloadData {
+            beginning_fragment: i == 0,
+            ending_fragment: i == N_CHUNKS - 1,
+            user_data: Bytes::from(vec![1u8; CHUNK]),
+            ..Default::default()
+        })
+        .collect();
+    {
+        let mut append = Box::pin(pq.append(chunks));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            append.as_mut().poll(&mut cx).is_pending(),
+            "append must wait for queue space"
+        );
+        // 31 chunks fit (131,072 - 100,000 bytes); the append is cancelled at chunk 31.
+        assert_eq!(pq.len(), 1 + 31);
+    } // dropped here: the send is cancelled
+
+    assert_eq!(
+        pq.len(),
+        1 + N_CHUNKS,
+        "cancelled append left a partial message in the ordered queue"
+    );
+    assert_eq!(pq.get_num_bytes(), BLOCKER + N_CHUNKS * CHUNK);
+
+    // Drain: the blocker first, then every fragment of the ordered message through to its end.
+    let c = pq.peek().unwrap();
+    assert!(c.unordered);
+    pq.pop(c.beginning_fragment, c.unordered).unwrap();
+    for i in 0..N_CHUNKS {
+        let c = pq.peek().expect("ordered fragment missing");
+        assert!(!c.unordered);
+        assert_eq!(c.ending_fragment, i == N_CHUNKS - 1);
+        pq.pop(c.beginning_fragment, c.unordered).unwrap();
+    }
+    assert!(pq.is_empty());
+
+    // The debt is repaid: exactly the production limit fits again, and no more.
+    let full = ChunkPayloadData {
+        unordered: true,
+        beginning_fragment: true,
+        ending_fragment: true,
+        user_data: Bytes::from(vec![2u8; PRODUCTION_QUEUE_BYTES_LIMIT]),
+        ..Default::default()
+    };
+    rt.block_on(pq.push(full));
+    let mut one_more = Box::pin(pq.push(make_payload(0, 1)));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(
+        one_more.as_mut().poll(&mut cx).is_pending(),
+        "queue granted more than its limit after the cancelled append"
+    );
+}

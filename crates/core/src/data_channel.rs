@@ -1,7 +1,9 @@
 //! DataChannel wrapper around webrtc-rs.
 
 use std::collections::VecDeque;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,14 @@ use webrtc::data_channel::RTCDataChannel;
 use crate::debug_call;
 use crate::debug_evt;
 use crate::error::{is_benign_teardown_error, CoreError};
+
+/// Upper bound on the native close of one data channel.
+///
+/// The close resets the SCTP stream, which queues a reset chunk behind the association's send
+/// queue. On a dead transport that queue never frees space, so the close would wait forever
+/// (`unbounded-external-wait`). This bound covers only that phase; waiting for earlier sends to
+/// drain before the close is bounded separately by the caller.
+pub const DATA_CHANNEL_CLOSE_BOUND: Duration = Duration::from_secs(5);
 
 /// Options for creating a DataChannel.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -228,11 +238,7 @@ impl DataChannel {
         ) {
             return Ok(());
         }
-        match self.inner.close().await {
-            Ok(()) => Ok(()),
-            Err(err) if is_benign_teardown_error(&err) => Ok(()),
-            Err(err) => Err(CoreError::DataChannel(err.to_string())),
-        }
+        close_within(self.label(), DATA_CHANNEL_CLOSE_BOUND, self.inner.close()).await
     }
 
     fn ensure_open_for_send(&self) -> Result<(), CoreError> {
@@ -321,9 +327,73 @@ impl DataChannel {
     }
 }
 
+/// Runs a native close within `bound`. On timeout it logs the notice (with `waitedMs`) and
+/// returns [`CoreError::DataChannelCloseTimeout`]; the close future is dropped.
+async fn close_within(
+    label: &str,
+    bound: Duration,
+    close: impl Future<Output = Result<(), webrtc::Error>>,
+) -> Result<(), CoreError> {
+    let started = tokio::time::Instant::now();
+    match tokio::time::timeout(bound, close).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) if is_benign_teardown_error(&err) => Ok(()),
+        Ok(Err(err)) => Err(CoreError::DataChannel(err.to_string())),
+        Err(_) => {
+            let waited_ms = started.elapsed().as_millis();
+            // stderr is always on (container logs); `log::warn!` reaches the opt-in native trace.
+            let notice = format!(
+                "data channel {label}: native close timed out, transport not draining (waitedMs={waited_ms})"
+            );
+            eprintln!("{notice}");
+            log::warn!("{notice}");
+            Err(CoreError::DataChannelCloseTimeout {
+                label: label.to_owned(),
+                waited_ms,
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stream reset that waits for send queue space a dead transport never frees: the close
+    /// returns within the bound with the named timeout.
+    #[tokio::test(start_paused = true)]
+    async fn close_within_reports_named_timeout_when_transport_never_drains() {
+        let started = tokio::time::Instant::now();
+        let never_frees_queue_space = std::future::pending::<Result<(), webrtc::Error>>();
+        let err = close_within("ctl", DATA_CHANNEL_CLOSE_BOUND, never_frees_queue_space)
+            .await
+            .unwrap_err();
+        let waited = started.elapsed();
+        assert!(
+            waited >= DATA_CHANNEL_CLOSE_BOUND && waited < DATA_CHANNEL_CLOSE_BOUND * 2,
+            "close returned after {waited:?}, bound {DATA_CHANNEL_CLOSE_BOUND:?}"
+        );
+        match err {
+            CoreError::DataChannelCloseTimeout { label, waited_ms } => {
+                assert_eq!(label, "ctl");
+                assert!(waited_ms >= DATA_CHANNEL_CLOSE_BOUND.as_millis());
+            }
+            other => panic!("expected DataChannelCloseTimeout, got {other:?}"),
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_within_passes_fast_close_and_benign_teardown_through() {
+        close_within("ctl", DATA_CHANNEL_CLOSE_BOUND, async { Ok(()) })
+            .await
+            .unwrap();
+        let err = close_within("ctl", DATA_CHANNEL_CLOSE_BOUND, async {
+            Err(webrtc::Error::new("boom".to_owned()))
+        })
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CoreError::DataChannel(_)), "{err:?}");
+    }
 
     fn msg(n: usize) -> DataChannelMessage {
         DataChannelMessage {

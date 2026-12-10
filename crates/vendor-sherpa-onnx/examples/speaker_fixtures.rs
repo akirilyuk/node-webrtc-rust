@@ -2390,7 +2390,10 @@ mod tests {
         let json = r#"{"phrases":[
             {"phrase":"bravo four five six","below075":0,"keywordMissing":0},
             {"phrase":"charlie one two three","below075":0,"keywordMissing":0}]}"#;
-        assert_eq!(qualified_phrases(json).unwrap(), vec!["charlie one two three"]);
+        assert_eq!(
+            qualified_phrases(json).unwrap(),
+            vec!["charlie one two three"]
+        );
         let real = std::fs::read_to_string(
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../examples/voice-agent-local-sherpa/stt-phrase-qualification.json"),
@@ -2398,7 +2401,10 @@ mod tests {
         .unwrap();
         let main = qualified_phrases(&real).unwrap();
         for phrase in &excluded {
-            assert!(!main.contains(phrase), "{phrase} still drives a caller turn");
+            assert!(
+                !main.contains(phrase),
+                "{phrase} still drives a caller turn"
+            );
         }
     }
 

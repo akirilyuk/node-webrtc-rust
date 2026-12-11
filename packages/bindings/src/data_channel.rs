@@ -18,8 +18,8 @@ use tokio::sync::{mpsc, oneshot, watch, Mutex};
 
 use crate::config::{core_err, to_js_unknown};
 use crate::events::{
-    create_error_callback, create_event_callback, create_void_callback, wire_error_channel,
-    wire_void_channel,
+    create_error_callback, create_event_callback, create_void_callback, next_or_shutdown,
+    wire_error_channel, wire_void_channel, EventsShutdown,
 };
 
 /// Upper bound on how long `onclose` waits for earlier messages to reach JS.
@@ -203,10 +203,14 @@ pub struct JsRTCDataChannel {
     buffered_amount_low_wired: Mutex<bool>,
     message_gate: Arc<MessageDeliveryGate>,
     send_queue: SendQueue,
+    /// Triggered once this channel's close event reached JS, or when its peer connection
+    /// closed. The event forwarders then release their ThreadsafeFunctions (see
+    /// `EventsShutdown`).
+    shutdown: EventsShutdown,
 }
 
 impl JsRTCDataChannel {
-    pub(crate) fn new(inner: DataChannel) -> Self {
+    pub(crate) fn new(inner: DataChannel, peer_shutdown: &EventsShutdown) -> Self {
         let inner = Arc::new(inner);
         let send_queue = SendQueue::new(Arc::clone(&inner));
         Self {
@@ -218,6 +222,7 @@ impl JsRTCDataChannel {
             buffered_amount_low_wired: Mutex::new(false),
             message_gate: Arc::new(MessageDeliveryGate::new()),
             send_queue,
+            shutdown: peer_shutdown.child(),
         }
     }
 }
@@ -383,7 +388,7 @@ impl JsRTCDataChannel {
 
         let (tx, rx) = mpsc::unbounded_channel();
         let tsfn = create_void_callback(&env, callback)?;
-        wire_void_channel(rx, tsfn);
+        wire_void_channel(rx, tsfn, self.shutdown.clone());
 
         let inner = Arc::clone(&self.inner);
         inner.on_buffered_amount_low(move || {
@@ -409,7 +414,7 @@ impl JsRTCDataChannel {
 
         let (tx, rx) = mpsc::unbounded_channel();
         let tsfn = create_void_callback(&env, callback)?;
-        wire_void_channel(rx, tsfn);
+        wire_void_channel(rx, tsfn, self.shutdown.clone());
 
         let inner = Arc::clone(&self.inner);
         inner.on_open(move || {
@@ -453,8 +458,9 @@ impl JsRTCDataChannel {
             }
         })?;
         let forward_gate = Arc::clone(&self.message_gate);
+        let shutdown = self.shutdown.clone();
         napi::bindgen_prelude::spawn(async move {
-            while let Some(message) = rx.recv().await {
+            while let Some(message) = next_or_shutdown(&mut rx, &shutdown).await {
                 if tsfn.call(Ok(message), ThreadsafeFunctionCallMode::NonBlocking) != Status::Ok {
                     // The JS side will never see it; do not let a close wait for it.
                     forward_gate.mark_delivered();
@@ -494,8 +500,9 @@ impl JsRTCDataChannel {
         let tsfn = create_void_callback(&env, callback)?;
         let gate = Arc::clone(&self.message_gate);
         let label = self.inner.label().to_string();
+        let shutdown = self.shutdown.clone();
         napi::bindgen_prelude::spawn(async move {
-            while let Some(queued_before_close) = rx.recv().await {
+            while let Some(queued_before_close) = next_or_shutdown(&mut rx, &shutdown).await {
                 if !gate
                     .wait_delivered(queued_before_close, CLOSE_AFTER_MESSAGES_BOUND)
                     .await
@@ -511,6 +518,8 @@ impl JsRTCDataChannel {
                     log::warn!("{notice}");
                 }
                 let _ = tsfn.call(Ok(()), ThreadsafeFunctionCallMode::NonBlocking);
+                // A closed channel emits nothing more: release every forwarder of it.
+                shutdown.trigger();
             }
         });
 
@@ -539,7 +548,7 @@ impl JsRTCDataChannel {
 
         let (tx, rx) = mpsc::unbounded_channel();
         let tsfn = create_error_callback(&env, callback)?;
-        wire_error_channel(rx, tsfn);
+        wire_error_channel(rx, tsfn, self.shutdown.clone());
 
         let inner = Arc::clone(&self.inner);
         inner.on_error(move |err| {

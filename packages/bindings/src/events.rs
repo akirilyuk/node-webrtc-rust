@@ -153,3 +153,42 @@ pub fn wire_error_channel(
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn next_or_shutdown_delivers_queued_events_in_order_then_ends() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let shutdown = EventsShutdown::new();
+        for value in 1..=3 {
+            tx.send(value).unwrap();
+        }
+        shutdown.trigger();
+        assert_eq!(next_or_shutdown(&mut rx, &shutdown).await, Some(1));
+        assert_eq!(next_or_shutdown(&mut rx, &shutdown).await, Some(2));
+        assert_eq!(next_or_shutdown(&mut rx, &shutdown).await, Some(3));
+        assert_eq!(next_or_shutdown(&mut rx, &shutdown).await, None);
+        // The sender is still alive: the end came from the shutdown, and later sends fail.
+        assert!(tx.send(4).is_err());
+    }
+
+    #[tokio::test]
+    async fn next_or_shutdown_ends_on_shutdown_without_waiting_for_the_sender() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<u32>();
+        let shutdown = EventsShutdown::new();
+        let waiter = shutdown.clone();
+        let next = tokio::spawn(async move { next_or_shutdown(&mut rx, &waiter).await });
+        tokio::task::yield_now().await;
+        shutdown.trigger();
+        let result = tokio::time::timeout(Duration::from_secs(5), next)
+            .await
+            .expect("next_or_shutdown waited for the sender to drop")
+            .unwrap();
+        assert_eq!(result, None);
+        drop(tx);
+    }
+}

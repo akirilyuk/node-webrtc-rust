@@ -2,7 +2,7 @@
 // scenario, closes them, and then returns without process.exit: the process must exit on its own
 // because nothing native keeps the event loop alive after close.
 //
-// Usage: node peer-close-exit-child.mjs <bare|audio-track|loopback-data-channel>
+// Usage: node peer-close-exit-child.mjs <bare|audio-track|loopback-data-channel|loopback-dtmf-tee>
 import { createRequire } from 'node:module'
 import { clearTimeout, setTimeout } from 'node:timers'
 
@@ -66,10 +66,46 @@ async function loopbackDataChannel() {
   }
 }
 
+async function loopbackDtmfTee() {
+  const a = new RTCPeerConnection({ iceServers: [] })
+  const b = new RTCPeerConnection({ iceServers: [] })
+  try {
+    const remoteTrack = new Promise((resolve) => {
+      b.ontrack = (event) => resolve(event.track)
+    })
+    const localTrack = new LocalAudioTrack('audio', 'stream')
+    a.addTrack(localTrack)
+
+    await a.setLocalDescription(await a.createOffer())
+    await a.gatheringComplete()
+    await b.setRemoteDescription(a.localDescription)
+    await b.setLocalDescription(await b.createAnswer())
+    await b.gatheringComplete()
+    await a.setRemoteDescription(b.localDescription)
+
+    // The remote track is announced with its first RTP packet: send 20 ms of silence until then.
+    let arrived = false
+    void remoteTrack.then(() => {
+      arrived = true
+    })
+    const deadline = Date.now() + 20_000
+    while (!arrived && Date.now() < deadline) {
+      await localTrack.writeSample(Buffer.alloc(3840), 20)
+    }
+    const track = await withTimeout(remoteTrack, 1_000, 'remote track')
+    // Both hold a native threadsafe function; neither is cleared before close.
+    track.onDtmf(() => {})
+    track.setReadSampleTee(() => {})
+  } finally {
+    await Promise.all([a.closeAsync(), b.closeAsync()])
+  }
+}
+
 const scenarios = {
   bare,
   'audio-track': audioTrack,
   'loopback-data-channel': loopbackDataChannel,
+  'loopback-dtmf-tee': loopbackDtmfTee,
 }
 
 const run = scenarios[scenario]

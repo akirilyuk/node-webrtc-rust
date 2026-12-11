@@ -397,10 +397,17 @@ impl JsPeerConnection {
         let mut events = self.events.blocking_lock();
         events.subscribe(&self.inner);
         let rx = events.tracks.take().expect("event receivers initialized");
-        let tsfn =
-            create_event_callback(&env, callback, |ctx| -> Result<Vec<JsMediaStreamTrack>> {
-                Ok(vec![JsMediaStreamTrack::from_remote(ctx.value)])
-            })?;
+        let track_shutdown = self.shutdown.clone();
+        let tsfn = create_event_callback(
+            &env,
+            callback,
+            move |ctx| -> Result<Vec<JsMediaStreamTrack>> {
+                Ok(vec![JsMediaStreamTrack::from_remote(
+                    ctx.value,
+                    &track_shutdown,
+                )])
+            },
+        )?;
         wire_event_channel(rx, tsfn, self.shutdown.clone());
         Ok(())
     }

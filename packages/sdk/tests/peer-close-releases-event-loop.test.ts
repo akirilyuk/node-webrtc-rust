@@ -19,36 +19,65 @@ import { describe, expect, test } from 'vitest'
 
 const CHILD = fileURLToPath(new URL('./fixtures/peer-close-exit-child.mjs', import.meta.url))
 const SDK_DIST = fileURLToPath(new URL('../dist/cjs/index.js', import.meta.url))
-/** The loopback scenario connects, opens a channel and exchanges one message: ~1 s locally. */
-const EXIT_BOUND_MS = 10_000
+/** After the child prints `closed <scenario>`, it must exit within this bound. */
+const EXIT_AFTER_CLOSE_MS = 5_000
+/** Whole child run, spawn to exit, generous for a loaded CI host (the loopback setup ~1 s locally). */
+const SPAWN_BOUND_MS = 30_000
 
 interface ChildResult {
   code: number | null
   signal: NodeJS.Signals | null
-  timedOut: boolean
-  waitedMs: number
+  /** The child was killed: it did not exit within EXIT_AFTER_CLOSE_MS after its marker. */
+  exitTimedOut: boolean
+  /** The child was killed: it did not finish within SPAWN_BOUND_MS. */
+  spawnTimedOut: boolean
+  /** From the `closed <scenario>` marker to exit; null when the marker never came. */
+  exitAfterCloseMs: number | null
   output: string
 }
 
 function runChild(scenario: string): Promise<ChildResult> {
   return new Promise((resolve, reject) => {
-    const started = Date.now()
+    const marker = `closed ${scenario}`
     const child = spawn(process.execPath, [CHILD, scenario], { stdio: ['ignore', 'pipe', 'pipe'] })
     let output = ''
-    child.stdout.on('data', (chunk: Buffer) => (output += chunk.toString()))
-    child.stderr.on('data', (chunk: Buffer) => (output += chunk.toString()))
-    let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
+    let markerAt: number | null = null
+    let exitTimedOut = false
+    let spawnTimedOut = false
+    let exitTimer: NodeJS.Timeout | undefined
+    const spawnTimer = setTimeout(() => {
+      spawnTimedOut = true
       child.kill('SIGKILL')
-    }, EXIT_BOUND_MS)
+    }, SPAWN_BOUND_MS)
+    child.stdout.on('data', (chunk: Buffer) => {
+      output += chunk.toString()
+      if (markerAt === null && output.includes(marker)) {
+        markerAt = Date.now()
+        exitTimer = setTimeout(() => {
+          exitTimedOut = true
+          child.kill('SIGKILL')
+        }, EXIT_AFTER_CLOSE_MS)
+      }
+    })
+    child.stderr.on('data', (chunk: Buffer) => (output += chunk.toString()))
+    const clearTimers = (): void => {
+      clearTimeout(spawnTimer)
+      clearTimeout(exitTimer)
+    }
     child.on('error', (error) => {
-      clearTimeout(timer)
+      clearTimers()
       reject(error)
     })
     child.on('exit', (code, signal) => {
-      clearTimeout(timer)
-      resolve({ code, signal, timedOut, waitedMs: Date.now() - started, output })
+      clearTimers()
+      resolve({
+        code,
+        signal,
+        exitTimedOut,
+        spawnTimedOut,
+        exitAfterCloseMs: markerAt === null ? null : Date.now() - markerAt,
+        output,
+      })
     })
   })
 }
@@ -58,16 +87,23 @@ describe('closed peer connections release the event loop', () => {
     expect(existsSync(SDK_DIST), `build the SDK first: missing ${SDK_DIST}`).toBe(true)
   })
 
-  test.each(['bare', 'audio-track', 'loopback-data-channel'])(
+  test.each(['bare', 'audio-track', 'loopback-data-channel', 'loopback-dtmf-tee'])(
     '%s: the child exits by itself after close',
     async (scenario) => {
       const result = await runChild(scenario)
+      expect(result.output, `scenario ${scenario} never printed its marker`).toContain(
+        `closed ${scenario}`,
+      )
       expect(
-        { timedOut: result.timedOut, code: result.code, signal: result.signal },
-        `scenario ${scenario} (waitedMs=${result.waitedMs}):\n${result.output}`,
-      ).toEqual({ timedOut: false, code: 0, signal: null })
-      expect(result.output).toContain(`closed ${scenario}`)
+        {
+          exitTimedOut: result.exitTimedOut,
+          spawnTimedOut: result.spawnTimedOut,
+          code: result.code,
+          signal: result.signal,
+        },
+        `scenario ${scenario} (exitAfterCloseMs=${result.exitAfterCloseMs}):\n${result.output}`,
+      ).toEqual({ exitTimedOut: false, spawnTimedOut: false, code: 0, signal: null })
     },
-    EXIT_BOUND_MS + 20_000,
+    SPAWN_BOUND_MS + 10_000,
   )
 })

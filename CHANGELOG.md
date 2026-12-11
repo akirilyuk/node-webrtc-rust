@@ -8,6 +8,36 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-11
+
+### Changed
+
+- **sdk:** `RTCPeerConnection.close()` / `closeAsync()` now set every data channel of the
+  connection to `readyState === 'closed'` at once and fire no `close` event on them, as the W3C
+  spec describes. Code that waited for a channel's `close` event after closing the peer connection
+  will no longer see it. Events emitted by the core after `close()` returns are not delivered.
+- **sdk:** A local track's write tee (`setWriteSampleTee`) is not tied to one peer connection and
+  still keeps the process alive until it is cleared with `null`.
+
+### Fixed
+
+- **core:** A large ordered data channel message (87,381 bytes or more) whose send was cancelled
+  part-way, because its channel closed, could leave the start of the message in the association's
+  send queue without its end. Once sent, it held back the unordered messages of every other channel
+  on the same peer connection until another ordered message ended. The vendored `webrtc-sctp` 0.17.1 now queues either the whole message or none of it.
+- **core:** `DataChannel::close` on a channel whose transport stopped draining could wait forever.
+  The native close is now bounded by `DATA_CHANNEL_CLOSE_BOUND` (5 s) and returns
+  `CoreError::DataChannelCloseTimeout`, logged with `waitedMs`. The JS `close()` still resolves.
+- **bindings:** A closed `RTCPeerConnection` kept the Node.js event loop alive, so a process
+  that created one never exited on its own, even after `closeAsync()`. Every event forwarder held a
+  referenced threadsafe function that was released only when the WebRTC core dropped its sender,
+  and the core keeps those senders after close. Closing a peer connection now ends its forwarders
+  (and those of its data channels, remote-track read tee and DTMF listener) once the events queued
+  before the close are delivered.
+- **core:** A data channel read could wait forever when the peer's stream reset landed between
+  the read's empty-queue check and its wait, so the channel's close never completed. The vendored
+  `webrtc-sctp` 0.17.1 now registers for the wakeup before checking the queue.
+
 ## [0.28.1] - 2026-12-10
 
 ### Fixed

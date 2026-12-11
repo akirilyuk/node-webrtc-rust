@@ -724,6 +724,11 @@ export declare class JsLocalAudioTrack {
   /**
    * Registers a non-blocking listener for PCM written via {@link writeSample} or VoiceAgent TTS.
    * Pass `null` to clear. Used by load-test stereo WAV capture (native TTS bypasses JS patches).
+   *
+   * Not tied to a peer connection's close, unlike the remote-track read tee: a local track is
+   * created by JS on its own, is fed by a VoiceAgent with no peer connection, and can be added
+   * to several connections or moved with `replaceTrack`. Its tee holds a referenced
+   * threadsafe function until the caller clears it with `null` (or the track is collected).
    */
   setWriteSampleTee(callback?: (...args: any[]) => any | undefined | null): void
   /**

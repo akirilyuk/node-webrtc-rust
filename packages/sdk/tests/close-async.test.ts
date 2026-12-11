@@ -1,6 +1,17 @@
 import { describe, expect, test } from 'vitest'
 
-import { RTCPeerConnection } from '../src'
+import { RTCPeerConnection, type RTCDataChannel } from '../src'
+import { defaultIceConfig, delay, waitForOpen } from './helpers'
+
+/** Non-trickle loopback: each side sends its description once gathering is complete. */
+async function connectLoopback(a: RTCPeerConnection, b: RTCPeerConnection): Promise<void> {
+  await a.setLocalDescription(await a.createOffer())
+  await a.gatheringComplete()
+  await b.setRemoteDescription(a.localDescription!)
+  await b.setLocalDescription(await b.createAnswer())
+  await b.gatheringComplete()
+  await a.setRemoteDescription(b.localDescription!)
+}
 
 describe('RTCPeerConnection.closeAsync', () => {
   test('close() remains void and closeAsync resolves', async () => {
@@ -92,5 +103,44 @@ describe('RTCPeerConnection.closeAsync', () => {
     })
     await expect(pc.closeAsync()).rejects.toThrow('native close boom')
     await expect(pc.closeAsync()).rejects.toThrow('native close boom')
+  })
+
+  test('closeAsync marks every data channel closed without a close event', async () => {
+    const a = new RTCPeerConnection(defaultIceConfig)
+    const b = new RTCPeerConnection(defaultIceConfig)
+    try {
+      const remote = new Promise<RTCDataChannel>((resolve) => {
+        b.ondatachannel = (event) => resolve(event.channel)
+      })
+      const local = a.createDataChannel('chat')
+      let closeEvents = 0
+      local.onclose = () => {
+        closeEvents += 1
+      }
+      await connectLoopback(a, b)
+      await waitForOpen(local)
+      const received = await remote
+      await waitForOpen(received)
+
+      await a.closeAsync()
+      expect(local.readyState).toBe('closed')
+      await delay(200)
+      expect(local.readyState).toBe('closed')
+      expect(closeEvents).toBe(0)
+
+      await b.closeAsync()
+      expect(received.readyState).toBe('closed')
+    } finally {
+      await Promise.all([a.closeAsync(), b.closeAsync()])
+    }
+  })
+
+  test('a channel created right before close stays closed after its native create resolves', async () => {
+    const a = new RTCPeerConnection(defaultIceConfig)
+    const channel = a.createDataChannel('x')
+    a.close()
+    await a.closeAsync()
+    await channel.nativeReady.catch(() => undefined)
+    expect(channel.readyState).toBe('closed')
   })
 })

@@ -15,6 +15,7 @@ use node_webrtc_rust_core::{
 };
 
 use crate::config::to_js_unknown;
+use crate::events::EventsShutdown;
 use crate::mixer::mix_pump::NativeTtsQueue;
 
 /// Optional JS listener for VoiceAgent TTS PCM (and future native writers).
@@ -34,21 +35,37 @@ pub struct JsMediaStreamTrack {
     read_tee: Arc<Mutex<Option<WriteSampleTee>>>,
     /// Forwarder task for the DTMF listener (aborted when the listener is replaced).
     dtmf_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    /// Shutdown of the peer connection that received this track. Once it fires, the read tee
+    /// and the DTMF listener are released (their threadsafe functions keep Node alive) and new
+    /// ones are not installed.
+    shutdown: EventsShutdown,
 }
 
 /// JS callback receiving one DTMF digit (`0-9*#A-D`) per received tone.
 type DtmfListener = ThreadsafeFunction<String, ErrorStrategy::Fatal>;
 
 impl JsMediaStreamTrack {
-    pub(crate) fn from_remote(track: RemoteTrack) -> Self {
+    /// A track received by a peer connection; `peer_shutdown` is that connection's shutdown.
+    pub(crate) fn from_remote(track: RemoteTrack, peer_shutdown: &EventsShutdown) -> Self {
+        let read_tee: Arc<Mutex<Option<WriteSampleTee>>> = Arc::new(Mutex::new(None));
+        let release_tee = Arc::clone(&read_tee);
+        let shutdown = peer_shutdown.clone();
+        let release_on = shutdown.clone();
+        napi::bindgen_prelude::spawn(async move {
+            release_on.triggered().await;
+            if let Ok(mut slot) = release_tee.lock() {
+                slot.take();
+            }
+        });
         Self {
             id: track.id().to_string(),
             kind: track_kind_to_string(track.kind()),
             stream_id: track.stream_id().to_string(),
             enabled: true,
             remote: Some(track),
-            read_tee: Arc::new(Mutex::new(None)),
+            read_tee,
             dtmf_task: Arc::new(Mutex::new(None)),
+            shutdown,
         }
     }
 
@@ -119,6 +136,12 @@ impl JsMediaStreamTrack {
             .read_tee
             .lock()
             .map_err(|e| Error::from_reason(format!("read_sample_tee lock: {e}")))?;
+        // Checked under the slot lock: the release task clears the slot after the shutdown
+        // fires, so a tee set before it is released and one set after it is never installed.
+        if self.shutdown.is_triggered() {
+            *slot = None;
+            return Ok(());
+        }
         *slot = match callback {
             Some(cb) => Some(create_tee(cb)?),
             None => None,
@@ -145,6 +168,10 @@ impl JsMediaStreamTrack {
         let Some(cb) = callback else {
             return Ok(());
         };
+        // The peer connection is closed: no digit can arrive, and a listener would keep Node alive.
+        if self.shutdown.is_triggered() {
+            return Ok(());
+        }
         let listener: DtmfListener = cb.create_threadsafe_function(
             0,
             |ctx: ThreadSafeCallContext<String>| -> Result<Vec<JsUnknown>> {
@@ -153,9 +180,16 @@ impl JsMediaStreamTrack {
             },
         )?;
         let mut rx = remote.subscribe_dtmf();
+        let shutdown = self.shutdown.clone();
         *slot = Some(napi::bindgen_prelude::spawn(async move {
             loop {
-                match rx.recv().await {
+                let received = tokio::select! {
+                    biased;
+                    received = rx.recv() => received,
+                    // Peer connection closed: drop (release) the listener.
+                    () = shutdown.triggered() => return,
+                };
+                match received {
                     Ok(d) => {
                         listener.call(d.digit.to_string(), ThreadsafeFunctionCallMode::NonBlocking);
                     }
@@ -221,6 +255,11 @@ impl JsLocalAudioTrack {
 
     /// Registers a non-blocking listener for PCM written via {@link writeSample} or VoiceAgent TTS.
     /// Pass `null` to clear. Used by load-test stereo WAV capture (native TTS bypasses JS patches).
+    ///
+    /// Not tied to a peer connection's close, unlike the remote-track read tee: a local track is
+    /// created by JS on its own, is fed by a VoiceAgent with no peer connection, and can be added
+    /// to several connections or moved with `replaceTrack`. Its tee holds a referenced
+    /// threadsafe function until the caller clears it with `null` (or the track is collected).
     #[napi]
     pub fn set_write_sample_tee(&self, _env: Env, callback: Option<JsFunction>) -> Result<()> {
         let mut slot = self

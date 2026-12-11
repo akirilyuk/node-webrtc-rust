@@ -122,6 +122,8 @@ export class RTCPeerConnection extends EventEmitter {
   private readonly native: NativePeerConnection
   /** Answering DTLS role fixed at creation. */
   private readonly dtlsRole: 'auto' | 'client' | 'server'
+  /** Data channels of this connection (created and received); closed by {@link closeAsync}. */
+  private readonly dataChannels = new Set<RTCDataChannel>()
   /** Shared in-flight native close; makes close()/closeAsync() idempotent and single-flight. */
   private closePromise: Promise<void> | null = null
   private _localDescription: RTCSessionDescription | null = null
@@ -199,6 +201,7 @@ export class RTCPeerConnection extends EventEmitter {
       if (!channel) return
       debugEvent('sdk::RTCPeerConnection', 'datachannel', `label=${channel.label}`)
       const wrapped = new RTCDataChannel(channel)
+      this.dataChannels.add(wrapped)
       const event: RTCDataChannelEvent = { channel: wrapped }
       this.ondatachannel?.(event)
       this.emit('datachannel', event)
@@ -328,6 +331,7 @@ export class RTCPeerConnection extends EventEmitter {
       label,
       options,
     )
+    this.dataChannels.add(channel)
     const ready = channel.nativeReady
     this.pendingDataChannels.add(ready)
     const done = (): void => {
@@ -535,6 +539,12 @@ export class RTCPeerConnection extends EventEmitter {
       return this.closePromise
     }
     debugFn('sdk::RTCPeerConnection', 'closeAsync')
+    // W3C close(): every data channel is closed at once, without a close event. The native side
+    // stops delivering channel events once the connection is closed.
+    for (const channel of this.dataChannels) {
+      channel.markClosedByPeerConnection()
+    }
+    this.dataChannels.clear()
     let resolveFlight!: () => void
     let rejectFlight!: (error: unknown) => void
     this.closePromise = new Promise<void>((resolve, reject) => {

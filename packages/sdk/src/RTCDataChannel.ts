@@ -26,6 +26,7 @@ export class RTCDataChannel extends EventEmitter {
   readonly id: number | null
   /** Current channel lifecycle state. */
   readyState: RTCDataChannelState = 'connecting'
+  private closedByPeerConnection = false
   /** Bytes queued for transmission (not yet sent). */
   bufferedAmount = 0
   /** How binary messages are exposed in {@link onmessage}. */
@@ -82,7 +83,10 @@ export class RTCDataChannel extends EventEmitter {
     void nativePromise
       .then((native) => {
         channel.native = native
-        channel.readyState = native.readyState as RTCDataChannelState
+        // A connection closed before the native create resolved: the channel stays closed.
+        if (channel.readyState !== 'closed') {
+          channel.readyState = native.readyState as RTCDataChannelState
+        }
         channel.attachNative(native)
         for (const payload of channel.pendingSends.splice(0)) {
           channel.send(payload)
@@ -142,6 +146,12 @@ export class RTCDataChannel extends EventEmitter {
     })
   }
 
+  /** @internal W3C RTCPeerConnection.close(): closed without a close event. */
+  markClosedByPeerConnection(): void {
+    this.readyState = 'closed'
+    this.closedByPeerConnection = true
+  }
+
   /** Threshold at which {@link onbufferedamountlow} fires. */
   get bufferedAmountLowThreshold(): number {
     return this._bufferedAmountLowThreshold
@@ -157,8 +167,8 @@ export class RTCDataChannel extends EventEmitter {
 
     native.setOnOpen((_err) => {
       debugEvent('sdk::RTCDataChannel', 'open', `label=${this.label}`)
-      // A local close() already started: the channel never goes back to open.
-      if (this.readyState === 'closing') return
+      // A local close() already started, or the connection closed: never back to open.
+      if (this.readyState === 'closing' || this.readyState === 'closed') return
       this.readyState = 'open'
       const event = new Event('open')
       this.onopen?.(event)
@@ -182,6 +192,8 @@ export class RTCDataChannel extends EventEmitter {
     native.setOnClose((_err) => {
       debugEvent('sdk::RTCDataChannel', 'close', `label=${this.label}`)
       this.readyState = 'closed'
+      // W3C: a channel closed by RTCPeerConnection.close() fires no close event.
+      if (this.closedByPeerConnection) return
       const event = new Event('close')
       this.onclose?.(event)
       this.emit('close', event)

@@ -19,6 +19,7 @@ use crate::config::{
 use crate::data_channel::{JsRTCDataChannel, JsRTCDataChannelInit};
 use crate::events::{
     create_event_callback, create_void_callback, wire_event_channel, wire_void_channel,
+    EventsShutdown,
 };
 use crate::media::{JsLocalAudioTrack, JsMediaStreamTrack};
 use crate::rtp_receiver::JsRtpReceiver;
@@ -72,6 +73,9 @@ impl EventState {
 pub struct JsPeerConnection {
     inner: Arc<PeerConnection>,
     events: Arc<Mutex<EventState>>,
+    /// Triggered when `close()` finishes: every event forwarder of this connection (and of its
+    /// data channels) then releases its ThreadsafeFunction, so Node can exit.
+    shutdown: EventsShutdown,
 }
 
 #[napi]
@@ -86,6 +90,7 @@ impl JsPeerConnection {
         Ok(Self {
             inner: Arc::new(inner),
             events: Arc::new(Mutex::new(EventState::new())),
+            shutdown: EventsShutdown::new(),
         })
     }
 
@@ -294,13 +299,17 @@ impl JsPeerConnection {
             .create_data_channel(&label, options.map(Into::into))
             .await
             .map_err(core_err)?;
-        Ok(JsRTCDataChannel::new(channel))
+        Ok(JsRTCDataChannel::new(channel, &self.shutdown))
     }
 
     #[napi]
     pub async fn close(&self) -> Result<()> {
         debug_call!("bindings::peer_connection", "close");
-        self.inner.close().await.map_err(core_err)
+        let result = self.inner.close().await.map_err(core_err);
+        // The connection is terminal now, even when close reported an error: events emitted
+        // during close are already queued and are still delivered before the forwarders stop.
+        self.shutdown.trigger();
+        result
     }
 
     #[napi]
@@ -378,7 +387,7 @@ impl JsPeerConnection {
                     .map(|value| vec![value]),
             }
         })?;
-        wire_event_channel(rx, tsfn);
+        wire_event_channel(rx, tsfn, self.shutdown.clone());
         Ok(())
     }
 
@@ -388,11 +397,18 @@ impl JsPeerConnection {
         let mut events = self.events.blocking_lock();
         events.subscribe(&self.inner);
         let rx = events.tracks.take().expect("event receivers initialized");
-        let tsfn =
-            create_event_callback(&env, callback, |ctx| -> Result<Vec<JsMediaStreamTrack>> {
-                Ok(vec![JsMediaStreamTrack::from_remote(ctx.value)])
-            })?;
-        wire_event_channel(rx, tsfn);
+        let track_shutdown = self.shutdown.clone();
+        let tsfn = create_event_callback(
+            &env,
+            callback,
+            move |ctx| -> Result<Vec<JsMediaStreamTrack>> {
+                Ok(vec![JsMediaStreamTrack::from_remote(
+                    ctx.value,
+                    &track_shutdown,
+                )])
+            },
+        )?;
+        wire_event_channel(rx, tsfn, self.shutdown.clone());
         Ok(())
     }
 
@@ -405,10 +421,15 @@ impl JsPeerConnection {
             .data_channels
             .take()
             .expect("event receivers initialized");
-        let tsfn = create_event_callback(&env, callback, |ctx| -> Result<Vec<JsRTCDataChannel>> {
-            Ok(vec![JsRTCDataChannel::new(ctx.value)])
-        })?;
-        wire_event_channel(rx, tsfn);
+        let channel_shutdown = self.shutdown.clone();
+        let tsfn = create_event_callback(
+            &env,
+            callback,
+            move |ctx| -> Result<Vec<JsRTCDataChannel>> {
+                Ok(vec![JsRTCDataChannel::new(ctx.value, &channel_shutdown)])
+            },
+        )?;
+        wire_event_channel(rx, tsfn, self.shutdown.clone());
         Ok(())
     }
 
@@ -429,7 +450,7 @@ impl JsPeerConnection {
                 .env
                 .create_string(&connection_state_to_string(ctx.value))?])
         })?;
-        wire_event_channel(rx, tsfn);
+        wire_event_channel(rx, tsfn, self.shutdown.clone());
         Ok(())
     }
 
@@ -450,7 +471,7 @@ impl JsPeerConnection {
                 &ice_connection_state_to_string(ctx.value),
             )?])
         })?;
-        wire_event_channel(rx, tsfn);
+        wire_event_channel(rx, tsfn, self.shutdown.clone());
         Ok(())
     }
 
@@ -471,7 +492,7 @@ impl JsPeerConnection {
                 &ice_gathering_state_to_string(ctx.value),
             )?])
         })?;
-        wire_event_channel(rx, tsfn);
+        wire_event_channel(rx, tsfn, self.shutdown.clone());
         Ok(())
     }
 
@@ -489,7 +510,7 @@ impl JsPeerConnection {
                 .env
                 .create_string(&signaling_state_to_string(ctx.value))?])
         })?;
-        wire_event_channel(rx, tsfn);
+        wire_event_channel(rx, tsfn, self.shutdown.clone());
         Ok(())
     }
 
@@ -503,7 +524,7 @@ impl JsPeerConnection {
             .take()
             .expect("event receivers initialized");
         let tsfn = create_void_callback(&env, callback)?;
-        wire_void_channel(rx, tsfn);
+        wire_void_channel(rx, tsfn, self.shutdown.clone());
         Ok(())
     }
 }

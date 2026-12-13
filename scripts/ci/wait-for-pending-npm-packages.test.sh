@@ -110,12 +110,14 @@ budget="$(sed -n 's/.*NPM_PUBLISH_BUDGET_SECONDS="\${NPM_PUBLISH_BUDGET_SECONDS:
 [[ -n "$budget" ]] || fail "could not parse NPM_PUBLISH_BUDGET_SECONDS default from $RY"
 [[ $((timeout * 60)) -ge $((budget + 1200)) ]] || fail "timeout-minutes ${timeout} must cover budget ${budget}s + 1200s"
 step="$(awk '/- name: Publish npm packages/ {f=1; next} f && /^      - name:/ {exit} f' "$RY")"
-lineno() { printf '%s\n' "$step" | grep -n -- "$1" | head -1 | cut -d: -f1; }
+# No early-exiting reader behind a writer process: under pipefail, `printf | head` can die of
+# SIGPIPE on a loaded host and `set -e` then ends the test silently (reproduced 1/300 on Linux).
+lineno() { awk -v p="$1" 'index($0, p) { print NR; exit }' <<<"$step"; }
 b_line="$(lineno '"@node-webrtc-rust/bindings"')"
 h_line="$(lineno '"@node-webrtc-rust/helpers"')"
 [[ -n "$b_line" && -n "$h_line" ]] || fail "could not find bindings/helpers publish lines"
-before="$(printf '%s\n' "$step" | head -n "$b_line" | grep -c 'wait-for-pending-npm-packages.sh')"
-after="$(printf '%s\n' "$step" | tail -n +"$h_line" | grep -c 'wait-for-pending-npm-packages.sh')"
+before="$(head -n "$b_line" <<<"$step" | grep -c 'wait-for-pending-npm-packages.sh' || true)"
+after="$(tail -n +"$h_line" <<<"$step" | grep -c 'wait-for-pending-npm-packages.sh' || true)"
 [[ "$before" == "1" ]] || fail "expected exactly one wait-for-pending call before bindings publish, got ${before}"
 [[ "$after" == "1" ]] || fail "expected exactly one wait-for-pending call after helpers publish, got ${after}"
 for pkg in bindings signaling sdk helpers; do

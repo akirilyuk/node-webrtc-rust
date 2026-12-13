@@ -36,6 +36,7 @@ crates/voice-catalog/* rust,node,sherpa
 third_party/dtls/* rust,node,sherpa
 third_party/webrtc-ice/* rust,node,sherpa
 third_party/webrtc-sctp/* rust,node,sherpa
+third_party/webrtc/* rust,node,sherpa
 packages/bindings/* rust,node,sherpa
 
 # TS packages: the Sherpa example depends on helpers, sdk, signaling and voice-catalog.

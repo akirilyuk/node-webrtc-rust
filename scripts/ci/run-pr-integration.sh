@@ -113,6 +113,7 @@ if suite_enabled rust; then
     cargo test --no-run --manifest-path third_party/dtls/Cargo.toml
     cargo test --no-run --manifest-path third_party/webrtc-ice/Cargo.toml
     cargo test --no-run --lib --manifest-path third_party/webrtc-sctp/Cargo.toml
+    cargo test --no-run --lib --manifest-path third_party/webrtc/Cargo.toml
     cargo check --benches -p node-webrtc-rust-speech -p node-webrtc-rust-vendor-sherpa-onnx -p node-webrtc-rust-core
   }
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_BUILD_TIMEOUT_SEC" "cargo test build" -- \
@@ -182,6 +183,10 @@ if suite_enabled rust; then
   # reset landing between read_sctp's check and its wait still waking the reader (lost wakeup).
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendored webrtc-sctp" -- \
     cargo test --lib --manifest-path third_party/webrtc-sctp/Cargo.toml -- test_assoc_reset_after_unread_message_still_reads_message test_stream_reset_between_check_and_wait_wakes_reader test_pending_queue_cancelled_append_large_queues_whole_message test_assoc_cancelled_large_ordered_send_does_not_starve_other_streams
+  # Vendored webrtc (third_party/webrtc), same reason. Guards addTrack after
+  # setRemoteDescription(offer) reusing the offered transceiver (answer sendrecv).
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendored webrtc" -- \
+    cargo test --lib --manifest-path third_party/webrtc/Cargo.toml -- add_track_reuse_test
   # Perf benches only compile here; timing thresholds are not a PR gate (scripts/perf/).
   # Type-check benches only: `cargo bench --no-run` compiles in the release profile, which CI
   # does not cache, and exceeded the 180 s step timeout on a cold cache (#311, #313).

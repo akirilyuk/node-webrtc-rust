@@ -264,10 +264,12 @@ jobs:
 
   fallback-build-linux:
     needs: fallback-plan
+    # Explicit status check: implicit success() would skip this when any stage leg was skipped.
     if: |
-      needs.fallback-plan.outputs.linux_x64_matrix != '[]' ||
-      needs.fallback-plan.outputs.build_linux_musl == 'true' ||
-      needs.fallback-plan.outputs.build_linux_arm64 == 'true'
+      !cancelled() && needs.fallback-plan.result == 'success' &&
+      (needs.fallback-plan.outputs.linux_x64_matrix != '[]' ||
+       needs.fallback-plan.outputs.build_linux_musl == 'true' ||
+       needs.fallback-plan.outputs.build_linux_arm64 == 'true')
     uses: ./.github/workflows/reusable-build-linux.yml
     with:
       cache_prefix: ${{ inputs.cache_prefix }}
@@ -278,7 +280,9 @@ jobs:
 
   fallback-build-host:
     needs: fallback-plan
-    if: needs.fallback-plan.outputs.host_matrix != '[]'
+    if: |
+      !cancelled() && needs.fallback-plan.result == 'success' &&
+      needs.fallback-plan.outputs.host_matrix != '[]'
     uses: ./.github/workflows/reusable-build-host.yml
     with:
       cache_prefix: ${{ inputs.cache_prefix }}

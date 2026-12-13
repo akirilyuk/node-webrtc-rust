@@ -72,6 +72,28 @@ if CACHED_LINUX_X64='["riscv64gc-unknown-linux-gnu"]' STAGED_ARTIFACTS='' run_pl
 fi
 echo "ok: unknown target fails"
 
+# 5b. REST branch (no STAGED_ARTIFACTS): fake curl on PATH; an expired artifact does not count.
+stub="$(mktemp -d)"
+trap 'rm -f "$tmp"; rm -rf "$stub"' EXIT
+cat >"$stub/curl" <<'STUB'
+#!/usr/bin/env bash
+url="${*: -1}"
+case "$url" in
+  *"/actions/runs/4242/artifacts?"*"name=bindings-x86_64-unknown-linux-gnu") name=bindings-x86_64-unknown-linux-gnu; expired=false ;;
+  *"/actions/runs/4242/artifacts?"*"name=bindings-x86_64-unknown-linux-musl") name=bindings-x86_64-unknown-linux-musl; expired=true ;;
+  *) echo "unexpected url: $url" >&2; exit 22 ;;
+esac
+printf '{"total_count":1,"artifacts":[{"name":"%s","expired":%s}]}\n' "$name" "$expired"
+STUB
+chmod +x "$stub/curl"
+out="$(env -u STAGED_ARTIFACTS -u GITHUB_OUTPUT PATH="$stub:$PATH" GITHUB_TOKEN=fake \
+  GITHUB_REPOSITORY=o/r GITHUB_RUN_ID=4242 \
+  CACHED_LINUX_X64='["x86_64-unknown-linux-gnu","x86_64-unknown-linux-musl"]' \
+  bash "$script" 2>/dev/null)" || fail "REST branch run failed"
+expect_line "$out" 'linux_x64_matrix=[]' "REST branch"
+expect_line "$out" 'build_linux_musl=true' "REST branch (expired artifact counts as missing)"
+echo "ok: REST artifact lookup (live staged, expired missing)"
+
 # 6. Workflow contract (text checks: the quality host has no PyYAML).
 python3 - "$wf" "$cache_action" <<'PY' || fail "stage-cached fallback workflow contract"
 import re
@@ -122,6 +144,14 @@ if "uses: ./.github/workflows/reusable-build-linux.yml" not in linux:
 for out in ("linux_x64_matrix", "build_linux_musl", "build_linux_arm64"):
     if f"needs.fallback-plan.outputs.{out}" not in linux:
         raise SystemExit(f"fallback-build-linux must pass {out}")
+for name in ("fallback-build-linux", "fallback-build-host"):
+    b = job(name)
+    # Without an explicit status function GitHub adds success(), which skips the job when any
+    # stage leg was skipped (e.g. only arm64 cached) and the missing binding is never built.
+    for cond in ("!cancelled()", "needs.fallback-plan.result == 'success'"):
+        if cond not in b:
+            raise SystemExit(f"{name} if: missing {cond}")
+
 host = job("fallback-build-host")
 if "uses: ./.github/workflows/reusable-build-host.yml" not in host or "needs.fallback-plan.outputs.host_matrix" not in host:
     raise SystemExit("fallback-build-host must reuse reusable-build-host.yml with host_matrix")

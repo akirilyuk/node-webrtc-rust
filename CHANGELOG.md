@@ -8,6 +8,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.29.1] - 2026-12-13
+
+### Fixed
+
+- **core:** An answerer that called `addTrack` after applying a remote offer answered `a=recvonly`, so the
+  offerer never received its media. `addTrack` now reuses the offered transceiver of the same kind when its
+  sender has no track and has never sent, as browsers do. A receive-only transceiver created earlier (for
+  example by `addTransceiver('audio', {direction: 'recvonly'})`) is also reused instead of adding a second
+  m-line. `webrtc` 0.17.1 is vendored under `third_party/webrtc` with this one patch.
+
 ## [0.29.0] - 2026-12-11
 
 ### Changed

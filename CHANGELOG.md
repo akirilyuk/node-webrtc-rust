@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.29.2] - 2026-12-13
+
+### Fixed
+
+- **release:** 0.29.1 was tagged but never published: its release run failed when a native binding cache
+  download stalled on the CI runner. 0.29.2 is the first published release with the `addTrack` fix listed
+  under 0.29.1. The release workflow now retries a stalled cache restore and compiles the target if it still fails.
+
 ## [0.29.1] - 2026-12-13
 
 ### Fixed

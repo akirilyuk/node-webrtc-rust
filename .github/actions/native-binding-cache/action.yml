@@ -17,6 +17,12 @@ inputs:
       check only (no download); Test restores later when the key is already warm.
     required: false
     default: restore
+  retry_restore:
+    description: >
+      'true' = when the exact-key restore reports a miss, try it once more before validating
+      (a stalled download is reported as a miss). Stage-cached sets this; compile jobs do not.
+    required: false
+    default: 'false'
 
 outputs:
   cache-hit:
@@ -90,6 +96,16 @@ runs:
     - name: Restore native binding cache
       id: restore
       if: inputs.mode != 'probe'
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          packages/bindings/*.node
+          packages/bindings/native-manifests/${{ inputs.target }}.json
+        key: ${{ steps.key.outputs.cache-key }}
+
+    - name: Retry native binding cache restore
+      id: restore-retry
+      if: inputs.mode != 'probe' && inputs.retry_restore == 'true' && steps.restore.outputs.cache-hit != 'true'
       uses: actions/cache/restore@v4
       with:
         path: |

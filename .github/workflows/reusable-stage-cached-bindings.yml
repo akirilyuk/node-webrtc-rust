@@ -19,6 +19,16 @@ on:
         description: Native cache profile
         type: string
         default: release
+      cache_prefix:
+        description: Swatinem/rust-cache prefix for the compile fallback (reusable-build-*.yml)
+        type: string
+        default: v3-release-otel
+      compile_fallback:
+        description: >
+          Compile a planner-cached target whose cache restore failed (scripts/ci/README.md: cache
+          restore/validation failures fall back to compile). false = fail the staging job instead.
+        type: boolean
+        default: true
 
 env:
   # Job pods run as root on a workspace owned by the runner user; checkout's safe.directory is temporary.
@@ -53,8 +63,10 @@ jobs:
         with:
           target: ${{ matrix.target }}
           profile: ${{ inputs.profile }}
+          retry_restore: 'true'
 
       - name: Require cached native artifact + manifest
+        id: stage
         shell: bash
         env:
           NATIVE_TOOL_MODE: declared
@@ -65,13 +77,16 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           files=(packages/bindings/*.node)
-          if [[ ${#files[@]} -eq 0 ]]; then
-            echo "Expected cached .node for ${{ matrix.target }} (exact key restore failed)." >&2
-            exit 1
-          fi
-          if [[ "${{ steps.native-cache.outputs.cache-hit }}" != "true" ]]; then
-            echo "Cache reported miss while staging ${{ matrix.target }} — failing closed." >&2
-            exit 1
+          if [[ ${#files[@]} -eq 0 || "${{ steps.native-cache.outputs.cache-hit }}" != "true" ]]; then
+            # Restore or validation failed after a planner hit (stalled download, stale surface,
+            # invalid manifest): nothing usable is staged. fallback-plan compiles this target.
+            if [[ "${{ inputs.compile_fallback }}" != "true" ]]; then
+              echo "Expected cached .node for ${{ matrix.target }} (restore failed, compile fallback off)." >&2
+              exit 1
+            fi
+            echo "::warning::Cache restore failed for ${{ matrix.target }} after a planner hit — compile fallback will build it."
+            echo "staged=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           bash scripts/ci/write-native-artifact-manifest.sh \
             --target "${{ matrix.target }}" \
@@ -80,8 +95,10 @@ jobs:
           mkdir -p "$dest"
           cp packages/bindings/*.node "$dest/"
           cp "packages/bindings/native-manifests/${{ matrix.target }}.json" "$dest/manifest.json"
+          echo "staged=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
+        if: steps.stage.outputs.staged == 'true'
         with:
           name: bindings-${{ matrix.target }}
           path: ci-native-out/bindings-${{ matrix.target }}/
@@ -99,6 +116,7 @@ jobs:
         with:
           target: aarch64-unknown-linux-gnu
           profile: ${{ inputs.profile }}
+          retry_restore: 'true'
 
       - uses: actions/setup-node@v4
         with:
@@ -108,6 +126,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.99.0
 
       - name: Require cached native artifact + manifest
+        id: stage
         shell: bash
         env:
           NATIVE_TOOL_MODE: declared
@@ -119,8 +138,15 @@ jobs:
           shopt -s nullglob
           files=(packages/bindings/*.node)
           if [[ ${#files[@]} -eq 0 || "${{ steps.native-cache.outputs.cache-hit }}" != "true" ]]; then
-            echo "Expected cached .node for aarch64-unknown-linux-gnu." >&2
-            exit 1
+            # Restore or validation failed after a planner hit (stalled download, stale surface,
+            # invalid manifest): nothing usable is staged. fallback-plan compiles this target.
+            if [[ "${{ inputs.compile_fallback }}" != "true" ]]; then
+              echo "Expected cached .node for aarch64-unknown-linux-gnu (restore failed, compile fallback off)." >&2
+              exit 1
+            fi
+            echo "::warning::Cache restore failed for aarch64-unknown-linux-gnu after a planner hit — compile fallback will build it."
+            echo "staged=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           bash scripts/ci/write-native-artifact-manifest.sh \
             --target aarch64-unknown-linux-gnu \
@@ -129,8 +155,10 @@ jobs:
           mkdir -p "$dest"
           cp packages/bindings/*.node "$dest/"
           cp packages/bindings/native-manifests/aarch64-unknown-linux-gnu.json "$dest/manifest.json"
+          echo "staged=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
+        if: steps.stage.outputs.staged == 'true'
         with:
           name: bindings-aarch64-unknown-linux-gnu
           path: ci-native-out/bindings-aarch64-unknown-linux-gnu/
@@ -152,6 +180,7 @@ jobs:
         with:
           target: ${{ matrix.target }}
           profile: ${{ inputs.profile }}
+          retry_restore: 'true'
 
       - uses: actions/setup-node@v4
         with:
@@ -161,6 +190,7 @@ jobs:
         uses: dtolnay/rust-toolchain@1.99.0
 
       - name: Require cached native artifact + manifest
+        id: stage
         shell: bash
         env:
           NATIVE_TOOL_MODE: declared
@@ -172,8 +202,15 @@ jobs:
           shopt -s nullglob
           files=(packages/bindings/*.node)
           if [[ ${#files[@]} -eq 0 || "${{ steps.native-cache.outputs.cache-hit }}" != "true" ]]; then
-            echo "Expected cached .node for ${{ matrix.target }}." >&2
-            exit 1
+            # Restore or validation failed after a planner hit (stalled download, stale surface,
+            # invalid manifest): nothing usable is staged. fallback-plan compiles this target.
+            if [[ "${{ inputs.compile_fallback }}" != "true" ]]; then
+              echo "Expected cached .node for ${{ matrix.target }} (restore failed, compile fallback off)." >&2
+              exit 1
+            fi
+            echo "::warning::Cache restore failed for ${{ matrix.target }} after a planner hit — compile fallback will build it."
+            echo "staged=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           bash scripts/ci/write-native-artifact-manifest.sh \
             --target "${{ matrix.target }}" \
@@ -182,9 +219,68 @@ jobs:
           mkdir -p "$dest"
           cp packages/bindings/*.node "$dest/"
           cp "packages/bindings/native-manifests/${{ matrix.target }}.json" "$dest/manifest.json"
+          echo "staged=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
+        if: steps.stage.outputs.staged == 'true'
         with:
           name: bindings-${{ matrix.target }}
           path: ci-native-out/bindings-${{ matrix.target }}/
           if-no-files-found: error
+
+  # Planner hit, restore failed: compile the targets that were not staged (same jobs and cache
+  # path as a planner miss). A hard staging failure (manifest refresh, upload) skips this and
+  # fails the workflow.
+  fallback-plan:
+    name: Plan compile fallback for restore misses
+    needs: [stage-linux-x64, stage-linux-arm64, stage-host]
+    if: |
+      !cancelled() && inputs.compile_fallback &&
+      needs.stage-linux-x64.result != 'failure' &&
+      needs.stage-linux-arm64.result != 'failure' &&
+      needs.stage-host.result != 'failure'
+    runs-on: ${{ vars.NWR_RUNNER_SMALL || 'nwr-small' }}
+    container:
+      image: ghcr.io/${{ github.repository }}/ci-build:latest
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+    outputs:
+      linux_x64_matrix: ${{ steps.fallback.outputs.linux_x64_matrix }}
+      build_linux_musl: ${{ steps.fallback.outputs.build_linux_musl }}
+      build_linux_arm64: ${{ steps.fallback.outputs.build_linux_arm64 }}
+      host_matrix: ${{ steps.fallback.outputs.host_matrix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: List cached targets without a staged artifact
+        id: fallback
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CACHED_LINUX_X64: ${{ inputs.cached_linux_x64 }}
+          CACHED_LINUX_ARM64: ${{ inputs.cached_linux_arm64 }}
+          CACHED_HOST: ${{ inputs.cached_host }}
+        run: bash scripts/ci/plan-stage-cached-fallback.sh
+
+  fallback-build-linux:
+    needs: fallback-plan
+    if: |
+      needs.fallback-plan.outputs.linux_x64_matrix != '[]' ||
+      needs.fallback-plan.outputs.build_linux_musl == 'true' ||
+      needs.fallback-plan.outputs.build_linux_arm64 == 'true'
+    uses: ./.github/workflows/reusable-build-linux.yml
+    with:
+      cache_prefix: ${{ inputs.cache_prefix }}
+      linux_x64_matrix: ${{ needs.fallback-plan.outputs.linux_x64_matrix }}
+      build_linux_musl: ${{ needs.fallback-plan.outputs.build_linux_musl == 'true' }}
+      build_linux_arm64: ${{ needs.fallback-plan.outputs.build_linux_arm64 == 'true' }}
+    secrets: inherit
+
+  fallback-build-host:
+    needs: fallback-plan
+    if: needs.fallback-plan.outputs.host_matrix != '[]'
+    uses: ./.github/workflows/reusable-build-host.yml
+    with:
+      cache_prefix: ${{ inputs.cache_prefix }}
+      host_matrix: ${{ needs.fallback-plan.outputs.host_matrix }}
+    secrets: inherit

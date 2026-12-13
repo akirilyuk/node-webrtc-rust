@@ -305,7 +305,7 @@ flowchart TD
 1. **quality** — [`run-pr-quality.sh`](run-pr-quality.sh)
 2. **plan** — [`plan-native-builds`](../../.github/actions/plan-native-builds) runs `cargo metadata` in the job's `ci-build` container (cargo is on `PATH`; no host `rustup`), then probes exact `native-v3-release-{target}-{digest}` keys (curl + equality); matrices only for misses
 3. **build-linux / build-host** — compile misses; **always save** per-target `.node`+manifest after compile; upload `bindings-<triple>/`
-4. **stage-cached** — restore exact cache hits, refresh manifests, upload same artifact layout
+4. **stage-cached** — restore exact cache hits (one retry), refresh manifests, upload same artifact layout. A target whose restore still fails (stalled download, stale surface, bad manifest) is not staged; [`plan-stage-cached-fallback.sh`](plan-stage-cached-fallback.sh) finds it and the same workflow compiles it through `reusable-build-linux.yml` / `reusable-build-host.yml`, so `stage-cached` succeeds and Test/publish run
 5. **test** — [`run-pr-integration.sh`](run-pr-integration.sh)
 6. **assemble-native-bundle** — after Test success, validate all six targets into workflow artifact `native-main-bundle` (90-day retention)
 
@@ -413,6 +413,7 @@ After publish: `bash scripts/ci/refresh-package-lock-optional-bindings.sh` (or m
 | [`install-pre-push-hook.sh`](install-pre-push-hook.sh)                                                                                  | one-time per clone                                      | installs `.git/hooks/pre-push` → `npm run ci:pre-push`                                                                                                           |
 | [`run-if-helpers-changed.sh`](run-if-helpers-changed.sh)                                                                                | alias                                                   | → `run-pre-push-gates.sh`                                                                                                                                        |
 | [`plan-native-builds.sh`](plan-native-builds.sh)                                                                                        | main + release plan job                                 | Per-target cache hash check → dynamic build matrices                                                                                                             |
+| [`plan-stage-cached-fallback.sh`](plan-stage-cached-fallback.sh)                                                                        | stage-cached `fallback-plan` job                        | Planner-cached targets with no staged `bindings-<triple>` artifact → compile matrices                                                                            |
 | [`check-main-ci-success.sh`](check-main-ci-success.sh)                                                                                  | release plan job                                        | Skip release test when main validated same SHA                                                                                                                   |
 | [`list-release-targets.sh`](list-release-targets.sh)                                                                                    | plan / stage / fingerprint contract                     | Canonical six release triples (source of truth)                                                                                                                  |
 | [`native-build-fingerprint.sh`](native-build-fingerprint.sh) / [`native_build_contract.py`](native_build_contract.py)                   | main/release/PR native jobs                             | Target-specific digests, aggregate, bundle assemble/validate                                                                                                     |
@@ -493,7 +494,7 @@ Key shape: `native-v3-{profile}-{target}-{input_digest}`.
 
 - Exact key match only (curl + equality filter — never trust API `total_count` alone).
 - Linux **and** host (macOS/Windows) jobs **save** the `.node` + provenance manifest after every compile miss.
-- Cache restore/validation failures fall back to compile. Planner misses → schedule build.
+- Cache restore/validation failures fall back to compile, also after a planner hit: `stage-cached` retries the restore once, then compiles the unstaged target (`fallback-plan` → `fallback-build-*` in [`reusable-stage-cached-bindings.yml`](../../.github/workflows/reusable-stage-cached-bindings.yml)). A failure after a usable restore (manifest refresh, upload) still fails the job. Planner misses → schedule build.
 
 ### Provenance manifests
 

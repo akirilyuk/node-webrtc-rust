@@ -36,6 +36,8 @@ fn normalize_socket_addr(target: &SocketAddr, socket_addr: &SocketAddr) -> Socke
     }
 }
 
+// async_trait expands to a #[must_use] fn returning a #[must_use] future (rustc 1.99 clippy)
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait UDPMux {
     /// Close the muxing.
@@ -131,7 +133,7 @@ impl UDPMuxDefault {
             Ok(_) => {
                 let (attr, found) = message.attributes.get(ATTR_USERNAME);
                 if !found {
-                    log::warn!("No username attribute in STUN message from {}", &addr);
+                    log::warn!("No username attribute in STUN message from {}", addr);
                     return None;
                 }
 
@@ -190,7 +192,7 @@ impl UDPMuxDefault {
 
                                 match conn {
                                     None => {
-                                        log::trace!("Dropping packet from {}", &addr);
+                                        log::trace!("Dropping packet from {}", addr);
                                     }
                                     Some(conn) => {
                                         if let Err(err) = conn.write_packet(&buffer[..len], addr).await {

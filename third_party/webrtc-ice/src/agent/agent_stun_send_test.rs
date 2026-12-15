@@ -1,7 +1,6 @@
-//! Guard for net.ice-check-loop-blocked-by-send (node-webrtc-rust vendored patch): a STUN write
-//! on one local socket that never completes must not stall the agent. Before the bound in
-//! `AgentInternal::send_stun`, the connectivity-check loop awaited that write forever, so the
-//! controlling agent never nominated and the peer stayed in `checking`.
+//! A STUN write on one local socket that never completes must not stall the agent. Without the
+//! bound in `AgentInternal::send_stun`, the connectivity-check loop awaited that write forever, so
+//! the controlling agent never nominated and the peer stayed in `checking`.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};

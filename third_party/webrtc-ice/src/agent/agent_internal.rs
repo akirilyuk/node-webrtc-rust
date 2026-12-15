@@ -76,6 +76,8 @@ pub struct AgentInternal {
 
     // the following variables won't be changed after init_with_defaults()
     pub(crate) insecure_skip_verify: bool,
+    /// The TLS client configuration for `turns:` servers, set with [`Agent::set_turn_tls_config`].
+    pub(crate) turn_tls: std::sync::Mutex<Option<Arc<rustls::ClientConfig>>>,
     pub(crate) max_binding_requests: u16,
     pub(crate) host_acceptance_min_wait: Duration,
     pub(crate) srflx_acceptance_min_wait: Duration,
@@ -92,6 +94,10 @@ pub struct AgentInternal {
     pub(crate) keepalive_interval: Duration,
     // How often should we run our internal taskLoop to check for state changes when connecting
     pub(crate) check_interval: Duration,
+
+    // Tracks the last time a STUN consent binding request was sent (nanos since UNIX_EPOCH).
+    // Used to enforce RFC 7675 consent freshness independently of media traffic.
+    pub(crate) last_consent_ping: AtomicU64,
 }
 
 impl AgentInternal {
@@ -139,6 +145,7 @@ impl AgentInternal {
             connection_state: AtomicU8::new(ConnectionState::New as u8),
 
             insecure_skip_verify: config.insecure_skip_verify,
+            turn_tls: std::sync::Mutex::new(None),
 
             started_ch_tx: Mutex::new(Some(started_ch_tx)),
 
@@ -174,6 +181,8 @@ impl AgentInternal {
 
             // AgentConn
             agent_conn: Arc::new(AgentConn::new()),
+
+            last_consent_ping: AtomicU64::new(0),
         };
 
         let chan_receivers = ChanReceivers {
@@ -494,9 +503,9 @@ impl AgentInternal {
         valid
     }
 
-    /// Sends STUN Binding Indications to the selected pair.
-    /// if no packet has been sent on that pair in the last keepaliveInterval.
-    /// Note: the caller should hold the agent lock.
+    /// Sends STUN Binding Requests to the selected pair on a fixed interval to maintain
+    /// ICE consent freshness per RFC 7675. Unlike the previous implementation, this fires
+    /// regardless of media traffic — SRTP/SRTCP packets do NOT satisfy consent.
     pub(crate) async fn check_keepalive(&self) {
         let (local, remote) = {
             let selected_pair = self.agent_conn.selected_pair.load();
@@ -511,21 +520,21 @@ impl AgentInternal {
         };
 
         if let (Some(local), Some(remote)) = (local, remote) {
-            let last_sent = SystemTime::now()
-                .duration_since(local.last_sent())
-                .unwrap_or_else(|_| Duration::from_secs(0));
+            if self.keepalive_interval != Duration::from_secs(0) {
+                let now_nanos = SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as u64;
+                let last_ping_nanos = self.last_consent_ping.load(Ordering::SeqCst);
+                let since_last_ping =
+                    Duration::from_nanos(now_nanos.saturating_sub(last_ping_nanos));
 
-            let last_received = SystemTime::now()
-                .duration_since(remote.last_received())
-                .unwrap_or_else(|_| Duration::from_secs(0));
-
-            if (self.keepalive_interval != Duration::from_secs(0))
-                && ((last_sent > self.keepalive_interval)
-                    || (last_received > self.keepalive_interval))
-            {
-                // we use binding request instead of indication to support refresh consent schemas
-                // see https://tools.ietf.org/html/rfc7675
-                self.ping_candidate(&local, &remote).await;
+                if since_last_ping >= self.keepalive_interval {
+                    self.last_consent_ping.store(now_nanos, Ordering::SeqCst);
+                    // Use binding request (not indication) to maintain consent freshness.
+                    // See https://tools.ietf.org/html/rfc7675
+                    self.ping_candidate(&local, &remote).await;
+                }
             }
         }
     }
@@ -584,6 +593,12 @@ impl AgentInternal {
         let network_type = c.network_type();
         {
             let mut local_candidates = self.local_candidates.lock().await;
+            // Gathering runs on its own tasks and can finish after close(). A candidate
+            // stored after delete_all_candidates() is never closed and its socket leaks,
+            // so reject it; the caller closes the candidate, which stops its recv loop.
+            if self.done_tx.lock().await.is_none() {
+                return Err(Error::ErrClosed);
+            }
             if let Some(cands) = local_candidates.get(&network_type) {
                 for cand in cands {
                     if cand.equal(&**c) {
@@ -706,22 +721,32 @@ impl AgentInternal {
         }
     }
 
+    /// The remote candidate at `addr`. A signaled candidate wins over a peer-reflexive one at the same address: with
+    /// trickle ICE the peer's checks often arrive before its candidates do, so the address is first learned as
+    /// peer-reflexive, and the candidate signaled for it later is added beside it (their types differ). Were the
+    /// peer-reflexive one returned, every answer to a check on the signaled candidate's pairs would be credited to the
+    /// peer-reflexive pair, the signaled pairs would never succeed, and nomination would wait for
+    /// `prflx_acceptance_min_wait` (a second by default) instead of taking the host pair at once.
     pub(crate) async fn find_remote_candidate(
         &self,
         network_type: NetworkType,
         addr: SocketAddr,
     ) -> Option<Arc<dyn Candidate + Send + Sync>> {
-        let (ip, port) = (addr.ip(), addr.port());
+        let (ip, port) = (addr.ip().to_string(), addr.port());
 
         let remote_candidates = self.remote_candidates.lock().await;
+        let mut peer_reflexive = None;
         if let Some(cands) = remote_candidates.get(&network_type) {
             for c in cands {
-                if c.address() == ip.to_string() && c.port() == port {
-                    return Some(c.clone());
+                if c.address() == ip && c.port() == port {
+                    if c.candidate_type() != CandidateType::PeerReflexive {
+                        return Some(c.clone());
+                    }
+                    peer_reflexive.get_or_insert_with(|| c.clone());
                 }
             }
         }
-        None
+        peer_reflexive
     }
 
     pub(crate) async fn send_binding_request(
@@ -990,7 +1015,28 @@ impl AgentInternal {
 
         if let Some(rc) = remote_candidate {
             rc.seen(false);
+            self.seen_remote_address(local.network_type(), remote).await;
         }
+    }
+
+    /// Records traffic from `addr` on every remote candidate at that address, and returns
+    /// whether there is one. `find_remote_candidate` credits a signaled candidate over a
+    /// peer-reflexive one at the same address, but a pair using the peer-reflexive one may
+    /// already be selected, and its liveness is judged by its own remote candidate. Both name
+    /// the same transport address, so both are refreshed.
+    async fn seen_remote_address(&self, network_type: NetworkType, addr: SocketAddr) -> bool {
+        let (ip, port) = (addr.ip().to_string(), addr.port());
+        let remote_candidates = self.remote_candidates.lock().await;
+        let mut found = false;
+        if let Some(cands) = remote_candidates.get(&network_type) {
+            for c in cands {
+                if c.address() == ip && c.port() == port {
+                    c.seen(false);
+                    found = true;
+                }
+            }
+        }
+        found
     }
 
     /// Processes non STUN traffic from a remote candidate, and returns true if it is an actual
@@ -1000,12 +1046,7 @@ impl AgentInternal {
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: SocketAddr,
     ) -> bool {
-        self.find_remote_candidate(local.network_type(), remote)
-            .await
-            .is_some_and(|remote_candidate| {
-                remote_candidate.seen(false);
-                true
-            })
+        self.seen_remote_address(local.network_type(), remote).await
     }
 
     /// Sets the credentials of the remote agent.

@@ -1410,6 +1410,13 @@ async fn create_data_channel_with_max_message_size(
     let _ = offer_gathering_complete.recv().await;
     let mut offer = offer_pc.local_description().await.unwrap();
 
+    // Replace the attribute the offer already advertises.
+    offer.sdp = offer
+        .sdp
+        .lines()
+        .filter(|line| !line.starts_with("a=max-message-size:"))
+        .map(|line| format!("{line}\r\n"))
+        .collect();
     if let Some(remote_max_message_size) = remote_max_message_size {
         offer
             .sdp
@@ -1715,6 +1722,45 @@ async fn signal_ortc_pair(stack_a: Arc<TestOrtcStack>, stack_b: Arc<TestOrtcStac
 }
 
 #[tokio::test]
+async fn test_data_channel_ortc_stream_identifiers() -> Result<()> {
+    let api = APIBuilder::new().build();
+
+    let (stack_a, stack_b) = new_ortc_pair(&api).await?;
+
+    signal_ortc_pair(Arc::clone(&stack_a), Arc::clone(&stack_b)).await?;
+
+    let first = api
+        .new_data_channel(
+            Arc::clone(&stack_a.sctp),
+            DataChannelParameters {
+                label: "First".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let second = api
+        .new_data_channel(
+            Arc::clone(&stack_a.sctp),
+            DataChannelParameters {
+                label: "Second".to_owned(),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    assert_ne!(
+        first.id(),
+        second.id(),
+        "data channels created on the same transport must not share a stream identifier"
+    );
+
+    stack_a.close().await?;
+    stack_b.close().await?;
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_data_channel_ortc_e2e() -> Result<()> {
     let api = APIBuilder::new().build();
 
@@ -1808,4 +1854,298 @@ async fn test_data_channel_ortc_e2e() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Sends one `message_len` byte message from an offerer to an answerer that
+/// both use `setting_engine`, and returns the length the answerer received.
+async fn receive_message_of_len(
+    setting_engine: SettingEngine,
+    message_len: usize,
+) -> Result<usize> {
+    let mut m = MediaEngine::default();
+    m.register_default_codecs()?;
+    let api = APIBuilder::new()
+        .with_media_engine(m)
+        .with_setting_engine(setting_engine)
+        .build();
+
+    let (mut offer_pc, mut answer_pc) = new_pair(&api).await?;
+    let (received_tx, mut received_rx) = mpsc::channel::<usize>(1);
+    answer_pc.on_data_channel(Box::new(move |dc: Arc<RTCDataChannel>| {
+        let received_tx = received_tx.clone();
+        Box::pin(async move {
+            dc.on_message(Box::new(move |msg: DataChannelMessage| {
+                let received_tx = received_tx.clone();
+                Box::pin(async move {
+                    let _ = received_tx.send(msg.data.len()).await;
+                })
+            }));
+        })
+    }));
+
+    let dc = offer_pc.create_data_channel(EXPECTED_LABEL, None).await?;
+    let dc2 = Arc::clone(&dc);
+    dc.on_open(Box::new(move || {
+        Box::pin(async move {
+            let message = bytes::Bytes::from(vec![7u8; message_len]);
+            dc2.send(&message).await.unwrap();
+        })
+    }));
+
+    signal_pair(&mut offer_pc, &mut answer_pc).await?;
+
+    let received = tokio::time::timeout(Duration::from_secs(10), received_rx.recv())
+        .await
+        .expect("message was not received")
+        .expect("receiver closed");
+
+    close_pair_now(&offer_pc, &answer_pc).await;
+    Ok(received)
+}
+
+#[tokio::test]
+async fn test_data_channel_receives_default_max_message_size() -> Result<()> {
+    // RFC 8841: 64 KiB is the default limit, so a message of exactly that
+    // size must be receivable without any configuration.
+    let len = SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE as usize;
+    assert_eq!(
+        receive_message_of_len(SettingEngine::default(), len).await?,
+        len
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_data_channel_receives_message_larger_than_64k() -> Result<()> {
+    const LEN: usize = 200_000;
+    let mut s = SettingEngine::default();
+    s.set_sctp_max_message_size_can_receive(256 * 1024);
+    s.set_sctp_max_message_size_can_send(SctpMaxMessageSize::Unbounded);
+    assert_eq!(receive_message_of_len(s, LEN).await?, LEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_data_channel_receives_message_larger_than_sctp_receive_buffer() -> Result<()> {
+    // Larger than the association's default 1 MiB receive buffer, which would
+    // otherwise stall reassembly.
+    const LEN: usize = 3_000_000;
+    let mut s = SettingEngine::default();
+    s.set_sctp_max_message_size_can_receive(4 * 1024 * 1024);
+    s.set_sctp_max_message_size_can_send(SctpMaxMessageSize::Unbounded);
+    assert_eq!(receive_message_of_len(s, LEN).await?, LEN);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_local_description_advertises_max_message_size() -> Result<()> {
+    for (can_receive, expected) in [(None, 65536), (Some(256 * 1024), 262144)] {
+        let mut s = SettingEngine::default();
+        if let Some(can_receive) = can_receive {
+            s.set_sctp_max_message_size_can_receive(can_receive);
+        }
+        let api = APIBuilder::new().with_setting_engine(s).build();
+        let pc = api.new_peer_connection(RTCConfiguration::default()).await?;
+        let _ = pc.create_data_channel(EXPECTED_LABEL, None).await?;
+        let offer = pc.create_offer(None).await?;
+        assert!(
+            offer
+                .sdp
+                .contains(&format!("a=max-message-size:{expected}\r\n")),
+            "offer does not advertise max-message-size {expected}:\n{}",
+            offer.sdp
+        );
+        pc.close().await?;
+    }
+    Ok(())
+}
+
+async fn new_sctp_association_pair(
+    br: &Arc<util::conn::conn_bridge::Bridge>,
+    ca: Arc<dyn util::Conn + Send + Sync>,
+    cb: Arc<dyn util::Conn + Send + Sync>,
+) -> (
+    Arc<sctp::association::Association>,
+    Arc<sctp::association::Association>,
+) {
+    let config = |net_conn, name: &str| sctp::association::Config {
+        net_conn,
+        max_receive_buffer_size: 0,
+        max_message_size: 0,
+        mtu: 0,
+        name: name.to_owned(),
+        local_port: 5000,
+        remote_port: 5000,
+    };
+    let client = tokio::spawn(sctp::association::Association::client(config(ca, "client")));
+    let server = tokio::spawn(sctp::association::Association::server(config(cb, "server")));
+    while !client.is_finished() || !server.is_finished() {
+        br.tick().await;
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    (
+        Arc::new(client.await.unwrap().unwrap()),
+        Arc::new(server.await.unwrap().unwrap()),
+    )
+}
+
+async fn tick_until_idle(br: &Arc<util::conn::conn_bridge::Bridge>) {
+    for _ in 0..20 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        br.tick().await;
+    }
+}
+
+/// Records that a task was woken, without scheduling anything.
+struct WokenFlag(std::sync::atomic::AtomicBool);
+
+impl std::task::Wake for WokenFlag {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A local `close()` that lands while a received message is queued must not drop the message:
+/// the read loop hands it to `on_message` and only then runs `on_close`.
+///
+/// The test polls `read_loop` itself, so it decides when the loop runs:
+/// 1. poll it once: it parks waiting for data;
+/// 2. deliver a message; the stream wakes the parked loop when the message is queued, which the
+///    test sees on its own waker (the precondition);
+/// 3. call `close()` while the loop is still not polled again;
+/// 4. run the loop: it now sees the queued message and the close at the same time.
+#[tokio::test]
+async fn test_data_channel_local_close_delivers_queued_message() {
+    const ITERATIONS: usize = 30;
+    let mut dropped = 0;
+    let mut not_queued = 0;
+
+    for i in 0..ITERATIONS {
+        let (br, ca, cb) = util::conn::conn_bridge::Bridge::new(0, None, None);
+        let (a0, a1) = new_sctp_association_pair(&br, Arc::new(ca), Arc::new(cb)).await;
+
+        let cfg = data::data_channel::Config {
+            label: "data".to_owned(),
+            ..Default::default()
+        };
+        let dc0 = data::data_channel::DataChannel::dial(&a0, 1, cfg)
+            .await
+            .unwrap();
+        tick_until_idle(&br).await;
+        let existing: Vec<data::data_channel::DataChannel> = vec![];
+        let dc1 = Arc::new(
+            data::data_channel::DataChannel::accept(&a1, Default::default(), &existing)
+                .await
+                .unwrap(),
+        );
+        tick_until_idle(&br).await;
+
+        let rdc = Arc::new(RTCDataChannel::new(
+            DataChannelParameters {
+                label: "data".to_owned(),
+                ordered: true,
+                ..Default::default()
+            },
+            Arc::new(SettingEngine::default()),
+        ));
+        *rdc.data_channel.lock().await = Some(Arc::clone(&dc1));
+        rdc.set_ready_state(RTCDataChannelState::Open);
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (closed_tx, mut closed_rx) = mpsc::channel::<()>(1);
+        let ev = Arc::clone(&events);
+        rdc.on_message(Box::new(move |msg: DataChannelMessage| {
+            let kind = if msg.is_string { "text" } else { "binary" };
+            ev.lock()
+                .unwrap()
+                .push(format!("{kind}:{}", String::from_utf8_lossy(&msg.data)));
+            Box::pin(async {})
+        }));
+        let ev = Arc::clone(&events);
+        rdc.on_close(Box::new(move || {
+            ev.lock().unwrap().push("close".to_owned());
+            let _ = closed_tx.try_send(());
+            Box::pin(async {})
+        }));
+
+        let mut read_loop = Box::pin(RTCDataChannel::read_loop(
+            65536,
+            Arc::clone(&dc1),
+            Arc::clone(&rdc.ready_state),
+            Arc::clone(&rdc.on_message_handler),
+            Arc::clone(&rdc.on_close_handler),
+            Arc::clone(&rdc.on_error_handler),
+        ));
+        let woken = Arc::new(WokenFlag(std::sync::atomic::AtomicBool::new(false)));
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        assert!(
+            read_loop
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(&waker))
+                .is_pending(),
+            "read loop did not park with nothing to read"
+        );
+
+        // Exercise both empty PPIDs before a nonempty message on the first run.
+        let include_empty = i == 0;
+        if include_empty {
+            dc0.write_data_channel(&Bytes::new(), true).await.unwrap();
+            dc0.write_data_channel(&Bytes::new(), false).await.unwrap();
+        }
+        dc0.write_data_channel(&Bytes::from_static(b"last"), false)
+            .await
+            .unwrap();
+        // A wakeup proves only the first message arrived. For a batch, also
+        // wait for the sender to receive acknowledgments for all messages.
+        let all_queued =
+            || woken.0.load(Ordering::SeqCst) && (!include_empty || dc0.buffered_amount() == 0);
+        for _ in 0..1000 {
+            if all_queued() {
+                break;
+            }
+            br.tick().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let queued = all_queued();
+
+        rdc.close().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), read_loop)
+            .await
+            .expect("read loop did not end after close");
+        tokio::time::timeout(Duration::from_secs(5), closed_rx.recv())
+            .await
+            .expect("on_close did not run");
+
+        rdc.close().await.unwrap();
+        assert_eq!(rdc.ready_state(), RTCDataChannelState::Closed);
+        let events = events.lock().unwrap().clone();
+        let expected: &[&str] = if include_empty {
+            &["text:", "binary:", "binary:last", "close"]
+        } else {
+            &["binary:last", "close"]
+        };
+        if !queued {
+            not_queued += 1;
+            eprintln!(
+                "iteration {i}: precondition: message not yet queued when close ran; events {events:?}"
+            );
+        } else if events != expected {
+            dropped += 1;
+            eprintln!("iteration {i}: queued message dropped on close; events {events:?}");
+        }
+
+        tokio::spawn(async move {
+            let _ = a0.close().await;
+            let _ = a1.close().await;
+        });
+    }
+
+    assert_eq!(
+        not_queued, 0,
+        "precondition: message not yet queued when close ran in {not_queued} of {ITERATIONS} iterations"
+    );
+    assert_eq!(
+        dropped, 0,
+        "{dropped} of {ITERATIONS} iterations dropped the queued message on close"
+    );
 }

@@ -1395,6 +1395,7 @@ mod straddle {
                 u1: m0.u1,
                 split: m0.split,
                 upgrade_leak: if m0.split.is_some() { bref.len() } else { 0 },
+                by_words: bref.len(),
                 nosplit_lost: m0.nosplit_lost,
                 ref_words: cref.len(),
                 floor_gap: cref.len().saturating_sub(floor_kept),
@@ -2193,6 +2194,8 @@ mod straddle {
         u1: Vec<f32>,
         split: Option<(usize, usize)>,
         upgrade_leak: usize,
+        /// All bystander words of the utterance, whatever mode 0 did.
+        by_words: usize,
         nosplit_lost: usize,
         /// Reference words, and the STT floor: reference words measure A misses with the cut at
         /// the caller onset (bystander->caller) or at U1's start (caller-only), no gate.
@@ -2343,42 +2346,50 @@ mod straddle {
     /// 7f table (decision gg): today vs the veto modes under the shipped split rule (decision bb,
     /// a U1 window below 0.20 splits, else the change upgrades). Lost = split lost above the floor
     /// plus words of utterances that no longer confirm; leaked = split leak, or every bystander
-    /// word on an upgrade. Confirms under a veto mode are a subset of today's (a veto only skips a
-    /// window), so today's `upgrade_leak` applies.
+    /// word on an upgrade. Mode 4 can confirm where today does not, so an upgrade leaks `by_words`,
+    /// not today's `upgrade_leak`.
     fn veto_table(recs: &[EvRec], sets: &[(String, bool)]) -> String {
         let bb = |u: &[f32]| u.iter().any(|x| *x < 0.20);
         let mut md = String::from(
-            "## Scan-miss veto for other -> caller (chunk 7f, decision gg)\n\nShipped split rule (decision bb). Per set and mode: lost caller words above the floor (measure A: split loss + no-confirm loss) / leaked bystander words; confirms at today's window / at a later window (delayed by 1 / by 2+) / no longer confirmed; rule outcome changed (split -> upgrade / upgrade -> split); caller-only false splits; confirms more than 1500 ms before the caller onset (bystander-only window, the n02 shape); scans / sub-window embeds / total ms / longest scan ms.\n\n| set | mode | lost (A) | leaked | same window | delayed 1 / 2+ | no confirm | split->upgrade / upgrade->split | caller-only false splits | early confirms | end of speech with the veto pending -> whole utterance `caller` (late barge) | low-score carried upgrades (whole utterance, window k < 0.20, no earlier window < 0.20) | scans / embeds / ms / max ms |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+            "## Scan-miss veto for other -> caller (chunk 7f, decision gg)\n\nShipped split rule (decision bb). Per set and mode: lost caller words above the floor (measure A: split loss + no-confirm loss) / leaked bystander words; confirms at today's window / at a later window (delayed by 1 / by 2+) / earlier than today's window / newly confirmed (today none; mode 4 only) with their leaked words / no longer confirmed; rule outcome changed (split -> upgrade / upgrade -> split); caller-only false splits; confirms more than 1500 ms before the caller onset (bystander-only window, the n02 shape); scans / sub-window embeds / total ms / longest scan ms.\n\n| set | mode | lost (A) | leaked | same window | delayed 1 / 2+ | earlier than today | newly confirmed (today none) / their leaked words | no confirm | split->upgrade / upgrade->split | caller-only false splits | early confirms | end of speech with the veto pending -> whole utterance `caller` (late barge) | low-score carried upgrades (whole utterance, window k < 0.20, no earlier window < 0.20) | scans / embeds / ms / max ms |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
         );
         for (set, co) in sets {
             let rs: Vec<&EvRec> = recs.iter().filter(|r| r.set == *set).collect();
             for (m, name) in O2C_MODES.iter().enumerate() {
                 let (mut lost, mut leak, mut same, mut d1, mut d2, mut gone) = (0, 0, 0, 0, 0, 0);
+                let (mut earlier, mut newc, mut new_leak) = (0, 0, 0);
                 let (mut s2u, mut u2s, mut cofs, mut early, mut endc, mut lowc) =
                     (0, 0, 0, 0, 0, 0);
                 let (mut scans, mut embeds, mut ms, mut max_ms) = (0, 0, 0.0, 0f64);
                 for r in &rs {
                     let (t, x) = (&r.modes[0], &r.modes[m]);
                     lost += x.nosplit_lost;
+                    let mut rl = 0;
                     if x.end_caller {
                         endc += 1;
-                        leak += r.upgrade_leak;
+                        rl += r.by_words;
                     }
                     if let Some((l, k)) = x.split {
                         if bb(&x.u1) {
                             lost += l;
-                            leak += k;
+                            rl += k;
                             cofs += usize::from(*co);
                         } else {
-                            leak += r.upgrade_leak;
+                            rl += r.by_words;
                         }
                         early += usize::from(x.early);
                     }
+                    leak += rl;
                     lowc += usize::from(x.k.is_some() && x.st.low_carried_upgrade(&x.u1));
                     match (t.k, x.k) {
                         (Some(a), Some(b)) if a == b => same += 1,
                         (Some(a), Some(b)) if b == a + 1 => d1 += 1,
+                        (Some(a), Some(b)) if b < a => earlier += 1,
                         (Some(_), Some(_)) => d2 += 1,
+                        (None, Some(_)) => {
+                            newc += 1;
+                            new_leak += rl;
+                        }
                         (Some(_), None) if !x.end_caller => gone += 1,
                         _ => {}
                     }
@@ -2395,7 +2406,7 @@ mod straddle {
                     max_ms = max_ms.max(x.st.max_ms);
                 }
                 md.push_str(&format!(
-                    "| {set} | {name} | {lost} | {leak} | {same} | {d1} / {d2} | {gone} | {s2u} / {u2s} | {} | {early} | {endc} | {lowc} | {scans} / {embeds} / {ms:.0} / {max_ms:.0} |\n",
+                    "| {set} | {name} | {lost} | {leak} | {same} | {d1} / {d2} | {earlier} | {newc} / {new_leak} | {gone} | {s2u} / {u2s} | {} | {early} | {endc} | {lowc} | {scans} / {embeds} / {ms:.0} / {max_ms:.0} |\n",
                     if *co { cofs.to_string() } else { "-".into() }
                 ));
             }
@@ -2510,7 +2521,7 @@ mod straddle {
         nosplit_lost: usize,
         early: bool,
         st: ScanStat,
-        /// Mode 3: the utterance ended with the veto pending and falls back to `caller` whole.
+        /// Modes 3 and 4: the utterance ended with the veto pending and falls back to `caller` whole.
         end_caller: bool,
     }
 
@@ -2915,6 +2926,7 @@ mod straddle {
             u1: m0.u1,
             split: m0.split,
             upgrade_leak: 0,
+            by_words: 0,
             nosplit_lost: m0.nosplit_lost,
             ref_words: cref.len(),
             floor_gap: cref.len().saturating_sub(floor_kept),

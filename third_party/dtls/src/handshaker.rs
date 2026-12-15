@@ -101,6 +101,22 @@ pub(crate) struct HandshakeConfig {
     //mu sync.Mutex
 }
 
+/// The crypto provider the certificate verifiers use: the process-wide default if one is installed, as rustls's
+/// deprecated `WebPki*Verifier::builder()` chose, otherwise ring, which this crate enables. Unlike `builder()`, it
+/// doesn't install a process-wide default, and it doesn't panic when the dependency graph enables more than one of
+/// rustls's providers.
+pub(crate) fn verifier_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| {
+            // rustls 0.23.48 deprecates ring's provider for its lack of post-quantum key exchange. Only its
+            // signature verification algorithms are used here, to check certificates; DTLS's key exchange isn't
+            // rustls's. rustls falls back to it the same way.
+            #[allow(deprecated)]
+            Arc::new(rustls::crypto::ring::default_provider())
+        })
+}
+
 pub fn gen_self_signed_root_cert() -> rustls::RootCertStore {
     let mut certs = rustls::RootCertStore::empty();
     certs
@@ -131,9 +147,10 @@ impl Default for HandshakeConfig {
             insecure_skip_verify: false,
             insecure_verification: false,
             verify_peer_certificate: None,
-            server_cert_verifier: rustls::client::WebPkiServerVerifier::builder(Arc::new(
-                gen_self_signed_root_cert(),
-            ))
+            server_cert_verifier: rustls::client::WebPkiServerVerifier::builder_with_provider(
+                Arc::new(gen_self_signed_root_cert()),
+                verifier_crypto_provider(),
+            )
             .build()
             .unwrap(),
             client_cert_verifier: None,
@@ -144,7 +161,7 @@ impl Default for HandshakeConfig {
 }
 
 impl HandshakeConfig {
-    pub(crate) fn get_certificate(&self, server_name: &str) -> Result<Certificate> {
+    pub(crate) fn get_certificate(&self, server_name: &str) -> Result<&Certificate> {
         //TODO
         /*if self.name_to_certificate.is_empty() {
             let mut name_to_certificate = HashMap::new();
@@ -181,18 +198,18 @@ impl HandshakeConfig {
 
         if self.local_certificates.len() == 1 {
             // There's only one choice, so no point doing any work.
-            return Ok(self.local_certificates[0].clone());
+            return Ok(&self.local_certificates[0]);
         }
 
         if server_name.is_empty() {
-            return Ok(self.local_certificates[0].clone());
+            return Ok(&self.local_certificates[0]);
         }
 
         let lower = server_name.to_lowercase();
         let name = lower.trim_end_matches('.');
 
         if let Some(cert) = self.name_to_certificate.get(name) {
-            return Ok(cert.clone());
+            return Ok(cert);
         }
 
         // try replacing labels in the name with wildcards until we get a
@@ -202,12 +219,12 @@ impl HandshakeConfig {
             labels[i] = "*";
             let candidate = labels.join(".");
             if let Some(cert) = self.name_to_certificate.get(&candidate) {
-                return Ok(cert.clone());
+                return Ok(cert);
             }
         }
 
         // If nothing matches, return the first certificate.
-        Ok(self.local_certificates[0].clone())
+        Ok(&self.local_certificates[0])
     }
 }
 

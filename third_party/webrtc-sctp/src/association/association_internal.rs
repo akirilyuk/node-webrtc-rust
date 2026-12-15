@@ -115,7 +115,11 @@ impl AssociationInternal {
             tsn += 1;
         }
 
-        let mtu = INITIAL_MTU;
+        let mtu = if config.mtu == 0 {
+            INITIAL_MTU
+        } else {
+            config.mtu
+        };
         // RFC 4690 Sec 7.2.1
         //  o  The initial cwnd before DATA transmission or after a sufficiently
         //     long idle period MUST be set to min(4*MTU, max (2*MTU, 4380
@@ -328,11 +332,7 @@ impl AssociationInternal {
     fn unregister_stream(&mut self, stream_identifier: u16) {
         let s = self.streams.remove(&stream_identifier);
         if let Some(s) = s {
-            // NOTE: shutdown is not used here because it resets the stream.
-            if !s.read_shutdown.swap(true, Ordering::SeqCst) {
-                s.read_notifier.notify_waiters();
-            }
-            s.write_shutdown.store(true, Ordering::SeqCst);
+            s.on_unregister();
         }
     }
 

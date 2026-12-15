@@ -57,6 +57,8 @@ pub struct CandidateBase {
     pub(crate) network: String,
     //CandidateRelay
     pub(crate) relay_client: Option<Arc<turn::client::Client>>,
+    /// How a relay candidate reaches its TURN server: `udp`, `tcp` or `tls` (empty for other candidates).
+    pub(crate) relay_protocol: String,
 }
 
 impl Default for CandidateBase {
@@ -84,6 +86,7 @@ impl Default for CandidateBase {
             priority_override: 0,
             network: String::new(),
             relay_client: None,
+            relay_protocol: String::new(),
         }
     }
 }
@@ -203,6 +206,10 @@ impl Candidate for CandidateBase {
         self.tcp_type
     }
 
+    fn relay_protocol(&self) -> String {
+        self.relay_protocol.clone()
+    }
+
     /// Returns the string representation of the ICECandidate.
     fn marshal(&self) -> String {
         let mut val = format!(
@@ -237,23 +244,21 @@ impl Candidate for CandidateBase {
 
     /// Stops the recvLoop.
     async fn close(&self) -> Result<()> {
-        {
-            let mut closed_ch = self.closed_ch.lock().await;
-            if closed_ch.is_none() {
-                return Err(Error::ErrClosed);
-            }
-            closed_ch.take();
+        let already_closed = self.closed_ch.lock().await.take().is_none();
+
+        if let Some(conn) = &self.conn {
+            let _ = conn.close().await;
         }
 
         if let Some(relay_client) = &self.relay_client {
             let _ = relay_client.close().await;
         }
 
-        if let Some(conn) = &self.conn {
-            let _ = conn.close().await;
+        if already_closed {
+            Err(Error::ErrClosed)
+        } else {
+            Ok(())
         }
-
-        Ok(())
     }
 
     fn seen(&self, outbound: bool) {

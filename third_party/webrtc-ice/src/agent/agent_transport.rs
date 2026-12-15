@@ -219,7 +219,8 @@ impl Conn for AgentConn {
 
         let result = if let Some(pair) = pair {
             if pair.local.network_type().is_tcp() {
-                // A framed TCP write cannot be cancelled halfway, so only UDP writes are bounded.
+                // A framed TCP write cannot be cancelled halfway, so only UDP writes are bounded. A relay over a TURN
+                // stream is a UDP pair too, and cancelling is safe there: its conn finishes a cancelled frame itself.
                 pair.write(buf).await
             } else {
                 match tokio::time::timeout(DATA_SEND_TIMEOUT, pair.write(buf)).await {

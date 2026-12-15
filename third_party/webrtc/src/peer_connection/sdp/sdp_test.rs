@@ -3,7 +3,7 @@ use sdp::description::common::Attribute;
 
 use super::*;
 use crate::api::media_engine::{MIME_TYPE_OPUS, MIME_TYPE_VP8};
-use crate::api::setting_engine::SettingEngine;
+use crate::api::setting_engine::{SctpMaxMessageSize, SettingEngine};
 use crate::api::APIBuilder;
 use crate::dtls_transport::dtls_role::DEFAULT_DTLS_ROLE_OFFER;
 use crate::dtls_transport::RTCDtlsTransport;
@@ -11,6 +11,85 @@ use crate::peer_connection::certificate::RTCCertificate;
 use crate::rtp_transceiver::rtp_sender::RTCRtpSender;
 use crate::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use crate::track::track_local::TrackLocal;
+
+#[test]
+fn test_answer_bundle_group() {
+    let media = MediaDescription::new_jsep_media_description("audio".to_owned(), vec![])
+        .with_value_attribute(ATTR_KEY_MID.to_owned(), "audio".to_owned())
+        .with_property_attribute(ATTR_KEY_RTCPMUX.to_owned());
+    let offer = SessionDescription::new_jsep_session_description(false)
+        .with_value_attribute(ATTR_KEY_GROUP.to_owned(), "LS audio".to_owned())
+        .with_media(media);
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&offer)),
+        BundleGroup::Unbundled(mid) if mid == "audio"
+    ));
+
+    // Several sections without BUNDLE: keep the first, as on renegotiation.
+    let video = MediaDescription::new_jsep_media_description("video".to_owned(), vec![])
+        .with_value_attribute(ATTR_KEY_MID.to_owned(), "video".to_owned())
+        .with_property_attribute(ATTR_KEY_RTCPMUX.to_owned());
+    let audio_and_video = offer.clone().with_media(video);
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&audio_and_video)),
+        BundleGroup::Unbundled(mid) if mid == "audio"
+    ));
+
+    // A lone data channel section can use the transport too.
+    let mut data = MediaDescription::new_jsep_media_description(
+        "application".to_owned(),
+        vec!["webrtc-datachannel"],
+    )
+    .with_value_attribute(ATTR_KEY_MID.to_owned(), "data".to_owned());
+    data.media_name.protos = vec!["UDP".to_owned(), "DTLS".to_owned(), "SCTP".to_owned()];
+    let data_only = SessionDescription::new_jsep_session_description(false).with_media(data);
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&data_only)),
+        BundleGroup::Unbundled(mid) if mid == "data"
+    ));
+
+    // RTP without rtcp-mux would need a second port, so it is rejected.
+    let no_rtcp_mux = SessionDescription::new_jsep_session_description(false).with_media(
+        MediaDescription::new_jsep_media_description("audio".to_owned(), vec![])
+            .with_value_attribute(ATTR_KEY_MID.to_owned(), "audio".to_owned()),
+    );
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&no_rtcp_mux)),
+        BundleGroup::Offered(mids) if mids.is_empty()
+    ));
+
+    // Only the first section carries candidates, so a usable later one is
+    // not picked when the first is unusable.
+    let mut first_rejected = audio_and_video.clone();
+    first_rejected.media_descriptions[0].media_name.port.value = 0;
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&first_rejected)),
+        BundleGroup::Offered(mids) if mids.is_empty()
+    ));
+
+    let bundled = offer
+        .clone()
+        .with_value_attribute(ATTR_KEY_GROUP.to_owned(), "BUNDLE audio".to_owned());
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&bundled)),
+        BundleGroup::Offered(mids) if mids == "audio"
+    ));
+
+    let empty_bundle = offer
+        .clone()
+        .with_value_attribute(ATTR_KEY_GROUP.to_owned(), "BUNDLE".to_owned());
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&empty_bundle)),
+        BundleGroup::Offered(mids) if mids.is_empty()
+    ));
+
+    let mut rejected = offer;
+    rejected.media_descriptions[0].media_name.port.value = 0;
+    assert!(matches!(
+        BundleGroup::for_answer(Some(&rejected)),
+        BundleGroup::Offered(mids) if mids.is_empty()
+    ));
+}
 
 #[test]
 fn test_extract_fingerprint() -> Result<()> {
@@ -589,7 +668,8 @@ async fn fingerprint_test(
         extmap_allow_mixed: false,
         connection_role: ConnectionRole::Active,
         ice_gathering_state: RTCIceGatheringState::New,
-        match_bundle_group: None,
+        bundle_group: BundleGroup::All,
+        sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
     };
 
     let s = populate_sdp(
@@ -786,7 +866,8 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: None,
+            bundle_group: BundleGroup::All,
+            sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
             d,
@@ -892,7 +973,8 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: None,
+            bundle_group: BundleGroup::All,
+            sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
             d,
@@ -973,7 +1055,8 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: None,
+            bundle_group: BundleGroup::All,
+            sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
             d,
@@ -1071,7 +1154,8 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: Some("audio".to_owned()),
+            bundle_group: BundleGroup::Offered("audio".to_owned()),
+            sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
             d,
@@ -1137,7 +1221,8 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: Some("".to_owned()),
+            bundle_group: BundleGroup::Offered(String::new()),
+            sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
             d,
@@ -1247,7 +1332,8 @@ async fn test_populate_sdp() -> Result<()> {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: RTCIceGatheringState::Complete,
-            match_bundle_group: None,
+            bundle_group: BundleGroup::All,
+            sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
         };
         let offer_sdp = populate_sdp(
             d,
@@ -1402,7 +1488,8 @@ async fn test_populate_sdp_reject() -> Result<()> {
         extmap_allow_mixed: true,
         connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
         ice_gathering_state: RTCIceGatheringState::Complete,
-        match_bundle_group: None,
+        bundle_group: BundleGroup::All,
+        sctp_max_message_size: SctpMaxMessageSize::DEFAULT_MESSAGE_SIZE,
     };
     let offer_sdp = populate_sdp(
         d,

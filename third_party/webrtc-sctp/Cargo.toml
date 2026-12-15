@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "webrtc-sctp"
-version = "0.17.1"
+version = "0.17.4"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 build = false
 autolib = false
@@ -85,7 +85,7 @@ features = [
 ]
 
 [dependencies.util]
-version = "0.17.1"
+version = "0.17.4"
 features = ["conn"]
 default-features = false
 package = "webrtc-util"

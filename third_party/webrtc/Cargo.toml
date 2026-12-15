@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "webrtc"
-version = "0.17.1"
+version = "0.17.4"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 build = false
 autolib = false
@@ -49,21 +49,21 @@ version = "0.1"
 version = "1"
 
 [dependencies.data]
-version = "0.17.1"
+version = "0.17.4"
 package = "webrtc-data"
 
 [dependencies.dtls]
-version = "0.17.1"
+version = "0.17.4"
 
 [dependencies.hex]
 version = "0.4"
 
 [dependencies.ice]
-version = "0.17.1"
+version = "0.17.4"
 package = "webrtc-ice"
 
 [dependencies.interceptor]
-version = "0.17.1"
+version = "0.17.4"
 
 [dependencies.lazy_static]
 version = "1.4"
@@ -72,11 +72,11 @@ version = "1.4"
 version = "0.4"
 
 [dependencies.mdns]
-version = "0.17.1"
+version = "0.17.4"
 package = "webrtc-mdns"
 
 [dependencies.media]
-version = "0.17.1"
+version = "0.17.4"
 package = "webrtc-media"
 
 [dependencies.pem]
@@ -96,24 +96,26 @@ features = [
     "x509-parser",
 ]
 
-[dependencies.regex]
-version = "1.9.5"
-
 [dependencies.ring]
 version = "0.17.14"
 
 [dependencies.rtcp]
-version = "0.17.1"
+version = "0.17.4"
 
 [dependencies.rtp]
-version = "0.17.1"
+version = "0.17.4"
+
+[dependencies.rustls]
+version = "0.23.27"
+features = ["std"]
+default-features = false
 
 [dependencies.sctp]
-version = "0.17.1"
+version = "0.17.4"
 package = "webrtc-sctp"
 
 [dependencies.sdp]
-version = "0.17.1"
+version = "0.17.4"
 
 [dependencies.serde]
 version = "1"
@@ -130,11 +132,11 @@ version = "0.2"
 features = ["serde"]
 
 [dependencies.srtp]
-version = "0.17.1"
+version = "0.17.4"
 package = "webrtc-srtp"
 
 [dependencies.stun]
-version = "0.17.0"
+version = "0.17.4"
 
 [dependencies.thiserror]
 version = "1"
@@ -155,7 +157,7 @@ features = [
 ]
 
 [dependencies.turn]
-version = "0.17.1"
+version = "0.17.4"
 
 [dependencies.unicase]
 version = "2.8"
@@ -164,7 +166,7 @@ version = "2.8"
 version = "2"
 
 [dependencies.util]
-version = "0.17.1"
+version = "0.17.4"
 default-features = false
 package = "webrtc-util"
 
@@ -173,3 +175,6 @@ version = "0.1"
 
 [dev-dependencies.env_logger]
 version = "0.11.3"
+
+[dev-dependencies.regex]
+version = "1.9.5"

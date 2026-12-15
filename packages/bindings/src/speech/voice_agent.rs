@@ -429,6 +429,16 @@ impl JsVoiceAgent {
         Ok(())
     }
 
+    /// Switch spoken-language ID on or off for later utterances. Enabling needs
+    /// `languageId.modelPath` in the agent config.
+    #[napi]
+    pub async fn set_language_id_enabled(&self, enabled: bool) -> Result<()> {
+        self.inner
+            .set_language_id_enabled(enabled)
+            .await
+            .map_err(speech_err)
+    }
+
     #[napi]
     pub async fn stt_enabled(&self) -> Result<bool> {
         Ok(self.inner.stt_enabled().await)

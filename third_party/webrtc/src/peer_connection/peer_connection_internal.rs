@@ -86,7 +86,7 @@ impl PeerConnectionInternal {
         let ice_transport = Arc::new(api.new_ice_transport(Arc::clone(&ice_gatherer)));
 
         // Create the DTLS transport
-        let certificates = configuration.certificates.drain(..).collect();
+        let certificates = std::mem::take(&mut configuration.certificates);
         let dtls_transport =
             Arc::new(api.new_dtls_transport(Arc::clone(&ice_transport), certificates)?);
 
@@ -833,7 +833,8 @@ impl PeerConnectionInternal {
             extmap_allow_mixed: true,
             connection_role: DEFAULT_DTLS_ROLE_OFFER.to_connection_role(),
             ice_gathering_state: self.ice_gathering_state(),
-            match_bundle_group: None,
+            bundle_group: BundleGroup::All,
+            sctp_max_message_size: self.setting_engine.get_sctp_max_message_size_can_receive(),
         };
         populate_sdp(
             d,
@@ -921,7 +922,7 @@ impl PeerConnectionInternal {
         }
 
         // If we are offering also include unmatched local transceivers
-        let match_bundle_group = if include_unmatched {
+        let bundle_group = if include_unmatched {
             for t in &local_transceivers {
                 t.sender().await.set_negotiated();
                 media_sections.push(MediaSection {
@@ -944,14 +945,9 @@ impl PeerConnectionInternal {
                     ..Default::default()
                 });
             }
-            None
+            BundleGroup::All
         } else {
-            remote_description
-                .as_ref()
-                .and_then(|d| d.parsed.as_ref())
-                .and_then(|d| d.attribute(ATTR_KEY_GROUP))
-                .map(ToOwned::to_owned)
-                .or(Some(String::new()))
+            BundleGroup::for_answer(remote_description.as_ref().and_then(|d| d.parsed.as_ref()))
         };
 
         let dtls_fingerprints = if let Some(cert) = self.dtls_transport.certificates.first() {
@@ -966,7 +962,8 @@ impl PeerConnectionInternal {
             extmap_allow_mixed,
             connection_role,
             ice_gathering_state: self.ice_gathering_state(),
-            match_bundle_group,
+            bundle_group,
+            sctp_max_message_size: self.setting_engine.get_sctp_max_message_size_can_receive(),
         };
         populate_sdp(
             d,

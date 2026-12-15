@@ -323,6 +323,7 @@ pub(crate) struct AddDataMediaSectionParams {
     ice_params: RTCIceParameters,
     dtls_role: ConnectionRole,
     ice_gathering_state: RTCIceGatheringState,
+    max_message_size: u32,
 }
 
 pub(crate) async fn add_data_media_section(
@@ -362,6 +363,10 @@ pub(crate) async fn add_data_media_section(
     .with_value_attribute(ATTR_KEY_MID.to_owned(), params.mid_value)
     .with_property_attribute(RTCRtpTransceiverDirection::Sendrecv.to_string())
     .with_property_attribute("sctp-port:5000".to_owned())
+    .with_value_attribute(
+        ATTR_KEY_MAX_MESSAGE_SIZE.to_owned(),
+        params.max_message_size.to_string(),
+    )
     .with_ice_credentials(
         params.ice_params.username_fragment,
         params.ice_params.password,
@@ -777,10 +782,71 @@ impl TryFrom<&String> for SimulcastRid {
     }
 }
 
-fn bundle_match(bundle: Option<&String>, id: &str) -> bool {
-    match bundle {
-        None => true,
-        Some(b) => b.split_whitespace().any(|s| s == id),
+pub(crate) enum BundleGroup {
+    /// Offers: bundle every media section.
+    All,
+    /// Answers to an offer with a BUNDLE group: bundle the sections with these
+    /// MIDs and reject the others.
+    Offered(String),
+    /// Answers to an offer without one: keep the section with this MID on its
+    /// own transport and reject the others.
+    Unbundled(String),
+}
+
+/// Whether this peer connection can carry `media` on its single ICE/DTLS
+/// transport without a BUNDLE group.
+fn usable_without_bundle(media: &MediaDescription) -> bool {
+    if media.media_name.port.value == 0 || media.has_attribute("bundle-only") {
+        return false;
+    }
+    match media.media_name.media.as_str() {
+        "audio" | "video" => {
+            media.media_name.protos == ["UDP", "TLS", "RTP", "SAVPF"]
+                && media.has_attribute(ATTR_KEY_RTCPMUX)
+        }
+        "application" => media.media_name.protos == ["UDP", "DTLS", "SCTP"],
+        _ => false,
+    }
+}
+
+impl BundleGroup {
+    pub(crate) fn for_answer(offer: Option<&SessionDescription>) -> Self {
+        if let Some(offer) = offer {
+            let offered_mids = offer.attributes.iter().find_map(|attribute| {
+                if attribute.key != ATTR_KEY_GROUP {
+                    return None;
+                }
+                let mut group = attribute
+                    .value
+                    .as_deref()?
+                    .trim_start()
+                    .splitn(2, char::is_whitespace);
+                if group.next() == Some("BUNDLE") {
+                    Some(group.next().unwrap_or_default())
+                } else {
+                    None
+                }
+            });
+            if let Some(mids) = offered_mids {
+                return Self::Offered(mids.to_owned());
+            }
+
+            // Without a BUNDLE group, each offered section expects a transport
+            // of its own, but this peer connection has one ICE/DTLS transport.
+            // Keep the first section on it, as a "max-bundle" answerer does,
+            // and reject the others (RFC 9429 section 5.3.1). Only the first
+            // section carries candidates, so no later one could be used. The
+            // order of sections is stable across renegotiation (RFC 3264
+            // section 8), so a section accepted once stays accepted.
+            if let Some(media) = offer.media_descriptions.first() {
+                if usable_without_bundle(media) {
+                    if let Some(mid) = get_mid_value(media) {
+                        return Self::Unbundled(mid.clone());
+                    }
+                }
+            }
+        }
+        Self::Offered(String::new())
     }
 }
 
@@ -800,7 +866,9 @@ pub(crate) struct PopulateSdpParams {
     pub(crate) extmap_allow_mixed: bool,
     pub(crate) connection_role: ConnectionRole,
     pub(crate) ice_gathering_state: RTCIceGatheringState,
-    pub(crate) match_bundle_group: Option<String>,
+    pub(crate) bundle_group: BundleGroup,
+    /// Advertised as `a=max-message-size` in the application media section.
+    pub(crate) sctp_max_message_size: u32,
 }
 
 /// populate_sdp serializes a PeerConnections state into an SDP
@@ -842,6 +910,7 @@ pub(crate) async fn populate_sdp(
                 ice_params: ice_params.clone(),
                 dtls_role: params.connection_role,
                 ice_gathering_state: params.ice_gathering_state,
+                max_message_size: params.sctp_max_message_size,
             };
             d = add_data_media_section(d, &media_dtls_fingerprints, candidates, params).await?;
             true
@@ -868,12 +937,19 @@ pub(crate) async fn populate_sdp(
         };
 
         if should_add_id {
-            if bundle_match(params.match_bundle_group.as_ref(), &m.id) {
-                append_bundle(&m.id, &mut bundle_value, &mut bundle_count);
-            } else if let Some(desc) = d.media_descriptions.last_mut() {
-                desc.media_name.port = RangedPort {
-                    value: 0,
-                    range: None,
+            match &params.bundle_group {
+                BundleGroup::All => append_bundle(&m.id, &mut bundle_value, &mut bundle_count),
+                BundleGroup::Offered(mids) if mids.split_whitespace().any(|mid| mid == m.id) => {
+                    append_bundle(&m.id, &mut bundle_value, &mut bundle_count)
+                }
+                BundleGroup::Unbundled(mid) if *mid == m.id => {}
+                BundleGroup::Offered(_) | BundleGroup::Unbundled(_) => {
+                    if let Some(desc) = d.media_descriptions.last_mut() {
+                        desc.media_name.port = RangedPort {
+                            value: 0,
+                            range: None,
+                        };
+                    }
                 }
             }
         }

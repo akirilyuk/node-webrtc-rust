@@ -5,7 +5,7 @@
 //! ```text
 //! cargo run --release -p node-webrtc-rust-vendor-sherpa-onnx --example phrase_sweep -- \
 //!   --stt <stt-model-dir> --tts <tts-model-dir> --n <N> [--keyword <word>]... [--dump-misses <dir>] \
-//!   [--babble <voices-root> [--seed <n>]] [--lead-range-ms <min>-<max>|agent] [--record <table.json>] "<phrase>"
+//!   [--babble <voices-root> [--seed <n>]] [--phone] [--lead-range-ms <min>-<max>|agent] [--record <table.json>] "<phrase>"
 //! ```
 //!
 //! Each iteration feeds 300 ms of silence, the clip, then 2500 ms of silence (so the recognizer
@@ -23,7 +23,8 @@
 //! engine calls nwr makes (`engine_pieces`), concatenated as the agent plays them.
 //!
 //! `--dump-misses <dir>` writes every synthesis that is not a perfect match (similarity < 1 or a
-//! keyword missing) as `<dir>/miss-<iteration>.wav` (16 kHz mono, the clip without padding), so a
+//! keyword missing) as `<dir>/miss-<iteration>.wav` (16 kHz mono, the clip without padding; with
+//! `--phone` the round-tripped recognizer input), so a
 //! rare misrecognition can be compared with audio captured in a roundtrip.
 //!
 //! `--babble <voices-root>` qualifies the phrase under the noisy-bystander scene's conditions
@@ -40,6 +41,13 @@
 //! before the clip) never sees a weak onset under babble: "excuse me please" was clean in 3000
 //! clean runs and heard as "X cuse me, please." in the noisy-bystander scene. Misses are scored
 //! with the scene's oracle ([`BABBLE_MIN_SIMILARITY`]); `--dump-misses` writes the whole input.
+//!
+//! `--phone` sends each synthesis (with its lead and tail silence) through the phone path before
+//! the recognizer: nwr's G.711 mu-law encoder, then the exact 8 kHz samples a phone UA decodes,
+//! then the server STT input conversion (`MonoToStereo48k` and `stereo_48k_to_mono_16k`, the steps
+//! of `transcribePcm`). A test that judges an agent's reply as a phone caller hears it takes this
+//! path, so its phrase is qualified with `--phone`. Not combinable with `--babble`. The output
+//! carries `"path":"pcmu-8k"` (`"wideband"` without the flag).
 //!
 //! `--record <table.json>` takes the keyword flags from the phrase's entry in the qualification
 //! table (`stt-phrase-qualification.json`): `criterion.keywords` for a clean sweep,
@@ -66,6 +74,7 @@ mod support;
 #[allow(dead_code, unused_imports)]
 mod audio;
 
+use node_webrtc_rust_mixer::{Frame, G711Decoder, G711Encoder, G711Law, FRAME_BYTES};
 use support::{
     add_at, babble_clear_start, create_recognizer, create_tts, normalize_to, recognize,
     resample_linear, synthesize, synthesize_sid, tts_family, write_wav, Rng, TEST_VOICES,
@@ -119,6 +128,63 @@ fn to_recognizer_rate(clip: Vec<f32>, rate: i32) -> Result<(Vec<f32>, bool), Str
     Ok((
         node_webrtc_rust_speech::pcm::mono_s16le_bytes_to_f32(&bytes),
         true,
+    ))
+}
+
+/// The 8 kHz samples a phone UA holds after nwr's G.711 mu-law encoder: every frame of
+/// `stereo_48k` (48 kHz stereo s16le, a multiple of [`FRAME_BYTES`]) is encoded, decoded again,
+/// and the exact decoded sample is kept (the decoder interpolates each one to 6 samples at 48 kHz;
+/// the 6th, index 5, 11, ..., of the left channel is the decoded value).
+fn to_phone_8k(stereo_48k: &[u8]) -> Vec<i16> {
+    let mut enc = G711Encoder::new(G711Law::Mu);
+    let mut dec = G711Decoder::new(G711Law::Mu);
+    let mut out = Vec::new();
+    for chunk in stereo_48k.as_chunks::<FRAME_BYTES>().0 {
+        let frame = Frame::new(bytes::Bytes::copy_from_slice(&chunk[..]), None);
+        let payload = enc.encode_frame(&frame);
+        for decoded in dec.decode_payload(&payload) {
+            let left: Vec<i16> = decoded
+                .pcm
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|f| i16::from_le_bytes([f[0], f[1]]))
+                .collect();
+            out.extend(left.iter().skip(5).step_by(6).copied());
+        }
+    }
+    out
+}
+
+/// `--phone`: a TTS clip at `rate`, with `lead_ms` and `tail_ms` of silence, through the product's
+/// downlink to a phone and back up to the recognizer's 16 kHz mono f32 (see the module docs).
+fn phone_round_trip(
+    clip: &[f32],
+    rate: i32,
+    lead_ms: usize,
+    tail_ms: usize,
+) -> Result<Vec<f32>, String> {
+    if rate <= 0 {
+        return Err(format!("TTS sample rate is {rate} Hz"));
+    }
+    let clip_48k = audio::f32_mono_to_stereo_48k_s16le_raw(clip, rate as u32);
+    // 48 kHz stereo s16le: 4 bytes per sample pair, 48 pairs per ms.
+    let mut stereo = vec![0u8; lead_ms * 48 * 4];
+    stereo.extend_from_slice(&clip_48k);
+    stereo.extend(std::iter::repeat_n(0u8, tail_ms * 48 * 4));
+    stereo.resize(stereo.len().div_ceil(FRAME_BYTES) * FRAME_BYTES, 0);
+    let phone: Vec<u8> = to_phone_8k(&stereo)
+        .iter()
+        .flat_map(|s| s.to_le_bytes())
+        .collect();
+    let mut up = node_webrtc_rust_speech::pcm::MonoToStereo48k::new(8000)
+        .map_err(|e| format!("8 kHz upsampler: {e}"))?;
+    let mut up_stereo = up.push(&phone);
+    up_stereo.extend_from_slice(&up.finish());
+    let mono_16k = node_webrtc_rust_speech::pcm::stereo_48k_to_mono_16k(&up_stereo);
+    let bytes: Vec<u8> = mono_16k.iter().flat_map(|s| s.to_le_bytes()).collect();
+    Ok(node_webrtc_rust_speech::pcm::mono_s16le_bytes_to_f32(
+        &bytes,
     ))
 }
 
@@ -207,6 +273,8 @@ struct Args {
     dump_misses: Option<PathBuf>,
     /// `--babble <voices-root>`: sweep under the noisy-bystander scene's babble.
     babble: Option<PathBuf>,
+    /// `--phone`: recognizer input through the 8 kHz mu-law phone path.
+    phone: bool,
     /// `--seed` (default 20261030): babble draws (`--babble` only).
     seed: u64,
     /// `--lead-range-ms` (default `LEAD_SILENCE_MS` only): silence before the clip, clean sweep.
@@ -290,17 +358,22 @@ fn parse_lead_range(v: &str) -> Result<(usize, usize), String> {
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(args: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut stt = None;
     let mut tts = None;
     let mut n = None;
     let mut keywords = Vec::new();
     let mut dump_misses = None;
     let mut babble = None;
+    let mut phone = false;
     let mut seed = 20_261_030u64;
     let mut lead_range_ms = (LEAD_SILENCE_MS, LEAD_SILENCE_MS);
     let mut phrase = None;
     let mut record = None;
-    let mut it = std::env::args().skip(1);
+    let mut it = args;
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
         match arg.as_str() {
@@ -316,6 +389,7 @@ fn parse_args() -> Result<Args, String> {
             "--keyword" => keywords.push(value("--keyword")?),
             "--dump-misses" => dump_misses = Some(PathBuf::from(value("--dump-misses")?)),
             "--babble" => babble = Some(PathBuf::from(value("--babble")?)),
+            "--phone" => phone = true,
             "--record" => record = Some(PathBuf::from(value("--record")?)),
             "--seed" => {
                 seed = value("--seed")?
@@ -332,6 +406,9 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     let phrase: String = phrase.ok_or("missing phrase")?;
+    if phone && babble.is_some() {
+        return Err("--phone and --babble cannot be combined".into());
+    }
     if let Some(path) = record {
         let table = std::fs::read_to_string(&path)
             .map_err(|e| format!("--record {}: {e}", path.display()))?;
@@ -347,6 +424,7 @@ fn parse_args() -> Result<Args, String> {
         keywords,
         dump_misses,
         babble,
+        phone,
         seed,
         lead_range_ms,
         phrase,
@@ -580,19 +658,25 @@ fn run(args: &Args) -> Result<String, String> {
             }
             _ => tts_rate = Some(rate),
         }
-        let (clip, was_resampled) = to_recognizer_rate(raw, rate)?;
+        let (clip, was_resampled) = to_recognizer_rate(raw.clone(), rate)?;
         resampled = was_resampled;
         let (lo, hi) = args.lead_range_ms;
         let lead_ms = lead_rng.range(lo, hi);
         let lead_len = SAMPLE_RATE as usize * lead_ms / 1000;
-        let mut input = Vec::with_capacity(lead_len + clip.len() + tail.len());
-        input.resize(lead_len, 0.0);
-        input.extend_from_slice(&clip);
-        input.extend_from_slice(&tail);
+        let input = if args.phone {
+            phone_round_trip(&raw, rate, lead_ms, TAIL_SILENCE_MS)?
+        } else {
+            let mut input = Vec::with_capacity(lead_len + clip.len() + tail.len());
+            input.resize(lead_len, 0.0);
+            input.extend_from_slice(&clip);
+            input.extend_from_slice(&tail);
+            input
+        };
         let text = recognize(&recognizer, &input);
         if !tally.add(&args.phrase, &args.keywords, text.clone()) {
             if let Some(dir) = &args.dump_misses {
-                write_wav(&dir.join(format!("miss-{i:05}.wav")), &clip)?;
+                let dumped = if args.phone { &input } else { &clip };
+                write_wav(&dir.join(format!("miss-{i:05}.wav")), dumped)?;
                 eprintln!("phrase_sweep: miss {i} (lead {lead_ms} ms): {text:?}");
             }
         }
@@ -603,8 +687,9 @@ fn run(args: &Args) -> Result<String, String> {
 
     let (keyword_json, missing_json) = tally.keyword_json(&args.keywords);
     Ok(format!(
-        "{{\"phrase\":{},\"n\":{},\"minObserved\":{},\"below075\":{},\"below060\":{},\"keyword\":{keyword_json},\"keywordMissing\":{missing_json},\"ttsSampleRate\":{},\"resampled\":{resampled},\"leadRangeMs\":[{},{}],\"leadSeed\":{},\"criterion\":{},\"topTexts\":[{}]}}",
+        "{{\"phrase\":{},\"path\":\"{}\",\"n\":{},\"minObserved\":{},\"below075\":{},\"below060\":{},\"keyword\":{keyword_json},\"keywordMissing\":{missing_json},\"ttsSampleRate\":{},\"resampled\":{resampled},\"leadRangeMs\":[{},{}],\"leadSeed\":{},\"criterion\":{},\"topTexts\":[{}]}}",
         json_string(&args.phrase),
+        if args.phone { "pcmu-8k" } else { "wideband" },
         args.n,
         tally.min_observed,
         tally.below_075,
@@ -623,7 +708,7 @@ fn main() {
         Ok(a) => a,
         Err(e) => {
             eprintln!(
-                "phrase_sweep: {e}\nusage: phrase_sweep --stt <dir> --tts <dir> --n <N> [--keyword <word>]... [--dump-misses <dir>] [--lead-range-ms <min>-<max>|agent] [--seed <n>] [--babble <voices-root>] [--record <table.json>] \"<phrase>\""
+                "phrase_sweep: {e}\nusage: phrase_sweep --stt <dir> --tts <dir> --n <N> [--keyword <word>]... [--dump-misses <dir>] [--lead-range-ms <min>-<max>|agent] [--seed <n>] [--babble <voices-root>] [--phone] [--record <table.json>] \"<phrase>\""
             );
             std::process::exit(2);
         }
@@ -699,6 +784,71 @@ mod tests {
             .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
             .count();
         crossings as f64 / 2.0 / (samples.len() as f64 / f64::from(rate))
+    }
+
+    fn sine(rate: i32, hz: f32, secs: f32) -> Vec<f32> {
+        (0..(rate as f32 * secs) as usize)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * hz * i as f32 / rate as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn phone_round_trip_band_limits_and_keeps_length() {
+        let out = phone_round_trip(&sine(22_050, 440.0, 1.0), 22_050, 300, 500).unwrap();
+        let expected = 16_000 * 18 / 10;
+        assert!(
+            out.len().abs_diff(expected) <= 640,
+            "length {} vs {expected}",
+            out.len()
+        );
+        // The voiced part is 300..1300 ms; take its middle 0.5 s.
+        let mid = &out[16_000 * 55 / 100..16_000 * 105 / 100];
+        let hz = zero_crossing_hz(mid, 16_000);
+        assert!((hz - 440.0).abs() <= 5.0, "{hz} Hz");
+    }
+
+    #[test]
+    fn phone_round_trip_samples_are_mulaw_levels() {
+        let levels: std::collections::HashSet<i16> = (0..=255u8)
+            .map(|b| {
+                let b = !b;
+                let t = (((b & 0x0f) as i32) << 3) + 0x84;
+                let t = t << ((b & 0x70) >> 4);
+                (if b & 0x80 != 0 { 0x84 - t } else { t - 0x84 }) as i16
+            })
+            .collect();
+        assert!(levels.len() >= 255);
+        let ramp: Vec<f32> = (0..9_600).map(|i| (i as f32 / 9_600.0) - 0.5).collect();
+        let stereo = audio::f32_mono_to_stereo_48k_s16le_raw(&ramp, 48_000);
+        let mut padded = stereo.to_vec();
+        padded.resize(padded.len().div_ceil(FRAME_BYTES) * FRAME_BYTES, 0);
+        let phone = to_phone_8k(&padded);
+        assert!(!phone.is_empty());
+        for s in &phone {
+            assert!(levels.contains(s), "{s} is not a mu-law level");
+        }
+        let silence = to_phone_8k(&vec![0u8; FRAME_BYTES * 5]);
+        assert_eq!(silence.len(), 800);
+        assert!(silence.iter().all(|s| *s == 0));
+    }
+
+    #[test]
+    fn phone_and_babble_are_exclusive() {
+        let argv = |extra: &[&str]| {
+            let mut v: Vec<String> = ["--stt", "s", "--tts", "t", "--n", "1"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            v.extend(extra.iter().map(|s| s.to_string()));
+            v.push("hello".into());
+            v.into_iter()
+        };
+        let err = parse_args_from(argv(&["--phone", "--babble", "x"]))
+            .err()
+            .unwrap();
+        assert_eq!(err, "--phone and --babble cannot be combined");
+        assert!(parse_args_from(argv(&["--phone"])).unwrap().phone);
+        assert!(!parse_args_from(argv(&[])).unwrap().phone);
     }
 
     #[test]

@@ -12,7 +12,7 @@
 [package]
 edition = "2021"
 name = "dtls"
-version = "0.17.1"
+version = "0.17.4"
 authors = ["Rain Liu <yliu@webrtc.rs>"]
 build = false
 autolib = false
@@ -72,15 +72,20 @@ version = "0.12"
 version = "0.4"
 
 [dependencies.p256]
-version = "0.13"
+version = "0.14"
 features = [
     "default",
     "ecdh",
     "ecdsa",
+    "getrandom",
 ]
 
 [dependencies.p384]
-version = "0.13"
+version = "0.14"
+features = [
+    "ecdh",
+    "getrandom",
+]
 
 [dependencies.pem]
 version = "3"
@@ -113,7 +118,7 @@ features = [
 default-features = false
 
 [dependencies.sec1]
-version = "0.7"
+version = "0.8"
 features = ["std"]
 
 [dependencies.sha1]
@@ -141,7 +146,7 @@ features = [
 ]
 
 [dependencies.util]
-version = "0.17.1"
+version = "0.17.4"
 features = ["conn"]
 default-features = false
 package = "webrtc-util"

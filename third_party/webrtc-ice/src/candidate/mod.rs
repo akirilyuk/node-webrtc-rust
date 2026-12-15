@@ -38,6 +38,8 @@ pub(crate) const COMPONENT_RTP: u16 = 1;
 pub(crate) const COMPONENT_RTCP: u16 = 0;
 
 /// Candidate represents an ICE candidate
+// async_trait expands to a #[must_use] fn returning a #[must_use] future (rustc 1.99 clippy)
+#[allow(clippy::double_must_use)]
 #[async_trait]
 pub trait Candidate: fmt::Display {
     /// An arbitrary string used in the freezing algorithm to
@@ -73,6 +75,12 @@ pub trait Candidate: fmt::Display {
 
     fn candidate_type(&self) -> CandidateType;
     fn tcp_type(&self) -> TcpType;
+
+    /// How a relay candidate reaches its TURN server (`udp`, `tcp` or `tls`, as W3C's `RTCIceCandidate.relayProtocol`);
+    /// empty for other candidates.
+    fn relay_protocol(&self) -> String {
+        String::new()
+    }
 
     fn marshal(&self) -> String;
 

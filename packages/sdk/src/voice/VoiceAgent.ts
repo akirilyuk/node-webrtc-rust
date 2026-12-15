@@ -626,8 +626,10 @@ export class VoiceAgent {
   /**
    * Switches spoken-language ID on or off from the next utterance. An utterance in progress when
    * language ID is switched emits no LID event, except the result of an identify that was already
-   * running (`user_language`, or `language_id_skipped` with `undetermined`). Disabling drops its
-   * buffered audio.
+   * running (`user_language`, or `language_id_skipped` with `undetermined`). With `timing: 'early'`
+   * and an `allowlist`, an early result held for the end of the utterance is still emitted there.
+   * Disabling drops the buffered audio. Needs VAD: without it, a switch after the first utterance
+   * leaves language ID silent.
    *
    * The promise resolves before the model is loaded and does not report a load failure. Until it
    * is loaded, identifies wait for it; if the load fails, each identified utterance emits

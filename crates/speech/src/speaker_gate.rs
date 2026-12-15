@@ -76,7 +76,8 @@ pub const SPLIT_STAGE2_HOP_MS: u32 = 125;
 pub const SPLIT_BACKOFF_MS: u32 = 300;
 /// Near-miss re-check: a window of an `other` utterance (watch on) scoring in
 /// `[NEAR_MISS_MIN_SCORE, threshold)` runs the sub-window scan; one `caller` sub-window confirms
-/// it as the `caller` window (`NEAR_MISS_BENCH.md`, band lower edge 0.30, need 1).
+/// it as the `caller` window (`NEAR_MISS_BENCH.md`, band lower edge 0.30, need 1). The window
+/// after a near miss whose scan found none runs the scan too, whatever it scored.
 pub const NEAR_MISS_MIN_SCORE: f32 = 0.30;
 /// Confident `other` evidence (decision bb): an `other` -> `caller` change splits only when U1
 /// holds an `other` window scoring below this. Without one, a near-threshold `other` verdict is
@@ -1822,6 +1823,10 @@ struct Watch {
     /// `other` label: a window of U1 scored `other` below [`CONFIDENT_OTHER_MAX_SCORE`]
     /// (decision bb); without one an `other` -> `caller` change is not a split.
     confident_other: bool,
+    /// `other` label: the last window was a near miss whose scan completed without a `caller`
+    /// sub-window. The next window runs the same scan whatever it scored, so a caller phrase that
+    /// straddles the two windows is scanned whole.
+    near_miss_carry: bool,
     /// U2 of an `other` -> `caller` split (decision y): the caller floor on this key's clock. The
     /// `caller` -> `other` cut searches from it and never lands before it. `None` for any key not
     /// born from such a split.
@@ -1837,6 +1842,7 @@ impl Watch {
             prev,
             done: false,
             confident_other: false,
+            near_miss_carry: false,
             floor: None,
         }
     }
@@ -2259,7 +2265,8 @@ impl ScanEnd {
 /// The `other` -> `caller` sub-window scan: embeds [`SPLIT_STAGE2_SUB_MS`] sub-windows on a
 /// [`SPLIT_STAGE2_HOP_MS`] hop from the start of the range and returns the start of the first one
 /// that scores `caller`. `what` names the use in the logs (`split` for a confirmed change,
-/// `near-miss` for the re-check of a window just under the threshold). Runs on the verifier task,
+/// `near-miss` for the re-check of a window just under the threshold, `near-miss carry-over` for
+/// the window after an empty near miss). Runs on the verifier task,
 /// inside the window's own verify budget counted from the check's enqueue: the whole scan has
 /// `verify - SCAN_AWAIT_MARGIN_MS` minus what has passed since `enqueued` (queue wait and the
 /// window's own embed), each embed `min(verify, left)`, so the window's verdict lands at least
@@ -2620,6 +2627,9 @@ async fn run(
                 // - `near-miss`: the window scored in [NEAR_MISS_MIN_SCORE, threshold). One
                 //   `caller` sub-window confirms it as the `caller` window (same cut, inheritance
                 //   and barge path); a budget stop confirms nothing.
+                // - `near-miss carry-over`: the window right after a near miss whose scan
+                //   completed without a `caller` sub-window, whatever it scored. Same scan, cut and
+                //   confirm; it does not chain (only an in-band window sets the carry).
                 // - `split`: the window scored `caller` and confirms a split
                 //   ([`Watch::splits_on_next_caller`]). The scan gives the cut; a budget stop
                 //   keeps the previous window's start. Decision hh: a completed scan with no
@@ -2627,9 +2637,16 @@ async fn run(
                 //   stays open, the fallback cut is remembered); a second `caller` window without
                 //   a `caller` sub-window cuts at the remembered point; SpeechEnd with the split
                 //   still deferred upgrades ([`SpeakerGate::resolve_deferred_split_at_end`]).
-                let near = recheck
+                let in_band = recheck
                     && outcome == Outcome::Other
                     && window_score.is_some_and(|s| s >= NEAR_MISS_MIN_SCORE && s < cfg.threshold);
+                let carried = recheck
+                    && outcome == Outcome::Other
+                    && !in_band
+                    && watches
+                        .iter()
+                        .any(|(k, w)| *k == key && w.open_on_other() && w.near_miss_carry);
+                let near = in_band || carried;
                 let split_window = recheck && outcome == Outcome::Caller;
                 let mut scan: Option<(i64, ScanEnd)> = None;
                 if let (true, Some(clip), Some(reference)) =
@@ -2656,10 +2673,21 @@ async fn run(
                             enqueued,
                             &shared,
                             key,
-                            if near { "near-miss" } else { "split" },
+                            match (in_band, carried) {
+                                (true, _) => "near-miss",
+                                (_, true) => "near-miss carry-over",
+                                _ => "split",
+                            },
                         )
                         .await;
                         scan = Some((refine.lo, found));
+                    }
+                }
+                if recheck {
+                    // The carry lasts one window: every re-check window clears or re-sets it.
+                    let carry = in_band && matches!(scan, Some((_, ScanEnd::Completed)));
+                    if let Some((_, w)) = watches.iter_mut().find(|(k, _)| *k == key) {
+                        w.near_miss_carry = carry;
                     }
                 }
                 let near_found = scan.and_then(|(_, end)| end.found()).filter(|_| near);
@@ -5571,6 +5599,100 @@ mod tests {
             "the scan embedded all 19 sub-windows"
         );
         assert_eq!(gate.outcome_for(1), Some(Outcome::Other));
+    }
+
+    /// The n03 shape: window 5 scores 0.371 (in the band) and its scan ends before the caller's
+    /// phrase does (best sub-window 0.398); window 6 scores 0.299, just under the floor, but is
+    /// scanned too (carry-over) and its sub-window 9 scores 0.496. The change cuts at that
+    /// sub-window's start minus 300 ms: 6000 + 8 * 125 - 300.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_window_after_an_empty_near_miss_scan_is_scanned_n03() {
+        let mut cfg = split_cfg(true, 12);
+        cfg.check_speech_ms = 1500;
+        let band = NEAR_MISS_MIN_SCORE..cfg.threshold;
+        assert!(band.contains(&0.371) && !band.contains(&0.299));
+        assert!(0.398 < cfg.threshold && cfg.threshold <= 0.496);
+        let mut steps: Vec<Step> = vec![(None, caller_v())];
+        for s in [0.0, 0.242, 0.285, 0.142, 0.371] {
+            steps.push((None, scored_v(s)));
+        }
+        steps.extend((0..18).map(|_| (None, scored_v(0.2)))); // window 5's scan
+        steps.push((None, scored_v(0.398)));
+        steps.push((None, scored_v(0.299))); // window 6
+        steps.extend((0..8).map(|_| (None, scored_v(0.2)))); // window 6's carried scan
+        steps.push((None, scored_v(0.496)));
+        steps.push((None, caller_v())); // unused
+        let (gate, _v, queue) = run_script_steps(cfg, steps.into(), 6, 75).await;
+        let changes = gate.take_speaker_changes();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(
+            (changes[0].key, changes[0].from, changes[0].to),
+            (1, Outcome::Other, Outcome::Caller)
+        );
+        assert_eq!(changes[0].split_at_ms, 6000 + 8 * 125 - 300);
+        assert_eq!(lock(&queue).len(), 1, "the scan stops at the caller");
+        assert_eq!(gate.outcome_for(1), Some(Outcome::Other));
+    }
+
+    /// The carry lasts one window: window 2 is a near miss (empty scan), window 3 is the carried
+    /// scan (empty), window 4 scores low and is not scanned. Window 5 scores `caller` and its
+    /// split scan hits at once: the cut stays at window 4's start (4500), not window 3's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_near_miss_carry_lasts_one_window() {
+        let mut cfg = split_cfg(true, 12);
+        cfg.check_speech_ms = 1500;
+        let mut steps: Vec<Step> = vec![(None, caller_v()), (None, scored_v(0.0))];
+        steps.push((None, scored_v(0.371)));
+        no_hit_scan(&mut steps);
+        steps.push((None, scored_v(0.1)));
+        no_hit_scan(&mut steps); // the carried scan
+        steps.push((None, scored_v(0.1))); // window 4, no scan
+        steps.push((None, caller_v())); // window 5
+        steps.push((None, caller_v())); // window 5's split scan, first sub-window
+        let (gate, _v, _q) = run_script_steps(cfg, steps.into(), 5, 75).await;
+        let changes = gate.take_speaker_changes();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].split_at_ms, 4500);
+    }
+
+    /// A near-miss scan stopped by the budget does not carry: the next low window is not scanned.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopped_near_miss_scan_is_not_carried() {
+        let mut cfg = split_cfg(true, 12);
+        cfg.check_speech_ms = 1500;
+        cfg.verify_timeout_ms = 300;
+        let never = Arc::new(Notify::new());
+        let steps: VecDeque<Step> = VecDeque::from(vec![
+            (None, caller_v()),
+            (None, scored_v(0.0)),
+            (None, scored_v(0.371)),
+            (Some(never), caller_v()), // first sub-window never returns
+            (None, scored_v(0.1)),     // window 3, no scan
+            (None, caller_v()),        // window 4
+            (None, caller_v()),        // window 4's split scan
+        ]);
+        let (gate, _v, _q) = run_script_steps(cfg, steps, 4, 75).await;
+        let changes = gate.take_speaker_changes();
+        assert_eq!(changes.len(), 1, "{changes:?}");
+        assert_eq!(changes[0].split_at_ms, 3000);
+    }
+
+    /// A carried window that confirms, with no confident `other` window in U1, is the re-check
+    /// upgrade, as a near-miss confirm is.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_carried_confirm_without_confident_other_upgrades() {
+        let mut cfg = split_cfg(true, 12);
+        cfg.check_speech_ms = 1500;
+        let mut steps: Vec<Step> = vec![(None, caller_v()), (None, scored_v(0.35))];
+        steps.push((None, scored_v(0.35)));
+        no_hit_scan(&mut steps);
+        steps.push((None, scored_v(0.25))); // window 3
+        steps.extend((0..4).map(|_| (None, other_v())));
+        steps.push((None, caller_v()));
+        steps.push((None, caller_v())); // unused
+        let (gate, _v, _q) = run_script_steps(cfg, steps.into(), 3, 75).await;
+        assert!(gate.take_speaker_changes().is_empty(), "no split");
+        assert_eq!(gate.outcome_for(1), Some(Outcome::Caller), "upgraded");
     }
 
     /// A vector scoring `s` against `caller_v`.

@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **speech:** With `splitOnSpeakerChange`, a short caller phrase right after another voice could stay in the
+  other voice's part when it fell across two check windows. The window after a near miss whose search found no
+  caller audio is now searched as well, whatever it scored.
+
 ## [0.29.2] - 2026-12-13
 
 ### Fixed

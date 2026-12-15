@@ -50,7 +50,7 @@
 //!   other watch is simulated on the product's U2 window grid from its caller floor, rules today /
 //!   jj / option 2; optional `--takeover-db <dB>` appends a bystander takeover after the caller.
 //!   Table: caller words cut out of U2, bystander-2 words left, takeovers split later or not split.
-//! - **Near-miss carry-over** (rule under test, not shipped yet): the `other -> caller` veto table's
+//! - **Near-miss carry-over** (shipped): the `other -> caller` veto table's
 //!   mode 4, "hh + near-miss carry-over", is the deferred veto (hh) plus the window after an
 //!   in-band window whose scan completed without a `caller` sub-window being scanned whatever it
 //!   scored. The table's modes are today, veto, narrow veto, deferred veto (hh) and that one.

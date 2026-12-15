@@ -483,3 +483,56 @@ The loss is concentrated: 2 to 5 speakers hold 89-100 % of the lost words in eac
 - C7 saves caller words but costs bystander words. Its takeover detection misses 17.5-25.3 % of real takeovers, and the bystander words left inside caller finals roughly double (dev-clean bed 90 → 168, clean 153 → 294; dev-other bed 55 → 117, clean 88 → 179). That is about as many words, or more, than it saves (+0 to +112 per set). It does not help on Piper (12 → 12), because those words are lost to other→caller splits and drops, which C7 does not change. C7 also changes nothing with `splitOnSpeakerChange` off, the default.
 
 **Decision:** no change ships. If this comes back, the target is whole-utterance drops on the default split-off path, and the few voices that cause most of them.
+
+## Near-miss carry-over, shipped (2026-12-15)
+
+**Rule.** When a window scores in the near-miss band (0.30 up to the threshold) and its sub-window scan completes without a `caller` sub-window, the next window is scanned too, whatever it scored. It lasts one window, does not chain, and does not follow a scan that the time budget stopped. It covers a short caller phrase that falls across two windows when the second one scores just under 0.30. In the case that led to it, the two windows scored 0.371 and 0.299, and the best sub-window, 0.496, lay in the stretch nobody scanned.
+
+**Result: no harm and no measured benefit on these sets.** The carry-over ran 77 extra scans. None of them found the caller, so no utterance changed its outcome. The evidence that the rule helps is the unit test in `speaker_gate.rs` with the recorded scores of that case.
+
+**Runs** (threshold 0.459, shipped split rule, this Mac; mode 3 is the rule before this change, mode 4 adds the carry-over):
+
+```bash
+# dev-clean, with fresh Piper fixtures (400 no-pause, 200 paused)
+near_miss_bench --model <titanet_small.onnx> --stt <zipformer dir> --bed <tocumen48.f32> \
+  --librispeech <LibriSpeech> --evidence --ls-split dev-clean \
+  --fixtures <n400> --fixtures <p200> --straddle-piper <n400> --straddle-piper <p200>
+# test-clean, and the LibriSpeech part of dev-clean again
+near_miss_bench <same model, stt, bed, librispeech> --evidence --ls-split test-clean
+near_miss_bench <same model, stt, bed, librispeech> --evidence --ls-split dev-clean
+```
+
+The first dev-clean run shared the Mac with other jobs, and one scan in each of its two LibriSpeech straddle sets hit the 500 ms budget. The LibriSpeech part was run again with no budget stops; those rows are below. In the first run the stopped scan cost 4 caller words on the clean straddle set (44 instead of 40), the same under both rules. The Piper rows come from the first run, which had no budget stops there.
+
+| set                                                    | lost (A), before / after | leaked, before / after | early confirms, before / after | caller-only false splits, before / after | scans, before / after |
+| ------------------------------------------------------ | ------------------------ | ---------------------- | ------------------------------ | ---------------------------------------- | --------------------- |
+| Piper straddle                                         | 0 / 0                    | 751 / 751              | 0 / 0                          | -                                        | 446 / 446             |
+| Piper fixtures, merged no-pause                        | 1 / 1                    | 956 / 956              | 1 / 1                          | -                                        | 338 / 348             |
+| Piper caller-only, fixture babble                      | 0 / 0                    | 0 / 0                  | 0 / 0                          | 0 / 0                                    | 0 / 0                 |
+| Piper caller-only, fixture babble + Tocumen bed -12 dB | 0 / 0                    | 0 / 0                  | 0 / 0                          | 0 / 0                                    | 2 / 2                 |
+| LibriSpeech dev-clean straddle, Tocumen bed -12 dB     | 55 / 55                  | 158 / 158              | 0 / 0                          | -                                        | 86 / 86               |
+| LibriSpeech dev-clean straddle, clean                  | 40 / 40                  | 177 / 177              | 0 / 0                          | -                                        | 125 / 126             |
+| LibriSpeech dev-clean caller-only, Tocumen bed -12 dB  | 227 / 227                | 0 / 0                  | 0 / 0                          | 0 / 0                                    | 58 / 62               |
+| LibriSpeech dev-clean caller-only, clean               | 214 / 214                | 0 / 0                  | 0 / 0                          | 1 / 1                                    | 29 / 35               |
+| LibriSpeech test-clean straddle, Tocumen bed -12 dB    | 44 / 44                  | 89 / 89                | 0 / 0                          | -                                        | 93 / 94               |
+| LibriSpeech test-clean straddle, clean                 | 26 / 26                  | 73 / 73                | 0 / 0                          | -                                        | 122 / 122             |
+| LibriSpeech test-clean caller-only, Tocumen bed -12 dB | 79 / 79                  | 0 / 0                  | 0 / 0                          | 1 / 1                                    | 36 / 38               |
+| LibriSpeech test-clean caller-only, clean              | 53 / 53                  | 0 / 0                  | 0 / 0                          | 0 / 0                                    | 17 / 18               |
+
+### Bystander-only false confirms (LibriSpeech bystander-only utterances, window 1 `other`, 2+ windows)
+
+| set                            | eligible | confirms, before / after | low-score carried upgrades | bystander words labelled caller, before / after | scans, before / after |
+| ------------------------------ | -------- | ------------------------ | -------------------------- | ----------------------------------------------- | --------------------- |
+| dev-clean, Tocumen bed -12 dB  | 322      | 0 / 0                    | 0                          | 0 / 0                                           | 35 / 48               |
+| dev-clean, clean               | 330      | 1 / 1                    | 0                          | 9 / 9                                           | 34 / 50               |
+| test-clean, Tocumen bed -12 dB | 313      | 1 / 1                    | 0                          | 35 / 35                                         | 18 / 26               |
+| test-clean, clean              | 310      | 0 / 0                    | 0                          | 0 / 0                                           | 20 / 35               |
+
+A low-score carried upgrade labels the whole utterance `caller` from a carried window that scored under 0.20 with no earlier window under 0.20. That is a new way for a whole utterance of another voice to count as the caller's, so it is counted apart. It is 0 in the main table's sets too.
+
+**Bar (set before the run), all four hold:**
+
+1. Bystander-only false confirms rise by at most 1 on dev-clean and at most 2 over both splits: +0 (2 / 2 of 1275).
+2. Early confirms rise by at most 1 over a run's bystander-to-caller sets: +0.
+3. Caller words lost do not rise on any set: +0 on all twelve.
+4. Caller-only false splits rise by at most 1: +0.

@@ -3665,7 +3665,13 @@ async fn short_unknown_stt_partial_during_hold_waits_for_hold_expiry() {
     rig.drain();
     assert!(barges_since(&rig, base).is_empty(), "no barge-in yet");
     // The hold is still open (fed frames, 80 ms = 4 frames): the partial reaches the barge path.
-    rig.script.lock().unwrap().partial_next = Some("stop it now".into());
+    // It is handed out only after audio of this utterance: a partial polled before the STT actor
+    // reached that audio belongs to the previous, closed utterance and is ignored.
+    {
+        let mut script = rig.script.lock().unwrap();
+        script.partial_next = Some("stop it now".into());
+        script.partial_after_audio = true;
+    }
     rig.feed(&silent_stereo_frame(), 1).await;
     assert!(
         rig.wait_event(SpeechEventKind::UserSpeechPartial, 3000)

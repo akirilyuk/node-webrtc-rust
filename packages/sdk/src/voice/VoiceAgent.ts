@@ -623,6 +623,25 @@ export class VoiceAgent {
     await this.native.setSttEnabled(enabled)
   }
 
+  /**
+   * Switches spoken-language ID on or off from the next utterance. An utterance in progress when
+   * language ID is switched emits no LID event, except the result of an identify that was already
+   * running (`user_language`, or `language_id_skipped` with `undetermined`). Disabling drops its
+   * buffered audio.
+   *
+   * The promise resolves before the model is loaded and does not report a load failure. Until it
+   * is loaded, identifies wait for it; if the load fails, each identified utterance emits
+   * `language_id_skipped` (`undetermined`) and the next identify retries. Call
+   * `await preloadLanguageId({ modelPath })` first to have the model resident before the switch.
+   *
+   * @param update - `enabled`: `true` to turn language ID on, `false` to turn it off.
+   * @throws When enabling and `languageId.modelPath` is not set in the agent config.
+   */
+  async setLanguageId(update: { enabled: boolean }): Promise<void> {
+    debugFn(MODULE, 'setLanguageId', String(update.enabled))
+    await this.native.setLanguageIdEnabled(update.enabled)
+  }
+
   /** Returns whether STT is enabled for inbound PCM. */
   async sttEnabled(): Promise<boolean> {
     return this.native.sttEnabled()

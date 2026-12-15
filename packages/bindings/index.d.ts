@@ -953,6 +953,11 @@ export declare class JsVoiceAgent {
   processInboundPcm(data: Buffer, durationMs: number): Promise<void>
   /** When `false`, inbound PCM still runs VAD but skips STT and user speech events. */
   setSttEnabled(enabled: boolean): Promise<void>
+  /**
+   * Switch spoken-language ID on or off for later utterances. Enabling needs
+   * `languageId.modelPath` in the agent config.
+   */
+  setLanguageIdEnabled(enabled: boolean): Promise<void>
   sttEnabled(): Promise<boolean>
   /**
    * Inbound media clock: ms of inbound audio processed since attach (concealed frames

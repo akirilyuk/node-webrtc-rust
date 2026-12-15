@@ -12,7 +12,8 @@ import type { LanguageIdConfig } from './types'
  * the same directory is a no-op after the first load.
  *
  * Constructing a `VoiceAgent` with `languageId` also starts this load in the background; use
- * `preloadLanguageId` when the load must finish before the first session starts.
+ * `preloadLanguageId` when the load must finish before the first session starts. Call it before
+ * `VoiceAgent.setLanguageId({ enabled: true })` to have the model resident before the switch.
  *
  * @param config - Same shape as `VoiceAgentConfig.languageId`; only `modelPath` is used.
  * @throws When `modelPath` is missing or is not a Whisper encoder/decoder directory.

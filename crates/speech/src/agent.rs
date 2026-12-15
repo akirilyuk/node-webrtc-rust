@@ -231,6 +231,11 @@ struct UttLid {
     identify_started: bool,
     /// `language_id_skipped` already emitted for this utterance (exactly once).
     skip_emitted: bool,
+    /// Language ID was switched on or off (`set_language_id_enabled`) while this utterance was
+    /// in progress. Such an utterance has no complete LID buffer: it starts no identify and
+    /// emits no `language_id_skipped`, except the result of an identify that was already
+    /// running (`user_language`, or `language_id_skipped` with `undetermined`).
+    switched_mid_utterance: bool,
     /// `user_language` already emitted for this utterance (first outcome reported).
     language_emitted: bool,
     /// Early timing with an allowlist: the early identify picked a language outside the allowed
@@ -1029,6 +1034,100 @@ impl VoiceAgent {
         if !enabled {
             Self::reset_stt_pipeline_state(&mut inner);
         }
+    }
+
+    /// Switches spoken-language ID on or off from the next utterance.
+    ///
+    /// An utterance in progress when the state changes emits no LID event, except the result
+    /// of an identify that was already running (`user_language`, or `language_id_skipped` with
+    /// `undetermined`): it starts no new identify and no other `language_id_skipped`.
+    /// Disabling drops its buffered audio.
+    ///
+    /// Enabling needs `language_id.model_path` ([`SpeechError::Config`] otherwise). The provider
+    /// is created first and the flag set second, so no utterance sees the flag without a
+    /// provider. Creating the provider only starts the shared background model load: this
+    /// returns before the model is loaded and does not report a load failure. Until it is
+    /// loaded, identifies wait for it; if the load fails, each identified utterance emits
+    /// `language_id_skipped` (`undetermined`) and the next identify retries.
+    pub async fn set_language_id_enabled(&self, enabled: bool) -> SpeechResult<()> {
+        let _step = self.utterance_step.lock().await;
+        if enabled {
+            let cfg = {
+                let inner = self.inner.lock().await;
+                match inner.config.language_id.as_ref() {
+                    Some(cfg)
+                        if cfg
+                            .model_path
+                            .as_ref()
+                            .is_some_and(|path| !path.trim().is_empty()) =>
+                    {
+                        cfg.clone()
+                    }
+                    _ => {
+                        return Err(SpeechError::Config("languageId.modelPath not set".into()));
+                    }
+                }
+            };
+            {
+                let mut provider = self.language_id.lock().await;
+                if provider.is_none() {
+                    let mut create_cfg = cfg;
+                    create_cfg.enabled = Some(true);
+                    *provider = self
+                        .registry
+                        .create_language_id(&create_cfg)?
+                        .map(Arc::from);
+                }
+            }
+        }
+        let mut inner = self.inner.lock().await;
+        let was_enabled = language_id_enabled(&inner.config.language_id);
+        if enabled {
+            if let Some(cfg) = inner.config.language_id.as_mut() {
+                cfg.enabled = Some(true);
+            }
+        } else if let Some(cfg) = inner.config.language_id.as_mut() {
+            cfg.enabled = Some(false);
+        }
+        if was_enabled != language_id_enabled(&inner.config.language_id) {
+            if let Some(live) = inner.live.as_mut() {
+                if live.vad_triggered || live.speaking_start_emitted {
+                    live.lid.switched_mid_utterance = true;
+                }
+            }
+            let parts = &mut *inner;
+            for rec in parts
+                .closing
+                .iter_mut()
+                .chain(parts.lid_retained.iter_mut())
+            {
+                rec.lid.switched_mid_utterance = true;
+            }
+        }
+        if !enabled {
+            inner.lid_pre_roll_seed = None;
+            inner.lid_onset_frame = None;
+            inner.lid_pre_voiced_ms = 0;
+            let AgentInner {
+                live,
+                closing,
+                lid_retained,
+                ..
+            } = &mut *inner;
+            for rec in live
+                .iter_mut()
+                .chain(closing.iter_mut())
+                .chain(lid_retained.iter_mut())
+            {
+                rec.lid.pcm_buffer.clear();
+                rec.lid.buffering = false;
+                rec.lid.identify_deferred = false;
+                rec.lid.voiced_ms = 0;
+                rec.lid.pending_silence_ms = 0;
+            }
+            lid_retained.retain(|r| r.lid.identify_in_flight);
+        }
+        Ok(())
     }
 
     /// Queue a new STT vendor config; applies after the current utterance finalizes (or immediately when idle).
@@ -5351,6 +5450,13 @@ impl VoiceAgent {
             return;
         }
         let mut inner = self.inner.lock().await;
+        if inner
+            .live
+            .as_ref()
+            .is_some_and(|r| r.lid.switched_mid_utterance)
+        {
+            return;
+        }
         // Start with the audio the STT stream got before SpeechStart (same samples, same order),
         // so LID judges the utterance from its onset, not from a cut mid-word.
         let seed = inner.lid_pre_roll_seed.take();
@@ -5554,7 +5660,14 @@ impl VoiceAgent {
                 "LID out-of-set retry not run ({why}) — undetermined"
             ));
             if !rec.lid.language_emitted {
-                self.emit_language_id_skipped_once(rec, "undetermined");
+                // The result of an identify that ran before a switch is still reported. A
+                // disable zeroed `voiced_ms`: the early clip's length is the speech it judged.
+                let speech_ms = if rec.lid.switched_mid_utterance {
+                    rec.lid.early_voiced_ms
+                } else {
+                    rec.lid.voiced_ms
+                };
+                self.emit_language_id_skipped_with_ms(rec, "undetermined", speech_ms);
             }
             return;
         };
@@ -5576,6 +5689,9 @@ impl VoiceAgent {
 
     /// Emit `language_id_skipped` once per utterance. Carries buffered speech ms, no transcript.
     fn emit_language_id_skipped_once(&self, rec: &mut SttUtterance, reason: &str) {
+        if rec.lid.switched_mid_utterance {
+            return;
+        }
         let speech_ms = rec.lid.voiced_ms;
         self.emit_language_id_skipped_with_ms(rec, reason, speech_ms);
     }
@@ -5608,6 +5724,7 @@ impl VoiceAgent {
                 && !language_id_continuous(&inner.config.language_id)
                 && inner.record_ref(key).is_some_and(|r| {
                     !r.lid.identify_in_flight
+                        && !r.lid.switched_mid_utterance
                         && (force
                             || !r.lid.identify_started
                             || (r.lid.second_pass_pending && !r.lid.second_pass_done))
@@ -5774,6 +5891,15 @@ impl VoiceAgent {
         let Some(provider) = provider else {
             return false;
         };
+        if self
+            .inner
+            .lock()
+            .await
+            .record_ref(key)
+            .is_some_and(|r| r.lid.switched_mid_utterance)
+        {
+            return false;
+        }
 
         if self.tts_active_for_lid_defer().await {
             let mut inner = self.inner.lock().await;

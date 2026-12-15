@@ -146,7 +146,7 @@ impl ClusterSherpaTts {
                 .unwrap_or(false)
         };
 
-        // Open the stream. A refusal before any audio (`UNAVAILABLE` / `RESOURCE_EXHAUSTED`, on
+        // Open the stream. A refusal before any audio (see `is_open_refusal`, on
         // the call or as the first stream message) is retried until the open-wait cap.
         *self.last_open_wait.lock().unwrap() = None;
         let wait_started = Instant::now();

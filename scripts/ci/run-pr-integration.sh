@@ -175,9 +175,10 @@ if suite_enabled rust; then
   # (a STUN write that never completes must not stop the agent's checks and nomination) and the
   # nomination failover / bounded data writes (agent_failover_test) and the STUN Binding
   # retransmit during srflx gathering (stun_retransmit_test), and dial()/accept() returning only
-  # after the state handler saw Checking/Connected (agent_state_delivery_test).
+  # after the state handler saw Checking/Connected (agent_state_delivery_test), and a cancelled or timed-out write to a
+  # TURN TCP/TLS stream still leaving whole frames on it (turn_stream_conn_test).
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendored webrtc-ice" -- \
-    cargo test --manifest-path third_party/webrtc-ice/Cargo.toml -- agent_stun_send_test agent_failover_test agent_state_delivery_test stun_retransmit_test
+    cargo test --manifest-path third_party/webrtc-ice/Cargo.toml -- agent_stun_send_test agent_failover_test agent_state_delivery_test stun_retransmit_test turn_stream_conn_test
   # Vendored webrtc-sctp (third_party/webrtc-sctp), same reason. Guards a message received before
   # the peer's stream reset still being readable (data channel last message before close), and a
   # reset landing between read_sctp's check and its wait still waking the reader (lost wakeup);

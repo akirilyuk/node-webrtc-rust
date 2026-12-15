@@ -21,6 +21,7 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **core:** ICE servers passed to `setConfiguration` apply at the next gathering, for example an ICE restart.
   They were stored but never used.
 - **core:** ICE consent checks are now sent while media flows.
+- **core:** TURN servers that have only an IPv6 address now work over UDP.
 - **security:** The DTLS crate uses p256 and p384 0.14, which fixes RUSTSEC-2026-0387.
 
 ### Fixed
@@ -28,6 +29,11 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **core:** A data channel message that arrived before a local `close()` is now delivered before the
   `close` event. It could be dropped before.
 - **core:** An empty data channel message no longer closes the channel.
+- **core:** An offer without a BUNDLE group is no longer answered with every media section rejected. The
+  first section is accepted if it is audio or video with `a=rtcp-mux`, or a data channel; the others are
+  rejected.
+- **core:** With trickle ICE, a connection no longer waits about one second for nomination when the peer's
+  checks arrive before its candidates.
 
 ## [0.29.3] - 2026-12-15
 

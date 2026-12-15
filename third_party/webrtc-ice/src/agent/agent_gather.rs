@@ -7,6 +7,7 @@ use util::Conn;
 use waitgroup::WaitGroup;
 
 use super::*;
+use crate::agent::turn_stream_conn::WholeWriteConn;
 use crate::candidate::candidate_base::CandidateBaseConfig;
 use crate::candidate::candidate_host::CandidateHostConfig;
 use crate::candidate::candidate_relay::CandidateRelayConfig;
@@ -82,7 +83,7 @@ struct GatherCandidatesSrflxParams {
 /// A TURN server as [`Agent::reach_turn_server`] reached it: the connection the TURN client uses, its local address, the
 /// server's address and how it was reached (`udp`, `tcp`, `tls`).
 pub(crate) struct ReachedTurnServer {
-    conn: Arc<dyn Conn + Send + Sync>,
+    pub(super) conn: Arc<dyn Conn + Send + Sync>,
     local: SocketAddr,
     server: String,
     protocol: &'static str,
@@ -751,7 +752,7 @@ impl Agent {
     /// address family (IPv6 included), TCP, or TLS over TCP with the agent's TLS configuration (RFC 8656 §12.5's framing,
     /// [`turn::stream::StreamConn`]). `None`, logged, when it can't be reached, or the URL is one these don't handle
     /// (`turns:` over UDP, DTLS; TCP on a virtual network).
-    async fn reach_turn_server(
+    pub(super) async fn reach_turn_server(
         url: &Url,
         net: &Arc<Net>,
         agent_internal: &Arc<AgentInternal>,
@@ -825,7 +826,7 @@ impl Agent {
                 let (local, remote) = (tcp.local_addr().ok()?, tcp.peer_addr().ok()?);
                 if scheme == SchemeType::Turn {
                     return Some(ReachedTurnServer {
-                        conn: turn::stream::stream_conn(tcp, local, remote),
+                        conn: WholeWriteConn::wrap(turn::stream::stream_conn(tcp, local, remote)),
                         local,
                         server: remote.to_string(),
                         protocol: "tcp",
@@ -867,7 +868,7 @@ impl Agent {
                     }
                 };
                 Some(ReachedTurnServer {
-                    conn: turn::stream::stream_conn(tls, local, remote),
+                    conn: WholeWriteConn::wrap(turn::stream::stream_conn(tls, local, remote)),
                     local,
                     server: remote.to_string(),
                     protocol: "tls",

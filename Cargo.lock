@@ -4165,6 +4165,7 @@ dependencies = [
  "criterion",
  "libc",
  "node-webrtc-rust-denoise",
+ "node-webrtc-rust-mixer",
  "node-webrtc-rust-speech",
  "ort",
  "serde_json",

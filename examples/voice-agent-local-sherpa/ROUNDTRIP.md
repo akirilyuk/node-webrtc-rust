@@ -681,6 +681,15 @@ cargo run --release -p node-webrtc-rust-vendor-sherpa-onnx --example phrase_swee
   --n 1000 --babble examples/voice-agent-local-sherpa/.models "charlie one two three"
 ```
 
+`phrase_sweep --phone` sweeps a phrase over the telephony path instead of the wideband one: each synthesis, with its lead and tail silence, goes through nwr's G.711 mu-law encoder, is reduced to the exact 8 kHz samples a phone UA decodes, and is brought back to 16 kHz the way `transcribePcm` does. A test that judges an agent's reply as a phone caller hears it takes that path, so its phrase is qualified this way. The JSON carries `"path":"pcmu-8k"` (`"wideband"` without the flag); `--phone` cannot be combined with `--babble`.
+
+```bash
+cargo run --release -p node-webrtc-rust-vendor-sherpa-onnx --example phrase_sweep -- \
+  --stt examples/voice-agent-local-sherpa/.models/sherpa-onnx-streaming-zipformer-en-kroko-2025-08-06 \
+  --tts examples/voice-agent-local-sherpa/.models/vits-piper-en_US-amy-medium \
+  --n 300 --phone --lead-range-ms 300-8000 "good morning, this is the recovery test"
+```
+
 ```bash
 npm run download-speaker --workspace=@node-webrtc-rust/example-voice-agent-local-sherpa
 cargo run --release -p node-webrtc-rust-vendor-sherpa-onnx --example speaker_fixtures -- \

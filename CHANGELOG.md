@@ -14,6 +14,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   other voice's part when it fell across two check windows. When a window scores just under the threshold and the
   search in it finds no caller audio, the next window is now searched as well, whatever it scored.
 
+## [0.29.3] - 2026-12-15
+
+### Fixed
+
+- **vendor-cluster-speech:** A synthesis start that a service mesh proxy refused with `PERMISSION_DENIED`
+  `Access denied` (the pool had no live backend yet) failed at once. It now waits and retries like
+  `UNAVAILABLE`, up to `SPEECH_TTS_OPEN_WAIT_MAX_MS`. Other `PERMISSION_DENIED` messages still fail at once.
+
 ## [0.29.2] - 2026-12-13
 
 ### Fixed

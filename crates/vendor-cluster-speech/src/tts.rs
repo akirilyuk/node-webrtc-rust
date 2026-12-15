@@ -19,7 +19,8 @@ use crate::metrics::{inc_tts_open_retries, record_tts_open_wait_ms};
 use crate::stt::{auth_metadata, session_context_proto};
 
 /// Longest a synthesis start waits for a speech pod that refuses it with `UNAVAILABLE` (models
-/// still loading, pod restarting) or `RESOURCE_EXHAUSTED` (pod full) before the synthesis fails.
+/// still loading, pod restarting), `RESOURCE_EXHAUSTED` (pod full) or a proxy `PERMISSION_DENIED`
+/// `Access denied` (pool has no live backend yet) before the synthesis fails.
 /// Override with `SPEECH_TTS_OPEN_WAIT_MAX_MS`; `0` disables the wait.
 const TTS_OPEN_WAIT_MAX_MS: u64 = 30_000;
 /// Pause between attempts at a refused synthesis start.
@@ -38,8 +39,17 @@ fn open_wait_max_ms_from_env() -> u64 {
     })
 }
 
-fn is_open_refusal(code: Code) -> bool {
-    matches!(code, Code::Unavailable | Code::ResourceExhausted)
+fn is_open_refusal(status: &tonic::Status) -> bool {
+    match status.code() {
+        Code::Unavailable | Code::ResourceExhausted => true,
+        // The service mesh proxy answers this while the pool has no live backend; the speech
+        // service itself never answers `PERMISSION_DENIED` (it uses `UNAUTHENTICATED`).
+        Code::PermissionDenied => status
+            .message()
+            .trim()
+            .eq_ignore_ascii_case("access denied"),
+        _ => false,
+    }
 }
 
 fn vendor_error(status: &tonic::Status) -> SpeechError {
@@ -136,7 +146,7 @@ impl ClusterSherpaTts {
                 .unwrap_or(false)
         };
 
-        // Open the stream. A refusal before any audio (`UNAVAILABLE` / `RESOURCE_EXHAUSTED`, on
+        // Open the stream. A refusal before any audio (see `is_open_refusal`, on
         // the call or as the first stream message) is retried until the open-wait cap.
         *self.last_open_wait.lock().unwrap() = None;
         let wait_started = Instant::now();
@@ -169,11 +179,11 @@ impl ClusterSherpaTts {
                     let mut stream = resp.into_inner();
                     match stream.message().await {
                         Ok(first) => break (stream, first),
-                        Err(status) if is_open_refusal(status.code()) => status,
+                        Err(status) if is_open_refusal(&status) => status,
                         Err(status) => return Err(vendor_error(&status)),
                     }
                 }
-                Err(status) if is_open_refusal(status.code()) => status,
+                Err(status) if is_open_refusal(&status) => status,
                 Err(status) => return Err(vendor_error(&status)),
             };
             let reason = format!("{:?} {}", refusal.code(), refusal.message());

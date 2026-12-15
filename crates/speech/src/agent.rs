@@ -1878,6 +1878,14 @@ impl VoiceAgent {
         if Self::c2_end_of_turn_ready(inner) {
             Self::arm_utterance_finalize_timer(inner);
         } else {
+            // First partial after SpeechEnd, while the gate hold runs: SpeechEnd had nothing to
+            // defer yet, so the hold expiry is told here to arm the timer.
+            if inner.stt_gate_hold_ms > 0
+                && inner.stt_finalize_pending
+                && inner.live_flag(|r| !r.final_emitted)
+            {
+                inner.defer_utterance_finalize_until_hold = true;
+            }
             Self::disarm_utterance_finalize_timer(inner);
         }
     }

@@ -306,7 +306,8 @@ pub struct SpeakerGateConfig {
     ///   (`speaker_gate::OTHER_TO_CALLER_CONFIRM_WINDOWS`), only when one `other` window of the
     ///   utterance scored below `speaker_gate::CONFIDENT_OTHER_MAX_SCORE` (0.20; otherwise the
     ///   `caller` window upgrades the utterance), or after one window just under the
-    ///   threshold (from `speaker_gate::NEAR_MISS_MIN_SCORE`) with a `caller` sub-window. The split
+    ///   threshold (from `speaker_gate::NEAR_MISS_MIN_SCORE`) with a `caller` sub-window; the window
+    ///   right after a near miss whose scan found none is scanned too, whatever it scored. The split
     ///   comes from sub-window embeddings (`SPLIT_STAGE2_SUB_MS` 750 ms on a `SPLIT_STAGE2_HOP_MS`
     ///   125 ms hop) on the verifier task from the previous scored window's
     ///   start: the first `caller` sub-window's start minus `speaker_gate::SPLIT_BACKOFF_MS`, never

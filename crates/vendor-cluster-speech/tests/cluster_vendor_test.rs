@@ -783,6 +783,72 @@ async fn tts_start_gives_up_after_wait_max() {
 }
 
 #[tokio::test]
+async fn tts_start_waits_for_proxy_access_denied_then_succeeds() {
+    let state = MockSpeechState::default();
+    state.tts_envoy_denied_for_ms.store(1500, Ordering::SeqCst);
+    let (url, shutdown) = spawn_mock_speech(state.clone()).await.unwrap();
+    let tts = ClusterSherpaTts::new(&tts_cfg(&url)).unwrap();
+    let started = Instant::now();
+    let out = tts
+        .synthesize_progressive_with_status("hello", None)
+        .await
+        .unwrap();
+    assert!(started.elapsed() >= Duration::from_millis(1500));
+    assert!(out.complete);
+    assert_eq!(out.chunks.len(), 2);
+    let wait = tts
+        .take_open_wait()
+        .expect("a waited start records a TtsOpenWait");
+    assert!(wait.attempts >= 1, "attempts={}", wait.attempts);
+    assert!(wait.reason.contains("Access denied"), "{}", wait.reason);
+    assert_eq!(
+        state.tts_refused_calls.load(Ordering::SeqCst) as u32,
+        wait.attempts
+    );
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn tts_start_gives_up_on_access_denied_after_wait_max() {
+    let state = MockSpeechState::default();
+    state
+        .tts_envoy_denied_for_ms
+        .store(60_000, Ordering::SeqCst);
+    let (url, shutdown) = spawn_mock_speech(state.clone()).await.unwrap();
+    let tts = ClusterSherpaTts::new(&tts_cfg(&url))
+        .unwrap()
+        .with_open_wait_max_ms(1000);
+    let started = Instant::now();
+    let err = tts
+        .synthesize_progressive_with_status("hello", None)
+        .await
+        .expect_err("a proxy deny that never clears must fail");
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_millis(1000), "{elapsed:?}");
+    assert!(elapsed < Duration::from_millis(3000), "{elapsed:?}");
+    assert!(err.to_string().contains("Access denied"), "{err}");
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn tts_other_permission_denied_not_retried() {
+    let state = MockSpeechState::default();
+    state.tts_permission_denied.store(true, Ordering::SeqCst);
+    let (url, shutdown) = spawn_mock_speech(state.clone()).await.unwrap();
+    let tts = ClusterSherpaTts::new(&tts_cfg(&url)).unwrap();
+    let started = Instant::now();
+    let err = tts
+        .synthesize_progressive_with_status("hello", None)
+        .await
+        .expect_err("another PERMISSION_DENIED fails at once");
+    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(err.to_string().contains("caller not allowed"), "{err}");
+    assert_eq!(state.synthesize_calls.load(Ordering::SeqCst), 1);
+    assert!(tts.take_open_wait().is_none());
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
 async fn tts_other_codes_not_retried() {
     let state = MockSpeechState::default();
     state.tts_invalid_argument.store(true, Ordering::SeqCst);

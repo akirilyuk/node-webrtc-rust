@@ -4049,6 +4049,49 @@ async fn policy_change_mid_utterance_applies_from_next_onset() {
     rig.agent.stop().await.unwrap();
 }
 
+/// A partial that is applied after VAD SpeechEnd, while the STT gate hold runs, does not lose the
+/// end-of-turn timer: once the hold has expired the final comes after
+/// `utterance_finalize_timeout_ms`, with no further inbound frame and while the agent still speaks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_during_gate_hold_keeps_the_end_of_turn_timer() {
+    let mut cfg = agent_config(gate_cfg(SpeakerMismatchAction::Flag));
+    cfg.vad.stt_gate_hold_ms = 200;
+    cfg.vad.utterance_finalize_timeout_ms = 300;
+    let mut rig = rig_with(cfg).await;
+    rig.enroll().await;
+    // Another voice: its barge-in is dropped, so the playback goes on.
+    *rig.default.lock().unwrap() = Behavior::Vector(OTHER.to_vec());
+    rig.start_speaking_for(800).await;
+    let base = rig.log.len();
+    rig.script.lock().unwrap().final_on_finalize = Some("late words".into());
+    // Two silent frames end the speech (VAD min silence 40 ms) and start the 200 ms hold. The hold
+    // runs on fed audio only, so it stays open until more frames are fed.
+    rig.feed(&loud_stereo_frame(), 15).await;
+    rig.feed(&silent_stereo_frame(), 2).await;
+    {
+        let mut script = rig.script.lock().unwrap();
+        script.partial_next = Some("late".into());
+        script.partial_after_audio = true;
+    }
+    rig.feed(&silent_stereo_frame(), 1).await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechPartial).await;
+    // Barrier: the partial is fully applied before the hold goes on.
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    // The other 180 ms of the hold, then no more audio.
+    rig.feed(&silent_stereo_frame(), 9).await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechFinal).await;
+    assert_eq!(finals_with(&rig, base, "late words"), 1);
+    assert_eq!(
+        rig.log[base..]
+            .iter()
+            .filter(|e| e.kind == SpeechEventKind::AgentSpeakingEnd)
+            .count(),
+        0,
+        "the final did not wait for the playback end"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
 /// Speech that a real vendor transcribes: feeds `loud` frames one at a time and, once this
 /// utterance's STT stream is open (`stt_stream_start` logged after `base`), scripts one partial
 /// for it, then waits until the fake handed it out (no sleeps).

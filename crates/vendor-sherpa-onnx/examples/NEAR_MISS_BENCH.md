@@ -536,3 +536,7 @@ A low-score carried upgrade labels the whole utterance `caller` from a carried w
 2. Early confirms rise by at most 1 over a run's bystander-to-caller sets: +0.
 3. Caller words lost do not rise on any set: +0 on all twelve.
 4. Caller-only false splits rise by at most 1: +0.
+
+### Note on the test gate
+
+The full local test gate failed once on this change, in a speaker gate test that waits for a final. The cause was not the carry-over. When the first STT partial arrived during the gate hold after the caller stopped speaking, the end-of-turn timer was never started and the final came late. The main branch had the same flaw. It is fixed in the same pull request.

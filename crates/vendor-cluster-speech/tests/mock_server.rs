@@ -78,6 +78,11 @@ pub struct MockSpeechState {
     pub tts_unavailable_for_ms: Arc<AtomicUsize>,
     /// While `true`, `synthesize` always answers `UNAVAILABLE`.
     pub tts_unavailable_always: Arc<AtomicBool>,
+    /// `synthesize` answers `PERMISSION_DENIED` `Access denied` (as a service mesh proxy does while
+    /// a pool has no live backend) for this many ms after the first call, then serves.
+    pub tts_envoy_denied_for_ms: Arc<AtomicUsize>,
+    /// While `true`, `synthesize` always answers `PERMISSION_DENIED` with another message.
+    pub tts_permission_denied: Arc<AtomicBool>,
     /// While `true`, `synthesize` always answers `INVALID_ARGUMENT`.
     pub tts_invalid_argument: Arc<AtomicBool>,
     /// First `synthesize` call time (starts the `tts_unavailable_for_ms` window).
@@ -311,12 +316,21 @@ impl Speech for MockSpeech {
             self.state.tts_refused_calls.fetch_add(1, Ordering::SeqCst);
             return Err(Status::invalid_argument("mock: bad synth request"));
         }
+        if self.state.tts_permission_denied.load(Ordering::SeqCst) {
+            self.state.tts_refused_calls.fetch_add(1, Ordering::SeqCst);
+            return Err(Status::permission_denied("caller not allowed"));
+        }
         let first_call_at = *self
             .state
             .tts_first_call_at
             .lock()
             .unwrap()
             .get_or_insert_with(std::time::Instant::now);
+        let denied_ms = self.state.tts_envoy_denied_for_ms.load(Ordering::SeqCst) as u128;
+        if first_call_at.elapsed().as_millis() < denied_ms {
+            self.state.tts_refused_calls.fetch_add(1, Ordering::SeqCst);
+            return Err(Status::permission_denied("Access denied\r\n"));
+        }
         let window_ms = self.state.tts_unavailable_for_ms.load(Ordering::SeqCst) as u128;
         if self.state.tts_unavailable_always.load(Ordering::SeqCst)
             || first_call_at.elapsed().as_millis() < window_ms

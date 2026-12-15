@@ -103,6 +103,34 @@ async fn dropping_the_conn_ends_a_stalled_write() {
 }
 
 #[tokio::test]
+async fn closing_the_conn_ends_a_stalled_write() {
+    let (a, mut b) = tokio::io::duplex(16);
+    let conn = conn_over(a, Duration::from_secs(10));
+    let frame = channel_data(200, 0xaa);
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), conn.send(&frame)).await;
+    assert!(cancelled.is_err(), "the write cannot finish unread");
+
+    tokio::time::timeout(Duration::from_secs(5), conn.close())
+        .await
+        .expect("close does not wait for the stalled write")
+        .expect("the stream is shut down");
+    let late = tokio::time::timeout(Duration::from_secs(1), conn.send(&frame))
+        .await
+        .expect("a write after close returns at once");
+    assert!(late.is_err(), "a write after close is refused");
+
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), b.read_to_end(&mut rest))
+        .await
+        .expect("the stream ends once the conn is closed")
+        .expect("reading to the end");
+    assert!(
+        rest.len() < frame.len(),
+        "only part of the frame was written"
+    );
+}
+
+#[tokio::test]
 async fn turn_servers_over_tcp_are_reached_through_whole_writes() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();

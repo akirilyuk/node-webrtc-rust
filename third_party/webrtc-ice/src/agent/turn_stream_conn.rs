@@ -62,18 +62,27 @@ impl WholeWriteConn {
                 .map_err(|_| util::Error::Other("TURN stream is closed".into()))?;
             let data = buf.to_vec();
             let inner = Arc::clone(&self.inner);
-            let task = tokio::spawn(async move {
-                let result = match target {
-                    Some(target) => inner.send_to(&data, target).await,
-                    None => inner.send(&data).await,
-                };
-                drop(permit);
-                result
-            });
-            *self
-                .in_flight
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(task.abort_handle());
+            // Spawned and stored under one lock: a write that ends at once lets the next one start, and storing this
+            // handle after that one's would leave the next write without an end.
+            let task = {
+                let mut in_flight = self
+                    .in_flight
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if self.permit.is_closed() {
+                    return Err(util::Error::Other("TURN stream is closed".into()));
+                }
+                let task = tokio::spawn(async move {
+                    let result = match target {
+                        Some(target) => inner.send_to(&data, target).await,
+                        None => inner.send(&data).await,
+                    };
+                    drop(permit);
+                    result
+                });
+                *in_flight = Some(task.abort_handle());
+                task
+            };
             match task.await {
                 Ok(result) => result,
                 Err(err) => Err(util::Error::Other(format!(
@@ -127,10 +136,17 @@ impl Conn for WholeWriteConn {
         self.inner.remote_addr()
     }
 
-    /// The stream is over, so a write in flight no longer needs to finish its frame.
+    /// The stream is over, so a write in flight no longer needs to finish its frame, and no write starts after this.
     async fn close(&self) -> util::Result<()> {
+        self.permit.close();
         self.abort_in_flight();
-        self.inner.close().await
+        match tokio::time::timeout(self.bound, self.inner.close()).await {
+            Ok(result) => result,
+            Err(_) => Err(util::Error::Other(format!(
+                "TURN stream close stalled for {:?}",
+                self.bound
+            ))),
+        }
     }
 
     fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {

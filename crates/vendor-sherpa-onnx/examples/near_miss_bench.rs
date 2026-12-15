@@ -2214,6 +2214,9 @@ mod straddle {
         set: String,
         eligible: usize,
         hits: [usize; O2C_MODES.len()],
+        /// Scans / scans stopped on the budget, per mode.
+        scans: [usize; O2C_MODES.len()],
+        stops: [usize; O2C_MODES.len()],
         /// End pending -> `caller`: mode 3, mode 4.
         end_caller: [usize; 2],
         /// Mode 4 confirms on a carried window under 0.20 with no earlier window under 0.20.
@@ -2243,12 +2246,16 @@ mod straddle {
             |from: usize| recognize_words(slice(samples, from, ue)).map_or(0, |(w, _)| w.len());
         let mut cache = SubCache::default();
         let mut hit = [0usize; O2C_MODES.len()];
+        let mut scans = [0usize; O2C_MODES.len()];
+        let mut stops = [0usize; O2C_MODES.len()];
         let (mut end_caller, mut cw, mut low) = ([0usize; 2], [0usize; 3], 0);
         let mut m34: Vec<ModeRec> = Vec::new();
         for (m, h) in hit.iter_mut().enumerate() {
             let (o, st, end) =
                 product_o2c(samples, utt, embedder, reference, threshold, m, &mut cache);
             *h = usize::from(o.is_some());
+            scans[m] = st.scans;
+            stops[m] = st.stops;
             if m >= 3 {
                 m34.push(ModeRec {
                     k: o.as_ref().map(|c| c.0),
@@ -2301,6 +2308,12 @@ mod straddle {
         for (acc, h) in e.hits.iter_mut().zip(hit) {
             *acc += h;
         }
+        for (acc, v) in e.scans.iter_mut().zip(scans) {
+            *acc += v;
+        }
+        for (acc, v) in e.stops.iter_mut().zip(stops) {
+            *acc += v;
+        }
         for (acc, v) in e.end_caller.iter_mut().zip(end_caller) {
             *acc += v;
         }
@@ -2351,7 +2364,7 @@ mod straddle {
     fn veto_table(recs: &[EvRec], sets: &[(String, bool)]) -> String {
         let bb = |u: &[f32]| u.iter().any(|x| *x < 0.20);
         let mut md = String::from(
-            "## Scan-miss veto for other -> caller (chunk 7f, decision gg)\n\nShipped split rule (decision bb). Per set and mode: lost caller words above the floor (measure A: split loss + no-confirm loss) / leaked bystander words; confirms at today's window / at a later window (delayed by 1 / by 2+) / earlier than today's window / newly confirmed (today none; mode 4 only) with their leaked words / no longer confirmed; rule outcome changed (split -> upgrade / upgrade -> split); caller-only false splits; confirms more than 1500 ms before the caller onset (bystander-only window, the n02 shape); scans / sub-window embeds / total ms / longest scan ms.\n\n| set | mode | lost (A) | leaked | same window | delayed 1 / 2+ | earlier than today | newly confirmed (today none) / their leaked words | no confirm | split->upgrade / upgrade->split | caller-only false splits | early confirms | end of speech with the veto pending -> whole utterance `caller` (late barge) | low-score carried upgrades (whole utterance, window k < 0.20, no earlier window < 0.20) | scans / embeds / ms / max ms |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+            "## Scan-miss veto for other -> caller (chunk 7f, decision gg)\n\nShipped split rule (decision bb). Per set and mode: lost caller words above the floor (measure A: split loss + no-confirm loss) / leaked bystander words; confirms at today's window / at a later window (delayed by 1 / by 2+) / earlier than today's window / newly confirmed (today none; mode 4 only) with their leaked words / no longer confirmed; rule outcome changed (split -> upgrade / upgrade -> split); caller-only false splits; confirms more than 1500 ms before the caller onset (bystander-only window, the n02 shape); scans / scans stopped on the budget / sub-window embeds / total ms / longest scan ms.\n\n| set | mode | lost (A) | leaked | same window | delayed 1 / 2+ | earlier than today | newly confirmed (today none) / their leaked words | no confirm | split->upgrade / upgrade->split | caller-only false splits | early confirms | end of speech with the veto pending -> whole utterance `caller` (late barge) | low-score carried upgrades (whole utterance, window k < 0.20, no earlier window < 0.20) | scans / budget stops / embeds / ms / max ms |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
         );
         for (set, co) in sets {
             let rs: Vec<&EvRec> = recs.iter().filter(|r| r.set == *set).collect();
@@ -2360,7 +2373,7 @@ mod straddle {
                 let (mut earlier, mut newc, mut new_leak) = (0, 0, 0);
                 let (mut s2u, mut u2s, mut cofs, mut early, mut endc, mut lowc) =
                     (0, 0, 0, 0, 0, 0);
-                let (mut scans, mut embeds, mut ms, mut max_ms) = (0, 0, 0.0, 0f64);
+                let (mut scans, mut stops, mut embeds, mut ms, mut max_ms) = (0, 0, 0, 0.0, 0f64);
                 for r in &rs {
                     let (t, x) = (&r.modes[0], &r.modes[m]);
                     lost += x.nosplit_lost;
@@ -2401,12 +2414,13 @@ mod straddle {
                         }
                     }
                     scans += x.st.scans;
+                    stops += x.st.stops;
                     embeds += x.st.embeds;
                     ms += x.st.ms;
                     max_ms = max_ms.max(x.st.max_ms);
                 }
                 md.push_str(&format!(
-                    "| {set} | {name} | {lost} | {leak} | {same} | {d1} / {d2} | {earlier} | {newc} / {new_leak} | {gone} | {s2u} / {u2s} | {} | {early} | {endc} | {lowc} | {scans} / {embeds} / {ms:.0} / {max_ms:.0} |\n",
+                    "| {set} | {name} | {lost} | {leak} | {same} | {d1} / {d2} | {earlier} | {newc} / {new_leak} | {gone} | {s2u} / {u2s} | {} | {early} | {endc} | {lowc} | {scans} / {stops} / {embeds} / {ms:.0} / {max_ms:.0} |\n",
                     if *co { cofs.to_string() } else { "-".into() }
                 ));
             }
@@ -2417,10 +2431,10 @@ mod straddle {
             for n in O2C_MODES {
                 md.push_str(&format!(" {n} |"));
             }
-            md.push_str(" end pending -> caller, hh / carry-over | low-score carried upgrades | bystander words labelled caller, today / hh / carry-over |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
+            md.push_str(" end pending -> caller, hh / carry-over | low-score carried upgrades | bystander words labelled caller, today / hh / carry-over | scans (budget stops), hh / carry-over |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
             for e in far.iter() {
                 md.push_str(&format!(
-                    "| {} | {} | {} | {} | {} | {} | {} | {} / {} | {} | {} / {} / {} |\n",
+                    "| {} | {} | {} | {} | {} | {} | {} | {} / {} | {} | {} / {} / {} | {} ({}) / {} ({}) |\n",
                     e.set,
                     e.eligible,
                     e.hits[0],
@@ -2433,7 +2447,11 @@ mod straddle {
                     e.low_carried,
                     e.caller_words[0],
                     e.caller_words[1],
-                    e.caller_words[2]
+                    e.caller_words[2],
+                    e.scans[3],
+                    e.stops[3],
+                    e.scans[4],
+                    e.stops[4]
                 ));
             }
         }
@@ -2493,6 +2511,8 @@ mod straddle {
     #[derive(Default, Clone, Copy)]
     struct ScanStat {
         scans: usize,
+        /// Scans cut off by the window's verify budget (host load shows here).
+        stops: usize,
         embeds: usize,
         ms: f64,
         max_ms: f64,
@@ -2588,6 +2608,7 @@ mod straddle {
                 }
             }
             st.scans += 1;
+            st.stops += usize::from(stopped);
             st.embeds += n;
             st.ms += spent;
             st.max_ms = st.max_ms.max(spent);

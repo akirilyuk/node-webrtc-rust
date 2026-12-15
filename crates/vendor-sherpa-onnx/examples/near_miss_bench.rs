@@ -50,6 +50,11 @@
 //!   other watch is simulated on the product's U2 window grid from its caller floor, rules today /
 //!   jj / option 2; optional `--takeover-db <dB>` appends a bystander takeover after the caller.
 //!   Table: caller words cut out of U2, bystander-2 words left, takeovers split later or not split.
+//! - **Near-miss carry-over** (rule under test, not shipped yet): the `other -> caller` veto table's
+//!   mode 4, "hh + near-miss carry-over", is the deferred veto (hh) plus the window after an
+//!   in-band window whose scan completed without a `caller` sub-window being scanned whatever it
+//!   scored. The table's modes are today, veto, narrow veto, deferred veto (hh) and that one.
+//!   `NM_O2C_TSV=<path>` writes one line per utterance where modes 3 and 4 differ.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -2205,10 +2210,17 @@ mod straddle {
     struct FarO2c {
         set: String,
         eligible: usize,
-        hits: [usize; 4],
-        end_caller: usize,
-        caller_words: [usize; 2],
+        hits: [usize; O2C_MODES.len()],
+        /// End pending -> `caller`: mode 3, mode 4.
+        end_caller: [usize; 2],
+        /// Mode 4 confirms on a carried window under 0.20 with no earlier window under 0.20.
+        low_carried: usize,
+        /// Bystander words labelled `caller`: mode 0, mode 3, mode 4.
+        caller_words: [usize; 3],
     }
+
+    /// Mode 3 and 4 lines of `NM_O2C_TSV` that come from [`far_o2c`] (written by [`veto_table`]).
+    static O2C_FAR_LINES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
     static FAR_O2C: std::sync::Mutex<Vec<FarO2c>> = std::sync::Mutex::new(Vec::new());
 
@@ -2227,19 +2239,37 @@ mod straddle {
         let words =
             |from: usize| recognize_words(slice(samples, from, ue)).map_or(0, |(w, _)| w.len());
         let mut cache = SubCache::default();
-        let mut hit = [0usize; 4];
-        let (mut end_caller, mut cw) = (0, [0usize; 2]);
+        let mut hit = [0usize; O2C_MODES.len()];
+        let (mut end_caller, mut cw, mut low) = ([0usize; 2], [0usize; 3], 0);
+        let mut m34: Vec<ModeRec> = Vec::new();
         for (m, h) in hit.iter_mut().enumerate() {
-            let (o, _, end) =
+            let (o, st, end) =
                 product_o2c(samples, utt, embedder, reference, threshold, m, &mut cache);
             *h = usize::from(o.is_some());
+            if m >= 3 {
+                m34.push(ModeRec {
+                    k: o.as_ref().map(|c| c.0),
+                    split: None,
+                    u1: o.as_ref().map(|c| c.2.clone()).unwrap_or_default(),
+                    nosplit_lost: 0,
+                    early: false,
+                    st,
+                    end_caller: end,
+                });
+            }
+            if m == 4 && o.as_ref().is_some_and(|c| st.low_carried_upgrade(&c.2)) {
+                low = 1;
+            }
             let cut = o.map(|(_, c, _, _)| c).or(end.then_some(u));
-            if m == 3 {
-                end_caller = usize::from(end);
+            match m {
+                3 => end_caller[0] = usize::from(end),
+                4 => end_caller[1] = usize::from(end),
+                _ => {}
             }
             let slot = match m {
                 0 => Some(0),
                 3 => Some(1),
+                4 => Some(2),
                 _ => None,
             };
             if let (Some(c), Some(i)) = (cut, slot) {
@@ -2247,6 +2277,11 @@ mod straddle {
             }
         }
         let set = format!("LS bystander-only {set}");
+        if let [m3, m4] = &m34[..] {
+            if let Some(line) = o2c_line(&set, false, m3, m4) {
+                O2C_FAR_LINES.lock().unwrap().push(line);
+            }
+        }
         let mut far = FAR_O2C.lock().unwrap();
         let i = match far.iter().position(|e| e.set == set) {
             Some(i) => i,
@@ -2263,9 +2298,46 @@ mod straddle {
         for (acc, h) in e.hits.iter_mut().zip(hit) {
             *acc += h;
         }
-        e.end_caller += end_caller;
-        e.caller_words[0] += cw[0];
-        e.caller_words[1] += cw[1];
+        for (acc, v) in e.end_caller.iter_mut().zip(end_caller) {
+            *acc += v;
+        }
+        e.low_carried += low;
+        for (acc, v) in e.caller_words.iter_mut().zip(cw) {
+            *acc += v;
+        }
+    }
+
+    /// One `NM_O2C_TSV` line when modes 3 and 4 differ in confirm window, split or end state.
+    fn o2c_line(set: &str, caller_only: bool, m3: &ModeRec, m4: &ModeRec) -> Option<String> {
+        if m3.k == m4.k && m3.split == m4.split && m3.end_caller == m4.end_caller {
+            return None;
+        }
+        let sc = |u: &[f32]| {
+            u.iter()
+                .map(|x| format!("{x:.3}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let sp = |s: Option<(usize, usize)>| s.map_or("-".to_string(), |(l, k)| format!("{l}/{k}"));
+        let k = |m: &ModeRec| m.k.map_or("-".to_string(), |k| k.to_string());
+        let (score, carried) = match m4.k {
+            Some(_) => (format!("{:.3}", m4.st.confirm_score), m4.st.confirm_carried),
+            None => ("-".to_string(), false),
+        };
+        Some(format!(
+            "{set}\t{caller_only}\t[{}]\t[{}]\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{score}\t{carried}\n",
+            sc(&m3.u1),
+            sc(&m4.u1),
+            k(m3),
+            sp(m3.split),
+            m3.nosplit_lost,
+            m3.end_caller,
+            k(m4),
+            sp(m4.split),
+            m4.nosplit_lost,
+            m4.end_caller,
+            m4.early,
+        ))
     }
 
     /// 7f table (decision gg): today vs the veto modes under the shipped split rule (decision bb,
@@ -2276,13 +2348,14 @@ mod straddle {
     fn veto_table(recs: &[EvRec], sets: &[(String, bool)]) -> String {
         let bb = |u: &[f32]| u.iter().any(|x| *x < 0.20);
         let mut md = String::from(
-            "## Scan-miss veto for other -> caller (chunk 7f, decision gg)\n\nShipped split rule (decision bb). Per set and mode: lost caller words above the floor (measure A: split loss + no-confirm loss) / leaked bystander words; confirms at today's window / at a later window (delayed by 1 / by 2+) / no longer confirmed; rule outcome changed (split -> upgrade / upgrade -> split); caller-only false splits; confirms more than 1500 ms before the caller onset (bystander-only window, the n02 shape); scans / sub-window embeds / total ms / longest scan ms.\n\n| set | mode | lost (A) | leaked | same window | delayed 1 / 2+ | no confirm | split->upgrade / upgrade->split | caller-only false splits | early confirms | end of speech with the veto pending -> whole utterance `caller` (late barge) | scans / embeds / ms / max ms |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+            "## Scan-miss veto for other -> caller (chunk 7f, decision gg)\n\nShipped split rule (decision bb). Per set and mode: lost caller words above the floor (measure A: split loss + no-confirm loss) / leaked bystander words; confirms at today's window / at a later window (delayed by 1 / by 2+) / no longer confirmed; rule outcome changed (split -> upgrade / upgrade -> split); caller-only false splits; confirms more than 1500 ms before the caller onset (bystander-only window, the n02 shape); scans / sub-window embeds / total ms / longest scan ms.\n\n| set | mode | lost (A) | leaked | same window | delayed 1 / 2+ | no confirm | split->upgrade / upgrade->split | caller-only false splits | early confirms | end of speech with the veto pending -> whole utterance `caller` (late barge) | low-score carried upgrades (whole utterance, window k < 0.20, no earlier window < 0.20) | scans / embeds / ms / max ms |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
         );
         for (set, co) in sets {
             let rs: Vec<&EvRec> = recs.iter().filter(|r| r.set == *set).collect();
             for (m, name) in O2C_MODES.iter().enumerate() {
                 let (mut lost, mut leak, mut same, mut d1, mut d2, mut gone) = (0, 0, 0, 0, 0, 0);
-                let (mut s2u, mut u2s, mut cofs, mut early, mut endc) = (0, 0, 0, 0, 0);
+                let (mut s2u, mut u2s, mut cofs, mut early, mut endc, mut lowc) =
+                    (0, 0, 0, 0, 0, 0);
                 let (mut scans, mut embeds, mut ms, mut max_ms) = (0, 0, 0.0, 0f64);
                 for r in &rs {
                     let (t, x) = (&r.modes[0], &r.modes[m]);
@@ -2301,6 +2374,7 @@ mod straddle {
                         }
                         early += usize::from(x.early);
                     }
+                    lowc += usize::from(x.k.is_some() && x.st.low_carried_upgrade(&x.u1));
                     match (t.k, x.k) {
                         (Some(a), Some(b)) if a == b => same += 1,
                         (Some(a), Some(b)) if b == a + 1 => d1 += 1,
@@ -2321,31 +2395,54 @@ mod straddle {
                     max_ms = max_ms.max(x.st.max_ms);
                 }
                 md.push_str(&format!(
-                    "| {set} | {name} | {lost} | {leak} | {same} | {d1} / {d2} | {gone} | {s2u} / {u2s} | {} | {early} | {endc} | {scans} / {embeds} / {ms:.0} / {max_ms:.0} |\n",
+                    "| {set} | {name} | {lost} | {leak} | {same} | {d1} / {d2} | {gone} | {s2u} / {u2s} | {} | {early} | {endc} | {lowc} | {scans} / {embeds} / {ms:.0} / {max_ms:.0} |\n",
                     if *co { cofs.to_string() } else { "-".into() }
                 ));
             }
         }
         let far = FAR_O2C.lock().unwrap();
         if !far.is_empty() {
-            md.push_str("\n### Bystander-only false splits (LibriSpeech bystander-only utterances, window 1 `other`, 2+ windows)\n\nConfirms per mode; deferred veto: utterances that end with the veto pending (whole utterance `caller`); bystander words labelled `caller` (today: after the split cut; deferred veto: after its cut, or the whole utterance when it ends pending).\n\n| set | eligible |");
+            md.push_str("\n### Bystander-only false splits (LibriSpeech bystander-only utterances, window 1 `other`, 2+ windows)\n\nConfirms per mode; deferred veto: utterances that end with the veto pending (whole utterance `caller`); bystander words labelled `caller` (today: after the split cut; hh / carry-over: after its cut, or the whole utterance when it ends pending); low-score carried upgrades (carry-over confirms on a carried window under 0.20 with no earlier window under 0.20, whole-utterance confirms).\n\n| set | eligible |");
             for n in O2C_MODES {
                 md.push_str(&format!(" {n} |"));
             }
-            md.push_str(" deferred: end pending -> caller | bystander words labelled caller, today / deferred |\n| --- | --- | --- | --- | --- | --- | --- | --- |\n");
+            md.push_str(" end pending -> caller, hh / carry-over | low-score carried upgrades | bystander words labelled caller, today / hh / carry-over |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n");
             for e in far.iter() {
                 md.push_str(&format!(
-                    "| {} | {} | {} | {} | {} | {} | {} | {} / {} |\n",
+                    "| {} | {} | {} | {} | {} | {} | {} | {} / {} | {} | {} / {} / {} |\n",
                     e.set,
                     e.eligible,
                     e.hits[0],
                     e.hits[1],
                     e.hits[2],
                     e.hits[3],
-                    e.end_caller,
+                    e.hits[4],
+                    e.end_caller[0],
+                    e.end_caller[1],
+                    e.low_carried,
                     e.caller_words[0],
-                    e.caller_words[1]
+                    e.caller_words[1],
+                    e.caller_words[2]
                 ));
+            }
+        }
+        if let Some(path) = std::env::var_os("NM_O2C_TSV") {
+            let mut tsv = String::from(
+                "set\tcaller_only\tu1_m3\tu1_m4\tm3_k\tm3_split\tm3_nosplit_lost\tm3_end_caller\tm4_k\tm4_split\tm4_nosplit_lost\tm4_end_caller\tearly\tm4_k_score\tm4_k_carried\n",
+            );
+            for r in recs {
+                if let Some(l) = o2c_line(&r.set, r.caller_only, &r.modes[3], &r.modes[4]) {
+                    tsv.push_str(&l);
+                }
+            }
+            for l in O2C_FAR_LINES.lock().unwrap().iter() {
+                tsv.push_str(l);
+            }
+            if let Err(e) = fs::write(&path, tsv) {
+                eprintln!(
+                    "cannot write NM_O2C_TSV {}: {e}",
+                    Path::new(&path).display()
+                );
             }
         }
         md.push('\n');
@@ -2364,22 +2461,41 @@ mod straddle {
     /// whose scan finds none (completed or stopped on the budget) cuts at the remembered
     /// window's fallback; the utterance ending with the veto pending falls back to `caller` whole
     /// (the split is skipped as `not_speaking`; the barge is released at the end of speech).
-    pub(super) const O2C_MODES: [&str; 4] = [
+    /// 4 near-miss carry-over: mode 3, plus the window right after an in-band window whose scan
+    /// completed (no budget stop) without a `caller` sub-window is scanned too, whatever it
+    /// scored below the threshold; the carry lasts one window and does not chain (the gate's
+    /// `near_miss_carry`).
+    pub(super) const O2C_MODES: [&str; 5] = [
         "today",
         "veto",
         "narrow veto (< thr + 0.05)",
         "deferred veto (hh)",
+        "hh + near-miss carry-over",
     ];
     const NARROW_VETO_MARGIN: f32 = 0.05;
 
     /// Split-scan cost of one utterance under one mode: scans run, sub-window embeds the product
     /// would run (budget-bounded), their total ms and the longest scan's ms.
+    ///
+    /// `confirm_carried` / `confirm_score`: the confirming window was a carried one (mode 4 only)
+    /// and its own score.
     #[derive(Default, Clone, Copy)]
     struct ScanStat {
         scans: usize,
         embeds: usize,
         ms: f64,
         max_ms: f64,
+        confirm_carried: bool,
+        confirm_score: f32,
+    }
+
+    impl ScanStat {
+        /// 5b: a carried confirm that scored under 0.20 with no window before it under 0.20. The
+        /// gate upgrades the whole utterance to `caller` there (decision 2026-12-15), so it is a
+        /// whole-utterance confirm, not a split.
+        fn low_carried_upgrade(&self, u1: &[f32]) -> bool {
+            self.confirm_carried && self.confirm_score < 0.20 && !u1.iter().any(|x| *x < 0.20)
+        }
     }
 
     /// One mode's outcome for one utterance (7f): the confirming window `k`, the split's (lost,
@@ -2424,10 +2540,15 @@ mod straddle {
         }
         let u1 = |k: usize| utt.wins[..k].iter().map(|w| w.1).collect::<Vec<f32>>();
         let mut pending: Option<(usize, usize)> = None;
+        // Mode 4: the previous window was in band and its scan completed without a hit.
+        let mut carry = false;
         for k in 1..utt.wins.len() {
             let (start, s, ms) = utt.wins[k];
             let lo = utt.wins[k - 1].0;
-            let near = (P_NM_LO..threshold).contains(&s);
+            let in_band = (P_NM_LO..threshold).contains(&s);
+            let carried = mode == 4 && carry && !in_band && s < threshold;
+            let near = in_band || carried;
+            carry = false;
             if s < threshold && !near {
                 continue;
             }
@@ -2460,6 +2581,7 @@ mod straddle {
             st.ms += spent;
             st.max_ms = st.max_ms.max(spent);
             if near && first.is_none() {
+                carry = in_band && !stopped;
                 continue;
             }
             let veto = match mode {
@@ -2470,7 +2592,7 @@ mod straddle {
             if veto && first.is_none() && !stopped {
                 continue;
             }
-            if mode == 3 && first.is_none() {
+            if mode >= 3 && first.is_none() {
                 match pending {
                     Some((pk, plo)) => return (Some((pk, plo, u1(pk), None)), st, false),
                     None if !stopped => {
@@ -2481,6 +2603,8 @@ mod straddle {
                 }
             }
             let cut = first.map_or(lo, |p| p.saturating_sub(P_BACK).max(lo));
+            st.confirm_carried = carried;
+            st.confirm_score = s;
             return (Some((k, cut, u1(k), first)), st, false);
         }
         (None, st, pending.is_some())

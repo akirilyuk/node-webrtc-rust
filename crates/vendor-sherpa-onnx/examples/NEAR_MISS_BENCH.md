@@ -539,4 +539,4 @@ A low-score carried upgrade labels the whole utterance `caller` from a carried w
 
 ### Note on the test gate
 
-The full local test gate failed once on this change, in a speaker gate test that waits for a final. The cause was not the carry-over. When the first STT partial arrived during the gate hold after the caller stopped speaking, the end-of-turn timer was never started and the final came late. The main branch had the same flaw. It is fixed in the same pull request.
+The full local test gate failed once on this change, in a speaker gate test that waits for a final. The carry-over does not run on that path. The main branch has a flaw that gives the same failure: when the first STT partial arrived during the gate hold after the caller stopped speaking, the end-of-turn timer was never started, so the final had to wait for more audio or the end of playback. With that order forced, the test failed 30 of 30 times on main. That the failed gate run hit the same order is inferred from its event log, not proven. The flaw is fixed in the same pull request.

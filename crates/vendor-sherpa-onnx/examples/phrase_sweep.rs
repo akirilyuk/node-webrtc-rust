@@ -45,9 +45,9 @@
 //! `--phone` sends each synthesis (with its lead and tail silence) through the phone path before
 //! the recognizer: nwr's G.711 mu-law encoder, then the exact 8 kHz samples a phone UA decodes,
 //! then the server STT input conversion (`MonoToStereo48k` and `stereo_48k_to_mono_16k`, the steps
-//! of `transcribePcm`). The `telephony-smoke` suite in the e2e repo judges the agent's reply over
-//! this path, so a phrase it judges is qualified with `--phone`. Not combinable with `--babble`.
-//! The output carries `"path":"pcmu-8k"` (`"wideband"` without the flag).
+//! of `transcribePcm`). A test that judges an agent's reply as a phone caller hears it takes this
+//! path, so its phrase is qualified with `--phone`. Not combinable with `--babble`. The output
+//! carries `"path":"pcmu-8k"` (`"wideband"` without the flag).
 //!
 //! `--record <table.json>` takes the keyword flags from the phrase's entry in the qualification
 //! table (`stt-phrase-qualification.json`): `criterion.keywords` for a clean sweep,

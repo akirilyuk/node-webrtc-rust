@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest'
 
 import { RTCPeerConnection, type RTCSessionDescription } from '../src'
-import { waitForConnection, waitForMessage, waitForOpen } from './helpers'
+import { describeIceState, waitForConnection, waitForMessage, waitForOpen } from './helpers'
 import {
   startTcpDelayProxy,
   startUdpDelayProxy,
@@ -23,13 +23,44 @@ const turnConfig = {
   iceTransportPolicy: 'relay' as const,
 }
 
-/** Host and port of the TURN server behind the delay proxies (the same one `turnHost` names). */
+/**
+ * Host and port of the TURN server behind the delay proxies (the same one `turnHost` names).
+ * Only `turn:host[:port][?query]` is supported; anything else throws instead of silently
+ * pointing the proxy at the default server.
+ */
 function upstreamOf(url: string): { upstreamHost: string; upstreamPort: number } {
-  const match = /^turns?:([^:?/]+):(\d+)/.exec(url)
-  const host = match?.[1] ?? '127.0.0.1'
+  const match = /^turn:([^:?/[\]]+)(?::(\d+))?(?:\?.*)?$/.exec(url)
+  if (!match) throw new Error(`TURN_URL not supported by the delay proxy: ${url}`)
+  const host = match[1]
   return {
     upstreamHost: host === 'localhost' ? '127.0.0.1' : host,
-    upstreamPort: Number(match?.[2] ?? 3478),
+    upstreamPort: Number(match[2] ?? 3478),
+  }
+}
+
+/**
+ * Rejects with `describeState()` text when `work` has not settled after `ms`. Vitest fails a
+ * test at its timeout but does not stop its body, so a test that must clean up in `finally`
+ * needs its own deadline shorter than the test timeout.
+ */
+async function withDeadline<T>(
+  work: Promise<T>,
+  ms: number,
+  describeState: () => Promise<string>,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      void describeState().then(
+        (state) => reject(new Error(`no relay connection within ${ms} ms: ${state}`)),
+        reject,
+      )
+    }, ms)
+  })
+  try {
+    return await Promise.race([work, deadline])
+  } finally {
+    clearTimeout(timer)
   }
 }
 
@@ -140,24 +171,50 @@ describe.skipIf(!turnAvailable)('TURN relay through a delaying proxy', () => {
         transport === 'tcp'
           ? `turn:127.0.0.1:${proxy.port}?transport=tcp`
           : `turn:127.0.0.1:${proxy.port}`
-      const pc1 = new RTCPeerConnection(relayConfigFor(url))
-      const pc2 = new RTCPeerConnection(relayConfigFor(url))
+      let pc1: RTCPeerConnection | undefined
+      let pc2: RTCPeerConnection | undefined
 
       try {
-        await exchangeSdp(pc1, pc2)
+        pc1 = new RTCPeerConnection(relayConfigFor(url))
+        pc2 = new RTCPeerConnection(relayConfigFor(url))
+        const [a, b] = [pc1, pc2]
+        await withDeadline(exchangeSdp(a, b), 25_000, async () =>
+          (await Promise.all([describeIceState(a), describeIceState(b)])).join(' | '),
+        )
 
-        for (const pc of [pc1, pc2]) {
+        for (const pc of [a, b]) {
           const local = await selectedLocalCandidate(pc)
           expect(local.candidateType).toBe('relay')
         }
         expect(proxy.bytesToServer()).toBeGreaterThan(0)
         expect(proxy.bytesToClient()).toBeGreaterThan(0)
       } finally {
-        pc1.close()
-        pc2.close()
+        pc1?.close()
+        pc2?.close()
         await proxy.close()
       }
     },
     30_000,
   )
+})
+
+describe('TURN test helpers', () => {
+  test('withDeadline rejects with the state when the work never settles', async () => {
+    await expect(
+      withDeadline(new Promise(() => {}), 20, async () => 'ice=checking'),
+    ).rejects.toThrow(/ice=checking/)
+  })
+
+  test('upstreamOf parses the TURN url', () => {
+    expect(upstreamOf('turn:localhost:3478')).toEqual({
+      upstreamHost: '127.0.0.1',
+      upstreamPort: 3478,
+    })
+    expect(upstreamOf('turn:turn.example.com')).toEqual({
+      upstreamHost: 'turn.example.com',
+      upstreamPort: 3478,
+    })
+    expect(() => upstreamOf('turns:h:5349')).toThrow(/not supported/)
+    expect(() => upstreamOf('turn:[::1]:3478')).toThrow(/not supported/)
+  })
 })

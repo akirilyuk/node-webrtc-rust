@@ -8,6 +8,22 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.30.1] - 2026-12-19
+
+### Fixed
+
+- **speech:** End-of-turn timing changes when the caller speaks over the agent and the first STT partial arrives
+  just after they stopped, while the STT gate hold (`sttGateHoldMs`) is still running. The end-of-turn timer was
+  lost in that case, so the final normally came only after the agent's playback had ended and more inbound audio
+  had arrived. It now comes after `utteranceFinalizeTimeoutMs`, counted from the end of the hold, even while the
+  agent is still speaking. Turns that end while the agent is silent are unchanged.
+- **speech:** With `sttGateHoldMs: 0`, the final of an utterance whose partial arrived before the end of speech no longer waits for the end of the agent's playback. The end-of-turn timer is now armed when speech ends.
+- **speech:** With `splitOnSpeakerChange`, a short caller phrase right after another voice could stay in the
+  other voice's part when it fell across two check windows. When a window scores just under the threshold and the
+  search in it finds no caller audio, the next window is now searched as well, whatever it scored.
+- **ice:** A peer that can only connect through a TURN server more than about 100 ms away (round trip) never connected. A relay that did connect could lose datagrams while its permission, channel or allocation was refreshed, from a round trip of about 50 ms. The agent cancelled each send after 100 ms, and with it the request to the TURN server that the send was waiting for. Relay sends now go through a queue and one worker, so a caller that gives up no longer cancels the request. A datagram that waits longer than 3 s in the queue is dropped.
+- **speech:** `stop()` now discards the utterance that was still open. Before, a voice agent that was stopped and started again finished that old utterance and emitted its final. A final that was already waiting for its speaker verdict, and a language-ID result that was already running, still arrive.
+
 ## [0.30.0] - 2026-12-15
 
 ### Added

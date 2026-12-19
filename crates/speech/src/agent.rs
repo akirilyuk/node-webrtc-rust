@@ -6414,9 +6414,14 @@ impl VoiceAgent {
                     otel::record_gate_hold_start(&ctx, hold_ms);
                     inner.stt_finalize_pending = true;
                     if inner.live_flag(|r| r.partials_emitted && !r.final_emitted) {
-                        inner.defer_utterance_finalize_until_hold = true;
-                        inner.utterance_finalize_deadline_ms = 0;
-                        inner.utterance_finalize_armed_at = None;
+                        if hold_ms > 0 {
+                            inner.defer_utterance_finalize_until_hold = true;
+                            inner.utterance_finalize_deadline_ms = 0;
+                            inner.utterance_finalize_armed_at = None;
+                        } else {
+                            // No hold will expire, so the timer is armed here.
+                            Self::arm_utterance_finalize_timer(&mut inner);
+                        }
                     }
                     voice_debug(format!(
                         "STT gate hold: {} ms after speech end{}",

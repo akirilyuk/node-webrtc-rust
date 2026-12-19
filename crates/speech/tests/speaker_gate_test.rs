@@ -4098,6 +4098,51 @@ async fn partial_during_gate_hold_keeps_the_end_of_turn_timer() {
     rig.agent.stop().await.unwrap();
 }
 
+/// Another voice talks while the agent speaks, so the playback goes on. Its partial is applied
+/// before VAD SpeechEnd; then one silent frame ends the speech (the second one in a row, VAD min
+/// silence 40 ms), `hold_frames` more run the STT gate hold down, and no more audio comes.
+/// The final must arrive after `utterance_finalize_timeout_ms`, before the playback ends.
+async fn partial_before_speech_end_then_audio_stops(hold_ms: u32, hold_frames: usize) {
+    let mut cfg = agent_config(gate_cfg(SpeakerMismatchAction::Flag));
+    cfg.vad.stt_gate_hold_ms = hold_ms;
+    cfg.vad.utterance_finalize_timeout_ms = 300;
+    let mut rig = rig_with(cfg).await;
+    rig.enroll().await;
+    *rig.default.lock().unwrap() = Behavior::Vector(OTHER.to_vec());
+    rig.start_speaking_for(800).await;
+    let base = rig.log.len();
+    rig.script.lock().unwrap().final_on_finalize = Some("early words".into());
+    feed_speech_with_partial(&mut rig, base, 15, "early").await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechPartial).await;
+    // Barrier: the partial is fully applied before the speech ends.
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    rig.feed(&silent_stereo_frame(), 1 + hold_frames).await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechFinal).await;
+    assert_eq!(finals_with(&rig, base, "early words"), 1);
+    assert_eq!(
+        rig.log[base..]
+            .iter()
+            .filter(|e| e.kind == SpeechEventKind::AgentSpeakingEnd)
+            .count(),
+        0,
+        "the final did not wait for the playback end"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
+/// With `stt_gate_hold_ms: 0` no hold expires after SpeechEnd, so SpeechEnd itself has to arm the
+/// end-of-turn timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_gate_hold_arms_the_end_of_turn_timer() {
+    partial_before_speech_end_then_audio_stops(0, 0).await;
+}
+
+/// The same turn with a 200 ms hold: the hold expiry arms the timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate_hold_expiry_arms_the_end_of_turn_timer() {
+    partial_before_speech_end_then_audio_stops(200, 10).await;
+}
+
 /// Speech that a real vendor transcribes: feeds `loud` frames one at a time and, once this
 /// utterance's STT stream is open (`stt_stream_start` logged after `base`), scripts one partial
 /// for it, then waits until the fake handed it out (no sleeps).

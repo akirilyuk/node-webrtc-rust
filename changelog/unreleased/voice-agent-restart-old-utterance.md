@@ -1,3 +1,3 @@
 ### Fixed
 
-- **speech:** A voice agent that was stopped and started again no longer emits events (partial, final, not-found) for the utterance that was open before the stop. A language-ID result that was already running still arrives.
+- **speech:** `stop()` now discards the utterance that was still open. Before, a voice agent that was stopped and started again finished that old utterance and emitted its final. A final that was already waiting for its speaker verdict, and a language-ID result that was already running, still arrive.

@@ -153,6 +153,14 @@ const LONG_STALL_MS = 1_200
 const LONG_STALL_BACKLOG_FRAMES = LONG_STALL_MS / FRAME_MS
 /** Per-source elastic queue capacity in frames (mixer `QUEUE_CAPACITY`, crates/mixer/src/elastic.rs). */
 const SOURCE_QUEUE_CAPACITY = 50
+/**
+ * Furthest a listener may trail and still merge. Beyond it the listener jumps, which skips at
+ * least this many frames (mixer `MAX_CATCHUP_TICKS`, crates/mixer/src/graph.rs).
+ */
+const MAX_CATCHUP_TICKS = 8
+/** Holds of only the listener's pump, each long enough that the listener jumps once. */
+const LISTENER_HOLD_MS = 220
+const LISTENER_HOLD_EVERY_MS = 500
 /** Bound on waiting for the held backlog to reach the source queue. */
 const BACKLOG_ARRIVAL_TIMEOUT_MS = 10_000
 
@@ -439,10 +447,12 @@ function mergedFrames(stats: MixStats | null): number {
  *   frame that vanished silently (before the listener catch-up fix, a 100 ms stall of the
  *   pump left holes of 8 to 9 frames with every counter clean).
  * - duplicates <= concealed: a concealment frame is a faded repeat of the previous frame.
- * - ambiguous <= 5 + concealed + compressed: three marker indices (index 39, 2350 Hz) are
- *   always unrecognisable (also through two Opus hops without any mixer; an ambiguous frame
+ * - ambiguous <= 5 + concealed + compressed + listenerCatchupCompressed + jumps: three marker
+ *   indices (index 39, 2350 Hz) are always unrecognisable (also through two Opus hops without any mixer; an ambiguous frame
  *   stands in for its missing index, see `analyseSequence`), plus one concealment frame at the
  *   stream edges; each concealed frame (faded) and each cross-faded merge is ambiguous too.
+ *   A jump (`listenerSkipped`) splices two distant frames, and the frame at the splice is
+ *   ambiguous. A jump skips at least MAX_CATCHUP_TICKS frames, which bounds the jump count.
  * - reordered 0, decodeErrors 0, pushed == played + compressed + overflowCompressed + depth:
  *   conservation, nothing silently overwritten. `analyseSequence` is given the merge count, so a
  *   long run of merged frames that steps the marker more than half its period ahead is read as
@@ -464,7 +474,11 @@ function expectContinuous({ seq, stats }: { seq: SequenceAnalysis; stats: MixSta
   expect(seq.duplicates, detail).toBeLessThanOrEqual(s.concealed)
   expect(seq.played, detail).toBeGreaterThanOrEqual(145 - 2 * merged)
   expect(seq.ambiguous, detail).toBeLessThanOrEqual(
-    5 + s.concealed + s.compressed + s.listenerCatchupCompressed,
+    5 +
+      s.concealed +
+      s.compressed +
+      s.listenerCatchupCompressed +
+      Math.ceil(s.listenerSkipped / MAX_CATCHUP_TICKS),
   )
   expect(s.decodeErrors, detail).toBe(0)
   // `overflowCompressed` is not asserted to be 0: when the whole test process is starved for
@@ -522,6 +536,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
   async function runCase(
     pattern: SendPattern,
     caseKey: string = pattern,
+    listenerHolds = 0,
   ): Promise<{ seq: SequenceAnalysis; stats: MixStats | null; heldBacklogDepth?: number }> {
     const ids = clientIds(caseKey)
     const [speaker, listener] = await connectAllOrCloseAll(
@@ -593,7 +608,15 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           : undefined
 
       const recorder = startListenerRecorder(listener.agentAudio)
+      const holdTimers: NodeJS.Timeout[] = []
       try {
+        for (let h = 1; h <= listenerHolds; h++) {
+          const at = h * LISTENER_HOLD_EVERY_MS
+          holdTimers.push(
+            setTimeout(() => void mixer!.pauseAllMixPumps(), at),
+            setTimeout(() => mixer!.resumeAllMixPumps(), at + LISTENER_HOLD_MS),
+          )
+        }
         const sending = sendMarkedFrames(speaker.mic, pattern, stallHooks)
         // Surface a rejected write (e.g. an unsupported packet size) instead of timing out.
         const sendFailed = sending.then(() => new Promise<never>(() => undefined))
@@ -608,6 +631,8 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           `${pattern}: end of marked stream`,
         )
       } finally {
+        holdTimers.forEach(clearTimeout)
+        if (listenerHolds > 0) mixer!.resumeAllMixPumps()
         await recorder.stop()
         if (process.env.MIX_FC_DUMP) {
           const counts = new Map<string, number>()
@@ -800,6 +825,21 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       expect(r.stats!.overflowCompressed, detail).toBeGreaterThanOrEqual(1)
       expect(r.stats!.listenerSkipped, detail).toBe(0)
       expectAccounted(r)
+    },
+  )
+
+  it(
+    'a listener whose pump stalls jumps ahead: the frame at each jump is accounted for',
+    { timeout: 90_000 },
+    async () => {
+      // Only the listener's pump is held; the speaker's keeps the media clock running, so the
+      // listener falls too far behind to merge and jumps. CI run 50477357862: 8 frames skipped,
+      // one more ambiguous frame than the bound allowed before it counted jumps.
+      const r = await runCase('paced', 'listener-pump-holds', 5)
+      expect(r.stats!.listenerSkipped, JSON.stringify(r)).toBeGreaterThanOrEqual(
+        5 * MAX_CATCHUP_TICKS,
+      )
+      expectContinuous(r)
     },
   )
 

@@ -452,7 +452,8 @@ function mergedFrames(stats: MixStats | null): number {
  *   stands in for its missing index, see `analyseSequence`), plus one concealment frame at the
  *   stream edges; each concealed frame (faded) and each cross-faded merge is ambiguous too.
  *   A jump (`listenerSkipped`) splices two distant frames, and the frame at the splice is
- *   ambiguous. A jump skips at least MAX_CATCHUP_TICKS frames, which bounds the jump count.
+ *   ambiguous. A jump skips at least MAX_CATCHUP_TICKS frames in the arms a pump normally
+ *   reaches, which bounds the jump count.
  * - reordered 0, decodeErrors 0, pushed == played + compressed + overflowCompressed + depth:
  *   conservation, nothing silently overwritten. `analyseSequence` is given the merge count, so a
  *   long run of merged frames that steps the marker more than half its period ahead is read as
@@ -503,6 +504,37 @@ function expectAccounted({ seq, stats }: { seq: SequenceAnalysis; stats: MixStat
   expect(s.decodeErrors, detail).toBe(0)
   expect(s.pushed, detail).toBe(s.played + s.compressed + s.overflowCompressed + s.depth)
 }
+
+describe('continuity bounds', () => {
+  it('a listener jump allows one more ambiguous frame (CI run 50477357862)', () => {
+    expectContinuous({
+      seq: {
+        played: 100,
+        gaps: 22,
+        duplicates: 0,
+        trailingDuplicates: 0,
+        reordered: 0,
+        ambiguous: 29,
+        silent: 18,
+        interiorSilence: 2,
+        firstIndexAt: 3,
+        span: 149,
+      },
+      stats: {
+        pushed: 151,
+        played: 131,
+        compressed: 20,
+        concealed: 3,
+        overflowCompressed: 0,
+        decodeErrors: 0,
+        listenerCatchupCompressed: 0,
+        listenerSkipped: 8,
+        depth: 0,
+        target: 2,
+      },
+    })
+  })
+})
 
 describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)', () => {
   let server: SignalingServer
@@ -647,6 +679,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       const result = analyseSequence(recorder.detected, {
         mergedFrames: mergedFrames(stats),
         listenerCatchupFrames: stats?.listenerCatchupCompressed ?? 0,
+        listenerSkippedFrames: stats?.listenerSkipped ?? 0,
       })
       // Machine-readable line for aggregating repeated runs.
       if (process.env.MIX_FC_DUMP) {
@@ -762,6 +795,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           const seq = analyseSequence(recorder.detected.slice(from), {
             mergedFrames: mergedFrames(stats),
             listenerCatchupFrames: stats?.listenerCatchupCompressed ?? 0,
+            listenerSkippedFrames: stats?.listenerSkipped ?? 0,
           })
           console.log(
             `MIXSTATS ${JSON.stringify({ pattern: `${caseKey}-burst${burst}`, ...seq, firstFrameMs, stats, resume: burst > 0 ? resume : undefined })}`,
@@ -833,8 +867,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
     { timeout: 90_000 },
     async () => {
       // Only the listener's pump is held; the speaker's keeps the media clock running, so the
-      // listener falls too far behind to merge and jumps. CI run 50477357862: 8 frames skipped,
-      // one more ambiguous frame than the bound allowed before it counted jumps.
+      // listener falls too far behind to merge and jumps.
       const r = await runCase('paced', 'listener-pump-holds', 5)
       expect(r.stats!.listenerSkipped, JSON.stringify(r)).toBeGreaterThanOrEqual(
         5 * MAX_CATCHUP_TICKS,

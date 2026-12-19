@@ -148,6 +148,24 @@ describe('frame-marker helper', () => {
       })
     })
 
+    it('a listener jump over compressed ticks is one forward step', () => {
+      // 12 ticks skipped, each a compressed pair: 24 source frames gone in one step.
+      const idx = [...marks(0, 11), ...marks(35, 11)]
+      expect(analyseSequence(idx, { mergedFrames: 24, listenerSkippedFrames: 12 })).toMatchObject({
+        reordered: 0,
+        gaps: 24,
+        duplicates: 0,
+        span: 45,
+      })
+      expect(analyseSequence(idx, { mergedFrames: 24 }).reordered).toBeGreaterThan(0)
+    })
+
+    it('a replay hidden by a jump budget walks a span longer than the stream', () => {
+      const idx = [...marks(0, 31), ...marks(21, 129)]
+      const r = analyseSequence(idx, { mergedFrames: 40, listenerSkippedFrames: 20 })
+      expect(r.span).toBeGreaterThan(149)
+    })
+
     it('a long run of unknown frames explains the step by itself', () => {
       // 25 unknown frames then marker 5 + 26: forward, with no merge needed.
       const idx = [...marks(0, 6), ...ambiguous(25), ...marks(31, 5)]

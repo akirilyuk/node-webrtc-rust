@@ -168,6 +168,13 @@ export interface AnalyseOptions {
    * most one index.
    */
   listenerCatchupFrames?: number
+  /**
+   * How many of `mergedFrames` a listener jumped over (`listenerSkipped`). A jump lands on one
+   * output frame, so that step moves the marker by all the ticks it skipped, and each of those
+   * ticks may itself be a queue-compressed pair. One step may therefore absorb up to two more
+   * indices per skipped tick. The merge budget still has to pay for them. Default 0.
+   */
+  listenerSkippedFrames?: number
 }
 
 /**
@@ -181,7 +188,7 @@ const MAX_STACKED_MERGE_INDICES = 3
  * interior-silent frame stands in for one unknown frame, so it explains one missing index
  * (the Rust twin `analyze` in `crates/conference/tests/support/frame_marker.rs` does the same;
  * it still treats every step above 20 as `reordered`, see `AnalyseOptions.mergedFrames` and
- * `AnalyseOptions.listenerCatchupFrames`).
+ * `AnalyseOptions.listenerCatchupFrames` and `AnalyseOptions.listenerSkippedFrames`).
  */
 export function analyseSequence(
   indices: readonly DetectedIndex[],
@@ -209,6 +216,7 @@ export function analyseSequence(
   let mergesLeft = opts.mergedFrames ?? 0
   const catchup = Math.min(opts.listenerCatchupFrames ?? 0, mergesLeft)
   // Listener catch-up merges stacked on queue compressions: one frame can absorb three indices.
+  const jumped = 2 * (opts.listenerSkippedFrames ?? 0)
   const perFrame = catchup > 0 && mergesLeft - catchup > 0 ? MAX_STACKED_MERGE_INDICES : 1
   indices.forEach((idx, pos) => {
     if (idx === 'silence' && out.firstIndexAt >= 0) out.silent++
@@ -243,9 +251,10 @@ export function analyseSequence(
     // A step above half the period is ambiguous mod 40 (forward by `delta` or back by
     // `40 - delta`). It is forward when the unknown frames cover it, or when unused merges pay
     // for the rest and each frame of the step absorbed at most `perFrame` indices (one, or
-    // three when listener catch-up merges two queue-compressed ticks).
+    // three when listener catch-up merges two queue-compressed ticks), plus the ticks of a jump.
     const longForward =
-      delta > MARKER_PERIOD / 2 && unexplained <= Math.min(mergesLeft, perFrame * (unknown + 1))
+      delta > MARKER_PERIOD / 2 &&
+      unexplained <= Math.min(mergesLeft, perFrame * (unknown + 1) + jumped)
     if (delta > MARKER_PERIOD / 2 && !longForward) {
       out.reordered++
     } else {

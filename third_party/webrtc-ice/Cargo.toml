@@ -154,6 +154,10 @@ version = "1"
 [dev-dependencies.sha1]
 version = "0.10"
 
+[dev-dependencies.tokio]
+version = "1.32.0"
+features = ["test-util"]
+
 [profile.dev]
 # line tables only: backtraces keep file:line, test binaries shrink (CI disk-write budget; same as the root Cargo.toml).
 debug = "line-tables-only"

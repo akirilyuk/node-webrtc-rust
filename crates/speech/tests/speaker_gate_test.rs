@@ -4098,6 +4098,155 @@ async fn partial_during_gate_hold_keeps_the_end_of_turn_timer() {
     rig.agent.stop().await.unwrap();
 }
 
+/// Another voice talks while the agent speaks, so the playback goes on. Its partial is applied
+/// before VAD SpeechEnd; then one silent frame ends the speech (the second one in a row, VAD min
+/// silence 40 ms), `hold_frames` more run the STT gate hold down, and no more audio comes.
+/// The final must arrive after `utterance_finalize_timeout_ms`, before the playback ends.
+async fn partial_before_speech_end_then_audio_stops(hold_ms: u32, hold_frames: usize) {
+    let mut cfg = agent_config(gate_cfg(SpeakerMismatchAction::Flag));
+    cfg.vad.stt_gate_hold_ms = hold_ms;
+    cfg.vad.utterance_finalize_timeout_ms = 300;
+    let mut rig = rig_with(cfg).await;
+    rig.enroll().await;
+    *rig.default.lock().unwrap() = Behavior::Vector(OTHER.to_vec());
+    rig.start_speaking_for(800).await;
+    let base = rig.log.len();
+    rig.script.lock().unwrap().final_on_finalize = Some("early words".into());
+    feed_speech_with_partial(&mut rig, base, 15, "early").await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechPartial).await;
+    // Barrier: the partial is fully applied before the speech ends.
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    rig.feed(&silent_stereo_frame(), 1 + hold_frames).await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechFinal).await;
+    assert_eq!(finals_with(&rig, base, "early words"), 1);
+    assert_eq!(
+        rig.log[base..]
+            .iter()
+            .filter(|e| e.kind == SpeechEventKind::AgentSpeakingEnd)
+            .count(),
+        0,
+        "the final did not wait for the playback end"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
+/// With `stt_gate_hold_ms: 0` no hold expires after SpeechEnd, so SpeechEnd itself has to arm the
+/// end-of-turn timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_gate_hold_arms_the_end_of_turn_timer() {
+    partial_before_speech_end_then_audio_stops(0, 0).await;
+}
+
+/// The same turn with a 200 ms hold: the hold expiry arms the timer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gate_hold_expiry_arms_the_end_of_turn_timer() {
+    partial_before_speech_end_then_audio_stops(200, 10).await;
+}
+
+/// What the utterance is waiting for when the agent is stopped.
+#[derive(Clone, Copy, PartialEq)]
+enum StopState {
+    /// VAD SpeechEnd seen, 160 ms of the 200 ms gate hold left.
+    HoldPending,
+    /// Hold expired during playback, the end-of-turn timer runs.
+    TimerArmed,
+    /// VAD still in speech.
+    SpeechRunning,
+}
+
+/// An utterance that was open at `stop()` ends with the session: after `start()` on the same
+/// agent nothing is emitted for it, and the next utterance gets exactly its own final.
+async fn restart_after_stop(state: StopState) {
+    let mut cfg = agent_config(SpeakerGateConfig::default());
+    cfg.vad.stt_gate_hold_ms = 200;
+    cfg.vad.utterance_finalize_timeout_ms = 300;
+    // The playback of `TimerArmed` must go on while the user speaks.
+    cfg.vad.barge_in.enabled = false;
+    let mut rig = rig_with(cfg).await;
+    if state == StopState::TimerArmed {
+        rig.start_speaking_for(800).await;
+    }
+    let base = rig.log.len();
+    feed_speech_with_partial(&mut rig, base, 15, "old words").await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechPartial).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    let more_silence = match state {
+        StopState::HoldPending => 3,
+        StopState::TimerArmed => 11,
+        StopState::SpeechRunning => 0,
+    };
+    rig.feed(&silent_stereo_frame(), more_silence).await;
+    rig.agent.stop().await.unwrap();
+    rig.drain();
+    assert!(
+        !rig.log[base..]
+            .iter()
+            .any(|e| e.kind == SpeechEventKind::UserSpeechFinal),
+        "setup: the old utterance is still open at stop()"
+    );
+    let old_id = rig.log[base..]
+        .iter()
+        .find(|e| e.kind == SpeechEventKind::UserSpeechPartial)
+        .and_then(|e| e.utterance_id.clone())
+        .expect("the old partial has an utterance id");
+
+    let restart = rig.log.len();
+    rig.agent.start(None).await.unwrap();
+    // The new STT stream never heard the old words: the fake has no final to give for them.
+    rig.feed(&silent_stereo_frame(), 30).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    // Twice the finalize timeout, no audio.
+    sleep(Duration::from_millis(600)).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    rig.drain();
+    let results = |log: &[SpeechEvent]| -> Vec<(SpeechEventKind, Option<String>, Option<String>)> {
+        log.iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    SpeechEventKind::UserSpeechPartial
+                        | SpeechEventKind::UserSpeechFinal
+                        | SpeechEventKind::UserSttNotFound
+                )
+            })
+            .map(|e| (e.kind, e.text.clone(), e.utterance_id.clone()))
+            .collect()
+    };
+    assert_eq!(
+        results(&rig.log[restart..]),
+        vec![],
+        "no result for the old utterance {old_id} after the restart; all events: {:?}",
+        rig.log[restart..]
+            .iter()
+            .map(|e| (e.kind, e.utterance_id.clone()))
+            .collect::<Vec<_>>()
+    );
+
+    let next = rig.log.len();
+    rig.utterance("new words", 20).await;
+    wait_kind_since(&mut rig, next, SpeechEventKind::UserSpeechFinal).await;
+    let got = results(&rig.log[next..]);
+    assert_eq!(got.len(), 1, "one result for the new utterance: {got:?}");
+    assert_eq!(got[0].1.as_deref(), Some("new words"));
+    assert_ne!(got[0].2.as_deref(), Some(old_id.as_str()));
+    rig.agent.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_after_stop_does_not_finish_the_old_utterance() {
+    restart_after_stop(StopState::HoldPending).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_after_stop_with_an_armed_timer_does_not_finish_the_old_utterance() {
+    restart_after_stop(StopState::TimerArmed).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_after_stop_during_speech_does_not_finish_the_old_utterance() {
+    restart_after_stop(StopState::SpeechRunning).await;
+}
+
 /// Speech that a real vendor transcribes: feeds `loud` frames one at a time and, once this
 /// utterance's STT stream is open (`stt_stream_start` logged after `base`), scripts one partial
 /// for it, then waits until the fake handed it out (no sleeps).

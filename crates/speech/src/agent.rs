@@ -1699,7 +1699,7 @@ impl VoiceAgent {
         Self::clear_utterance_finalize_timer(inner);
         inner.barge_awaiting_stt_partial = false;
         inner.defer_utterance_finalize_until_hold = false;
-        // STT is off: the open utterance and the ones still waiting for the vendor end without a
+        // STT is off or the agent stopped: the open utterance and the ones still waiting for the vendor end without a
         // terminal event, and their late results are ignored.
         inner.live = None;
         inner.closing.clear();
@@ -2325,6 +2325,16 @@ impl VoiceAgent {
         }
 
         self.stop_stt_actor().await;
+        {
+            // Drop the open utterance's state; keep its record only for a language-ID result
+            // still to come (same as `start_new_live_record`).
+            let mut inner = self.inner.lock().await;
+            let live = inner.live.take();
+            Self::reset_stt_pipeline_state(&mut inner);
+            if let Some(rec) = live {
+                inner.retain_for_lid(rec);
+            }
+        }
 
         voice_debug(format!(
             "VoiceAgent stopped workers_alive={} vendor_inflight={} unhealthy={}",
@@ -6414,9 +6424,14 @@ impl VoiceAgent {
                     otel::record_gate_hold_start(&ctx, hold_ms);
                     inner.stt_finalize_pending = true;
                     if inner.live_flag(|r| r.partials_emitted && !r.final_emitted) {
-                        inner.defer_utterance_finalize_until_hold = true;
-                        inner.utterance_finalize_deadline_ms = 0;
-                        inner.utterance_finalize_armed_at = None;
+                        if hold_ms > 0 {
+                            inner.defer_utterance_finalize_until_hold = true;
+                            inner.utterance_finalize_deadline_ms = 0;
+                            inner.utterance_finalize_armed_at = None;
+                        } else {
+                            // No hold will expire, so the timer is armed here.
+                            Self::arm_utterance_finalize_timer(&mut inner);
+                        }
                     }
                     voice_debug(format!(
                         "STT gate hold: {} ms after speech end{}",

@@ -1,7 +1,13 @@
 import { describe, expect, test } from 'vitest'
 
 import { RTCPeerConnection, type RTCSessionDescription } from '../src'
-import { waitForConnection, waitForMessage, waitForOpen } from './helpers'
+import { describeIceState, waitForConnection, waitForMessage, waitForOpen } from './helpers'
+import {
+  startTcpDelayProxy,
+  startUdpDelayProxy,
+  type DelayProxy,
+  type DelayProxyOptions,
+} from './turn-delay-proxy'
 
 const turnAvailable = process.env.TURN_AVAILABLE === '1'
 const turnHost = process.env.TURN_URL ?? 'turn:localhost:3478'
@@ -15,6 +21,55 @@ const turnConfig = {
     },
   ],
   iceTransportPolicy: 'relay' as const,
+}
+
+/**
+ * Host and port of the TURN server behind the delay proxies (the same one `turnHost` names).
+ * Only `turn:host[:port][?query]` is supported; anything else throws instead of silently
+ * pointing the proxy at the default server.
+ */
+function upstreamOf(url: string): { upstreamHost: string; upstreamPort: number } {
+  const match = /^turn:([^:?/[\]]+)(?::(\d+))?(?:\?.*)?$/.exec(url)
+  if (!match) throw new Error(`TURN_URL not supported by the delay proxy: ${url}`)
+  const host = match[1]
+  return {
+    upstreamHost: host === 'localhost' ? '127.0.0.1' : host,
+    upstreamPort: Number(match[2] ?? 3478),
+  }
+}
+
+/**
+ * Rejects with `describeState()` text when `work` has not settled after `ms`. Vitest fails a
+ * test at its timeout but does not stop its body, so a test that must clean up in `finally`
+ * needs its own deadline shorter than the test timeout.
+ */
+async function withDeadline<T>(
+  work: Promise<T>,
+  ms: number,
+  describeState: () => Promise<string>,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      void describeState().then(
+        (state) => reject(new Error(`no relay connection within ${ms} ms: ${state}`)),
+        reject,
+      )
+    }, ms)
+  })
+  try {
+    return await Promise.race([work, deadline])
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+/** A relay-only configuration whose only ICE server is `url`: no other path to the TURN server. */
+function relayConfigFor(url: string) {
+  return {
+    iceServers: [{ urls: url, username: 'testuser', credential: 'testpass' }],
+    iceTransportPolicy: 'relay' as const,
+  }
 }
 
 function assertSdpReady(desc: RTCSessionDescription, label: string): void {
@@ -56,6 +111,27 @@ async function exchangeSdp(pc1: RTCPeerConnection, pc2: RTCPeerConnection): Prom
   expect(message.data).toBe('turn relay works')
 }
 
+type Row = Record<string, unknown>
+
+/**
+ * The local candidate of the selected pair (nominated and succeeded), read from `getStats()`.
+ * Uses only the `candidate-pair` fields `nominated`, `state`, `localCandidateId` and the
+ * `local-candidate` field `candidateType`. It does not read `relayProtocol`: the native stats
+ * set it to "udp" for every local candidate (agent_stats.rs), so it cannot tell TCP from UDP.
+ */
+async function selectedLocalCandidate(pc: RTCPeerConnection): Promise<Row> {
+  const report = await pc.getStats()
+  for (const stat of report.values()) {
+    const pair = stat as Row
+    if (pair.type !== 'candidate-pair' || pair.nominated !== true || pair.state !== 'succeeded') {
+      continue
+    }
+    const local = report.get(String(pair.localCandidateId)) as Row | undefined
+    if (local) return local
+  }
+  throw new Error('no selected candidate pair in getStats()')
+}
+
 describe.skipIf(!turnAvailable)('TURN relay integration', () => {
   test('peers connect via TURN relay and exchange DataChannel messages', async () => {
     const pc1 = new RTCPeerConnection(turnConfig)
@@ -67,5 +143,78 @@ describe.skipIf(!turnAvailable)('TURN relay integration', () => {
       pc1.close()
       pc2.close()
     }
+  })
+})
+
+/**
+ * The same relay-only connection with the TURN server behind a proxy that delays everything the
+ * server sends by `delayMs`, over UDP and over TCP. The selected pair must be a relay, and the
+ * proxy's byte counters are the proof of which transport carried the traffic: the configuration holds one URL, the proxy, so a client
+ * that fell back to another path would leave the counters at 0 and the test would fail.
+ */
+describe.skipIf(!turnAvailable)('TURN relay through a delaying proxy', () => {
+  const cases: Array<{ transport: 'udp' | 'tcp'; delayMs: number }> = [
+    { transport: 'tcp', delayMs: 0 },
+    { transport: 'udp', delayMs: 150 },
+    { transport: 'tcp', delayMs: 150 },
+    { transport: 'udp', delayMs: 300 },
+    { transport: 'tcp', delayMs: 300 },
+  ]
+
+  test.each(cases)(
+    'connects and exchanges data over $transport with a $delayMs ms server delay',
+    async ({ transport, delayMs }) => {
+      const options: DelayProxyOptions = { ...upstreamOf(turnHost), delayMs }
+      const proxy: DelayProxy =
+        transport === 'tcp' ? await startTcpDelayProxy(options) : await startUdpDelayProxy(options)
+      const url =
+        transport === 'tcp'
+          ? `turn:127.0.0.1:${proxy.port}?transport=tcp`
+          : `turn:127.0.0.1:${proxy.port}`
+      let pc1: RTCPeerConnection | undefined
+      let pc2: RTCPeerConnection | undefined
+
+      try {
+        pc1 = new RTCPeerConnection(relayConfigFor(url))
+        pc2 = new RTCPeerConnection(relayConfigFor(url))
+        const [a, b] = [pc1, pc2]
+        await withDeadline(exchangeSdp(a, b), 25_000, async () =>
+          (await Promise.all([describeIceState(a), describeIceState(b)])).join(' | '),
+        )
+
+        for (const pc of [a, b]) {
+          const local = await selectedLocalCandidate(pc)
+          expect(local.candidateType).toBe('relay')
+        }
+        expect(proxy.bytesToServer()).toBeGreaterThan(0)
+        expect(proxy.bytesToClient()).toBeGreaterThan(0)
+      } finally {
+        pc1?.close()
+        pc2?.close()
+        await proxy.close()
+      }
+    },
+    30_000,
+  )
+})
+
+describe('TURN test helpers', () => {
+  test('withDeadline rejects with the state when the work never settles', async () => {
+    await expect(
+      withDeadline(new Promise(() => {}), 20, async () => 'ice=checking'),
+    ).rejects.toThrow(/ice=checking/)
+  })
+
+  test('upstreamOf parses the TURN url', () => {
+    expect(upstreamOf('turn:localhost:3478')).toEqual({
+      upstreamHost: '127.0.0.1',
+      upstreamPort: 3478,
+    })
+    expect(upstreamOf('turn:turn.example.com')).toEqual({
+      upstreamHost: 'turn.example.com',
+      upstreamPort: 3478,
+    })
+    expect(() => upstreamOf('turns:h:5349')).toThrow(/not supported/)
+    expect(() => upstreamOf('turn:[::1]:3478')).toThrow(/not supported/)
   })
 })

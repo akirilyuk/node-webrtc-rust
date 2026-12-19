@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::net::{TcpListener, UdpSocket};
 
+use super::agent_relay_latency_test::{DelayConn, ServerLog};
 use super::*;
 use crate::candidate::candidate_base::{unmarshal_candidate, CandidateBaseConfig};
 use crate::candidate::candidate_relay::CandidateRelayConfig;
@@ -33,14 +34,14 @@ impl turn::auth::AuthHandler for RecordingAuthHandler {
 }
 
 /// A test TURN server: its port, the client addresses it authenticated, and the TLS handshakes that failed.
-struct TestTurnServer {
-    port: u16,
+pub(super) struct TestTurnServer {
+    pub(super) port: u16,
     sources: Arc<std::sync::Mutex<Vec<SocketAddr>>>,
     tls_failures: Arc<AtomicUsize>,
-    _servers: Arc<Mutex<Vec<turn::server::Server>>>,
+    pub(super) _servers: Arc<Mutex<Vec<turn::server::Server>>>,
 }
 
-async fn turn_server_on(
+pub(super) async fn turn_server_on(
     conn: Arc<dyn util::Conn + Send + Sync>,
     sources: &Arc<std::sync::Mutex<Vec<SocketAddr>>>,
 ) -> turn::server::Server {
@@ -67,9 +68,10 @@ async fn turn_server_on(
 }
 
 /// A TURN server for streams on `listen`, over TLS with `tls`.
-async fn stream_turn_server(
+pub(super) async fn stream_turn_server(
     listen: &str,
     tls: Option<Arc<rustls::ServerConfig>>,
+    delay: Option<(Arc<std::sync::Mutex<Duration>>, Arc<ServerLog>)>,
 ) -> TestTurnServer {
     let listener = TcpListener::bind(listen).await.unwrap();
     let server = TestTurnServer {
@@ -98,6 +100,14 @@ async fn stream_turn_server(
                         continue;
                     }
                 },
+            };
+            let conn: Arc<dyn util::Conn + Send + Sync> = match &delay {
+                None => conn,
+                Some((round_trip, log)) => Arc::new(DelayConn::new(
+                    conn,
+                    Arc::clone(round_trip),
+                    Arc::clone(log),
+                )),
             };
             let server = turn_server_on(conn, &sources).await;
             servers.lock().await.push(server);
@@ -143,7 +153,7 @@ fn tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     (Arc::new(server), Arc::new(client))
 }
 
-fn turn_url(scheme: SchemeType, host: &str, port: u16, proto: ProtoType) -> Url {
+pub(super) fn turn_url(scheme: SchemeType, host: &str, port: u16, proto: ProtoType) -> Url {
     Url {
         scheme,
         host: host.to_owned(),
@@ -176,7 +186,7 @@ async fn relay_candidates(
 
 #[tokio::test]
 async fn test_gather_relay_over_tcp() -> Result<()> {
-    let server = stream_turn_server("127.0.0.1:0", None).await;
+    let server = stream_turn_server("127.0.0.1:0", None, None).await;
     let url = turn_url(SchemeType::Turn, "127.0.0.1", server.port, ProtoType::Tcp);
     let candidates = relay_candidates(url, None).await?;
     assert_eq!(candidates.len(), 1, "one relay candidate");
@@ -195,7 +205,7 @@ async fn test_gather_relay_over_tcp() -> Result<()> {
 #[tokio::test]
 async fn test_gather_relay_over_tls() -> Result<()> {
     let (server_tls, client_tls) = tls_configs();
-    let server = stream_turn_server("127.0.0.1:0", Some(server_tls)).await;
+    let server = stream_turn_server("127.0.0.1:0", Some(server_tls), None).await;
     let url = turn_url(SchemeType::Turns, "localhost", server.port, ProtoType::Tcp);
     let candidates = relay_candidates(url, Some(client_tls)).await?;
     assert_eq!(candidates.len(), 1, "one relay candidate");
@@ -208,7 +218,7 @@ async fn test_gather_relay_over_tls() -> Result<()> {
 #[tokio::test]
 async fn test_gather_relay_over_tls_checks_the_server_name() -> Result<()> {
     let (server_tls, client_tls) = tls_configs();
-    let server = stream_turn_server("127.0.0.1:0", Some(server_tls)).await;
+    let server = stream_turn_server("127.0.0.1:0", Some(server_tls), None).await;
     let url = turn_url(SchemeType::Turns, "127.0.0.1", server.port, ProtoType::Tcp);
     let candidates = relay_candidates(url, Some(client_tls)).await?;
     assert!(
@@ -226,7 +236,7 @@ async fn test_gather_relay_over_tls_checks_the_server_name() -> Result<()> {
 #[tokio::test]
 async fn test_gather_relay_over_tls_needs_a_config() -> Result<()> {
     let (server_tls, _) = tls_configs();
-    let server = stream_turn_server("127.0.0.1:0", Some(server_tls)).await;
+    let server = stream_turn_server("127.0.0.1:0", Some(server_tls), None).await;
     let url = turn_url(SchemeType::Turns, "localhost", server.port, ProtoType::Tcp);
     assert!(relay_candidates(url, None).await?.is_empty());
     Ok(())
@@ -277,7 +287,7 @@ async fn test_gather_relay_through_a_name_with_both_families() -> Result<()> {
 /// The same over TCP, from a name that resolves to IPv6 first.
 #[tokio::test]
 async fn test_gather_relay_over_tcp_through_a_name_with_both_families() -> Result<()> {
-    let server = stream_turn_server("127.0.0.1:0", None).await;
+    let server = stream_turn_server("127.0.0.1:0", None, None).await;
     let url = turn_url(SchemeType::Turn, "localhost", server.port, ProtoType::Tcp);
     let candidates = tokio::time::timeout(Duration::from_secs(3), relay_candidates(url, None))
         .await

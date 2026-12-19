@@ -7,13 +7,12 @@
 //! bound only limits the wait for room in the queue.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
-use tokio::task::AbortHandle;
+use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use util::Conn;
 
@@ -26,6 +25,9 @@ pub(crate) const RELAY_QUEUE_MAX_AGE: Duration = Duration::from_secs(3);
 
 /// One send may take this long: more than the 8 s in which the TURN client retransmits a request.
 pub(crate) const RELAY_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long `close()` waits for the datagrams already queued to go out.
+pub(crate) const RELAY_DRAIN_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// How long closing the inner conn may take.
 pub(crate) const RELAY_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -43,9 +45,9 @@ pub(crate) struct QueuedRelayConn {
     inner: Arc<dyn Conn + Send + Sync>,
     /// One permit per free queue slot; closed by `close()`, which ends the waiters.
     room: Arc<Semaphore>,
-    queue: mpsc::UnboundedSender<Queued>,
-    closed: AtomicBool,
-    worker: Mutex<Option<AbortHandle>>,
+    /// Taken by `close()`: the worker ends by itself once the sender is gone and the queue is empty.
+    queue: Mutex<Option<mpsc::UnboundedSender<Queued>>>,
+    worker: Mutex<Option<JoinHandle<()>>>,
     close_timeout: Duration,
 }
 
@@ -84,9 +86,8 @@ impl QueuedRelayConn {
         Self {
             inner,
             room: Arc::new(Semaphore::new(len)),
-            queue,
-            closed: AtomicBool::new(false),
-            worker: Mutex::new(Some(worker.abort_handle())),
+            queue: Mutex::new(Some(queue)),
+            worker: Mutex::new(Some(worker)),
             close_timeout,
         }
     }
@@ -149,10 +150,11 @@ impl Conn for QueuedRelayConn {
             .acquire_owned()
             .await
             .map_err(|_| Self::closed_error())?;
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(Self::closed_error());
-        }
         self.queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .ok_or_else(Self::closed_error)?
             .send(Queued {
                 data: buf.to_vec(),
                 target,
@@ -171,11 +173,32 @@ impl Conn for QueuedRelayConn {
         self.inner.remote_addr()
     }
 
-    /// No send starts after this, a caller waiting for room gets an error, and the datagrams still queued are lost.
+    /// Accepts no new send (a caller waiting for room gets an error), gives the datagrams already queued up to
+    /// `RELAY_DRAIN_TIMEOUT` to go out, then ends the worker.
+    ///
+    /// If this future is dropped during the drain, the worker still ends by itself: the queue's only sender is gone, so
+    /// it stops after the datagrams left (each bounded by the age and send limits).
     async fn close(&self) -> util::Result<()> {
-        self.closed.store(true, Ordering::SeqCst);
         self.room.close();
-        self.abort_worker();
+        drop(
+            self.queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+        );
+        let worker = self
+            .worker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut worker) = worker {
+            if tokio::time::timeout(RELAY_DRAIN_TIMEOUT, &mut worker)
+                .await
+                .is_err()
+            {
+                worker.abort();
+            }
+        }
         match tokio::time::timeout(self.close_timeout, self.inner.close()).await {
             Ok(result) => result,
             Err(_) => Err(util::Error::Other(format!(

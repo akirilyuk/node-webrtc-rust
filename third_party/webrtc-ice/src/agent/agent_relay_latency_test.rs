@@ -457,3 +457,18 @@ async fn silent_turn_server_does_not_block_checks() -> Result<()> {
     assert_eq!(receive(&b_conn).await, [0xA1; 100]);
     pair.close().await
 }
+
+/// `PeerConnection::close` sends its last data and then stops ICE: what was sent before `close()` must still arrive.
+#[tokio::test]
+async fn last_datagram_before_close_arrives() -> Result<()> {
+    let pair = RelayPair::new(ProtoType::Udp, Duration::ZERO, None).await?;
+    let (a_conn, b_conn) = pair.connect().await?;
+    a_conn.send(&[7; 100]).await?;
+    pair.a.close().await?;
+    let mut buf = vec![0; 1500];
+    let n = tokio::time::timeout(Duration::from_secs(1), b_conn.recv(&mut buf))
+        .await
+        .expect("the datagram sent before close arrives within 1 s")?;
+    assert_eq!(&buf[..n], [7; 100]);
+    pair.b.close().await
+}

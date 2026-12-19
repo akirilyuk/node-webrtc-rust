@@ -6,7 +6,8 @@ use async_trait::async_trait;
 use util::Conn;
 
 use super::relay_queue_conn::{
-    QueuedRelayConn, RELAY_CLOSE_TIMEOUT, RELAY_QUEUE_LEN, RELAY_QUEUE_MAX_AGE, RELAY_SEND_TIMEOUT,
+    QueuedRelayConn, RELAY_CLOSE_TIMEOUT, RELAY_DRAIN_TIMEOUT, RELAY_QUEUE_LEN,
+    RELAY_QUEUE_MAX_AGE, RELAY_SEND_TIMEOUT,
 };
 use super::*;
 
@@ -205,4 +206,15 @@ fn the_limits_fit_together() {
     assert!(RELAY_QUEUE_MAX_AGE < Duration::from_secs(4));
     assert!(RELAY_SEND_TIMEOUT > Duration::from_secs(8));
     assert!(RELAY_CLOSE_TIMEOUT < Duration::from_secs(6));
+}
+
+#[tokio::test(start_paused = true)]
+async fn close_sends_what_is_already_queued() {
+    let fake = Arc::new(FakeConn::default());
+    let conn = queued(&fake);
+    conn.send_to(&[0x30], target()).await.unwrap();
+    conn.send_to(&[0x31], target()).await.unwrap();
+    conn.close().await.unwrap();
+    assert_eq!(sent(&fake), vec![0x30, 0x31]);
+    assert!(RELAY_DRAIN_TIMEOUT < RELAY_CLOSE_TIMEOUT);
 }

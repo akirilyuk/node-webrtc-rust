@@ -7,6 +7,7 @@ use util::Conn;
 use waitgroup::WaitGroup;
 
 use super::*;
+use crate::agent::relay_queue_conn::QueuedRelayConn;
 use crate::agent::turn_stream_conn::WholeWriteConn;
 use crate::candidate::candidate_base::CandidateBaseConfig;
 use crate::candidate::candidate_host::CandidateHostConfig;
@@ -987,7 +988,7 @@ impl Agent {
                 }
 
                 let relay_conn: Arc<dyn Conn + Send + Sync> = match client.allocate().await {
-                    Ok(conn) => Arc::new(conn),
+                    Ok(conn) => QueuedRelayConn::wrap(Arc::new(conn)),
                     Err(err) => {
                         let _ = client.close().await;
                         log::warn!(

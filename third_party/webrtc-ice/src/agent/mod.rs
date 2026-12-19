@@ -5,6 +5,8 @@ mod agent_gather_test;
 #[cfg(test)]
 mod agent_gather_turn_stream_test;
 #[cfg(test)]
+mod agent_relay_latency_test;
+#[cfg(test)]
 mod agent_state_delivery_test;
 #[cfg(test)]
 pub(crate) mod agent_stun_send_test;
@@ -15,6 +17,8 @@ mod agent_transport_test;
 #[cfg(test)]
 pub(crate) mod agent_vnet_test;
 #[cfg(test)]
+mod relay_queue_conn_test;
+#[cfg(test)]
 mod turn_stream_conn_test;
 
 pub mod agent_config;
@@ -23,6 +27,7 @@ pub(crate) mod agent_internal;
 pub mod agent_selector;
 pub mod agent_stats;
 pub mod agent_transport;
+pub(crate) mod relay_queue_conn;
 pub(crate) mod turn_stream_conn;
 
 use std::collections::HashMap;

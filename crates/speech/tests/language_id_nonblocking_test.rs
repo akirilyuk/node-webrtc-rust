@@ -3759,3 +3759,177 @@ async fn early_without_allowlist_is_unchanged() {
     assert_eq!(user_language_codes(&events), vec!["ja".to_string()]);
     agent.stop().await.unwrap();
 }
+
+/// Identify that starts, tells the test, then waits for a release signal (no sleep).
+struct GatedLanguageId {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+#[async_trait::async_trait]
+impl LanguageIdProvider for GatedLanguageId {
+    async fn identify(
+        &self,
+        _pcm: Bytes,
+        _sample_rate: u32,
+    ) -> node_webrtc_rust_speech::SpeechResult<Option<LanguageIdResult>> {
+        self.started.notify_one();
+        self.release.notified().await;
+        Ok(Some(LanguageIdResult {
+            language: "en".into(),
+            ..Default::default()
+        }))
+    }
+}
+
+struct GatedLidFactory {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl VendorFactory for GatedLidFactory {
+    fn create_stt(
+        &self,
+        config: &SttConfig,
+    ) -> node_webrtc_rust_speech::SpeechResult<Box<dyn SttProvider>> {
+        if config.provider == SttVendor::Mock {
+            Ok(Box::new(CountingStt {
+                bytes: Arc::new(Mutex::new(0)),
+            }))
+        } else {
+            MockFactory.create_stt(config)
+        }
+    }
+
+    fn create_tts(
+        &self,
+        config: &TtsConfig,
+    ) -> node_webrtc_rust_speech::SpeechResult<Box<dyn TtsProvider>> {
+        MockFactory.create_tts(config)
+    }
+
+    fn create_language_id(
+        &self,
+        _config: &LanguageIdConfig,
+    ) -> node_webrtc_rust_speech::SpeechResult<Option<Box<dyn LanguageIdProvider>>> {
+        Ok(Some(Box::new(GatedLanguageId {
+            started: Arc::clone(&self.started),
+            release: Arc::clone(&self.release),
+        })))
+    }
+}
+
+/// `stop()` resets the open utterance, but an identify that is still running keeps its record:
+/// its language event still arrives, with the utterance's id.
+#[tokio::test]
+async fn stop_keeps_the_language_result_of_the_open_utterance() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let factory = Arc::new(GatedLidFactory {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+    });
+    let mut registry = VendorRegistry::new();
+    registry.register_stt(
+        SttVendor::Mock,
+        Arc::clone(&factory) as Arc<dyn VendorFactory>,
+    );
+    registry.register_stt(SttVendor::LocalSherpa, factory);
+    registry.register_tts(TtsVendor::Mock, Arc::new(MockFactory));
+
+    let vad = VadConfig {
+        threshold: 0.05,
+        min_speech_duration_ms: 40,
+        min_silence_duration_ms: 20,
+        speech_pad_ms: 20,
+        gate_stt: false,
+        stt_listen_timeout_ms: 400,
+        ..VadConfig::default()
+    };
+    let config = VoiceAgentConfig {
+        stt: Some(SttConfig {
+            provider: SttVendor::Mock,
+            model: None,
+            model_path: None,
+            language: Some("en".into()),
+            api_key: None,
+            endpoint: None,
+            transport: None,
+        }),
+        tts: Some(TtsConfig {
+            provider: TtsVendor::Mock,
+            model: None,
+            model_path: None,
+            voice: None,
+            api_key: None,
+            endpoint: None,
+            sentence_case: Default::default(),
+            transport: None,
+        }),
+        language_id: Some(LanguageIdConfig {
+            enabled: Some(true),
+            model_path: Some("/fake/lid-model".into()),
+            allowlist: None,
+            allowlist_max_gap: None,
+            allowlist_min_margin: None,
+            report_out_of_set: None,
+            min_speech_ms: Some(200),
+            continuous: None,
+            lid_max_clip_ms: None,
+            lid_gate_max_wait_ms: None,
+            timing: None,
+            tts_exclusion: Some(true),
+        }),
+        vad,
+        ..Default::default()
+    };
+    let agent = VoiceAgent::new(config, Arc::new(registry)).unwrap();
+    let mut rx = agent.subscribe_events();
+    let writer: node_webrtc_rust_speech::PcmWriter = Arc::new(|_pcm, _ms| Ok(()));
+    agent.attach(Arc::new(|| Ok(None)), writer).await.unwrap();
+    agent.start(None).await.unwrap();
+
+    let loud = loud_stereo_frame();
+    let silent = silent_stereo_frame();
+    drive_loud_frames(&agent, &loud, 16).await;
+
+    // Silence until the identify has started and is held back by the fake.
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut identify_started = false;
+    while Instant::now() < deadline {
+        drive_silent_frames(&agent, &silent, 5).await;
+        if tokio::time::timeout(Duration::from_millis(50), started.notified())
+            .await
+            .is_ok()
+        {
+            identify_started = true;
+            break;
+        }
+    }
+    assert!(identify_started, "identify never started");
+
+    agent.stop().await.unwrap();
+    release.notify_one();
+
+    let mut utterance_id = None;
+    let mut languages = Vec::new();
+    let end = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < end {
+        while let Ok(event) = rx.try_recv() {
+            match event.kind {
+                SpeechEventKind::UserSpeakingStart if utterance_id.is_none() => {
+                    utterance_id = event.utterance_id.clone();
+                }
+                SpeechEventKind::UserLanguage => languages.push(event.utterance_id.clone()),
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(utterance_id.is_some(), "no user_speaking_start seen");
+    assert_eq!(
+        languages,
+        vec![utterance_id],
+        "exactly one user_language, with the open utterance's id"
+    );
+}

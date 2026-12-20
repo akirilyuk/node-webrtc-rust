@@ -1,11 +1,13 @@
 //! Frame-index marker for audio continuity tests.
 //!
 //! Every 20 ms source frame (960 samples per channel at 48 kHz, stereo L = R) carries one
-//! sine at `f(i) = 400 + 50 * (i mod 40)` Hz, amplitude 0.3 full scale, phase-continuous
-//! across frames. 50 Hz spacing equals the 20 ms Goertzel bin width, so the 40 candidates
-//! are orthogonal on a clean frame. The detector returns the index when the strongest
+//! sine at `f(i) = 400 + 50 * (i mod 160)` Hz (400 to 8350 Hz), amplitude 0.3 full scale,
+//! phase-continuous across frames. The period is longer than the longest stream these tests
+//! send (150 frames), so a marker never repeats within a stream and a step of any length is
+//! read at its real length. 50 Hz spacing equals the 20 ms Goertzel bin width, so the
+//! candidates are orthogonal on a clean frame. The detector returns the index when the strongest
 //! candidate is at least 6 dB above the runner-up, otherwise `Ambiguous` (a cross-faded
-//! merge, a codec transition or a concealment). Sequence checks unwrap indices mod 40.
+//! merge, a codec transition or a concealment). Sequence checks unwrap indices mod the period.
 //!
 //! The TypeScript twin lives in `packages/helpers/tests/support/frame-marker.ts`; keep the
 //! constants identical.
@@ -15,8 +17,9 @@
 use bytes::Bytes;
 use node_webrtc_rust_mixer::{Frame, FRAME_BYTES, SAMPLES_PER_CHANNEL, SAMPLE_RATE};
 
-/// Number of distinct marker indices (index wraps mod this).
-pub const MARKER_PERIOD: usize = 40;
+/// Number of distinct marker indices (index wraps mod this). Must stay above the number of
+/// frames in one marked stream, see the module comment.
+pub const MARKER_PERIOD: usize = 160;
 const BASE_HZ: f64 = 400.0;
 const STEP_HZ: f64 = 50.0;
 const AMPLITUDE: f64 = 0.3;
@@ -126,7 +129,7 @@ pub struct SequenceReport {
     /// Marker distance walked from the first to the last recognised frame: the sum of the
     /// unwrapped forward steps between advancing markers. A stream of N source frames has a
     /// span of at most N - 1, so a replay that the merge budget lets through as a long forward
-    /// step shows up as a span about 40 too long.
+    /// step shows up as a span about one period too long.
     pub span: u64,
     /// Steps of exactly one index back right after an unknown frame or a repeat, paid for by
     /// the inbound concealment budget ([`AnalyzeOptions::inbound_concealed`]): Opus PLC/FEC of
@@ -138,10 +141,11 @@ pub struct SequenceReport {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AnalyzeOptions {
     /// Output frames the mixer reports as merged (`compressed + overflow_compressed +
-    /// listener_catchup_compressed + listener_skipped`). The sequence is unwrapped mod 40,
-    /// which is unambiguous only for a forward step of at most 20; a step above 20 counts as
-    /// forward when the indices it skips beyond its unknown frames are paid for by merges not
-    /// used yet (at most `per frame` each). Anything else above 20 is `reordered`.
+    /// listener_catchup_compressed + listener_skipped`). The sequence is unwrapped mod
+    /// the period, which is unambiguous only for a forward step of at most half of it (80); a
+    /// step above that counts as forward when the indices it skips beyond its unknown frames are
+    /// paid for by merges not used yet (at most `per frame` each). Anything else above half the
+    /// period is `reordered`.
     pub merged_frames: u64,
     /// How many of `merged_frames` are listener catch-up merges. A catch-up frame cross-fades
     /// two ticks that may each be a queue-compressed pair, so when both kinds occur one frame
@@ -158,7 +162,7 @@ pub struct AnalyzeOptions {
 /// Indices one output frame can absorb when listener catch-up merges two compressed ticks.
 pub const MAX_STACKED_MERGE_INDICES: u64 = 3;
 
-/// [`analyze_with`] without a merge budget: every step above 20 is `reordered`.
+/// [`analyze_with`] without a merge budget: every step above half the period is `reordered`.
 pub fn analyze(frames: &[Detected]) -> SequenceReport {
     analyze_with(frames, AnalyzeOptions::default())
 }
@@ -246,16 +250,21 @@ pub fn analyze_with(frames: &[Detected], opts: AnalyzeOptions) -> SequenceReport
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use node_webrtc_rust_core::pcm_encoder::{NegotiatedAudioFormat, PcmEncoder};
+    use node_webrtc_rust_mixer::OpusDecoder;
+
     use super::*;
 
     #[test]
     fn generated_frames_are_detected_with_their_own_index() {
         let mut src = MarkerSource::new();
-        for i in 0..80u64 {
+        for i in 0..2 * MARKER_PERIOD as u64 {
             let f = src.frame(i);
             assert_eq!(
                 detect_frame(&f.pcm),
-                Detected::Index((i % 40) as usize),
+                Detected::Index(i as usize % MARKER_PERIOD),
                 "i={i}"
             );
         }
@@ -282,12 +291,12 @@ mod tests {
     }
 
     #[test]
-    fn analyze_counts_gaps_duplicates_and_unwraps_mod_40() {
+    fn analyze_counts_gaps_duplicates_and_unwraps_mod_the_period() {
         use Detected::*;
         let seq = [
             Silent,
-            Index(38),
-            Index(39),
+            Index(158),
+            Index(159),
             Index(0),
             Index(0),
             Index(3),
@@ -305,49 +314,121 @@ mod tests {
         assert_eq!(r.span, 1 + 1 + 3 + 3);
     }
 
-    /// 0..=9 heard, 5 merged frames (ambiguous), then the marker 24 on (9 + 24 = 33): six
-    /// frames carried 23 indices, as listener catch-up over compressed ticks does.
+    /// One hop through the encoder of `LocalAudioTrack` and the decoder of the mixer.
+    fn opus_hop(pcm: &[u8], frames_per_packet: usize) -> Vec<u8> {
+        let format = NegotiatedAudioFormat::advertised_opus();
+        let packet = Duration::from_millis(20 * frames_per_packet as u64);
+        let encoder = PcmEncoder::new().expect("encoder");
+        let mut decoder = OpusDecoder::new().expect("decoder");
+        let mut out = Vec::new();
+        for chunk in pcm.chunks(FRAME_BYTES * frames_per_packet) {
+            let (payload, _) = encoder.encode(&format, chunk, packet).expect("encode");
+            for frame in decoder.try_decode_payload(&payload).expect("decode") {
+                out.extend_from_slice(&frame.pcm);
+            }
+        }
+        out
+    }
+
+    /// The codec paths of the continuity tests: one hop (peer to peer), two hops (speaker to
+    /// room to listener), each with 20 ms packets or 60 ms packets on the first hop. Every index
+    /// up to the highest (8350 Hz) must be recognised. Opus delays the audio by 6.5 ms per hop,
+    /// so the last marker is sent several times to flush it.
+    #[test]
+    fn every_index_survives_every_opus_path() {
+        for hops in [&[1][..], &[1, 1], &[3], &[3, 1]] {
+            let mut src = MarkerSource::new();
+            let last = MARKER_PERIOD as u64 - 1;
+            let mut pcm = Vec::new();
+            // 160 markers and the last one twice more: 162 frames, whole 60 ms packets.
+            for i in (0..=last).chain([last, last]) {
+                pcm.extend_from_slice(&src.frame(i).pcm);
+            }
+            for &frames_per_packet in hops {
+                pcm = opus_hop(&pcm, frames_per_packet);
+            }
+            let frames: Vec<Detected> = pcm.chunks(FRAME_BYTES).map(detect_frame).collect();
+            let heard: Vec<usize> = (0..MARKER_PERIOD)
+                .filter(|&k| frames.contains(&Detected::Index(k)))
+                .collect();
+            assert_eq!(heard, (0..MARKER_PERIOD).collect::<Vec<_>>(), "{hops:?}");
+            let r = analyze(&frames);
+            assert_eq!(r.played, MARKER_PERIOD as u64, "{hops:?} {r:?}");
+            assert_eq!(r.span, last, "{hops:?} {r:?}");
+            assert_eq!(
+                (r.gaps, r.duplicates, r.reordered, r.ambiguous),
+                (0, 0, 0, 0),
+                "{hops:?} {r:?}"
+            );
+        }
+    }
+
+    /// 0..=49 heard, 14 merged frames carry 50..=91, then 92..=149: a step of 43, more than one
+    /// period of the old marker (40), paid for by 28 counted merges. A marker that repeats
+    /// every 40 frames reads it as a step of 3 and leaves room in the budget to hide a loss.
+    #[test]
+    fn a_loss_after_a_step_of_more_than_40_exceeds_the_counted_merges() {
+        use Detected::*;
+        let opts = AnalyzeOptions {
+            merged_frames: 28,
+            listener_catchup_frames: 14,
+            ..Default::default()
+        };
+        for lost in [0usize, 1, 5, 10] {
+            let mut seq: Vec<Detected> = (0..50).map(Index).collect();
+            seq.extend(std::iter::repeat_n(Ambiguous, 14));
+            seq.extend((92..120).map(Index));
+            seq.extend((120 + lost..150).map(Index));
+            let r = analyze_with(&seq, opts);
+            assert_eq!(r.gaps, 28 + lost as u64, "{r:?}");
+            assert_eq!((r.span, r.reordered), (149, 0), "{r:?}");
+        }
+    }
+
+    /// 0..=9 heard, 20 merged frames (ambiguous), then the marker 84 on (9 + 84 = 93), more
+    /// than half the period: 21 frames carried 83 indices, as listener catch-up over compressed
+    /// ticks does.
     fn merged_long_step() -> Vec<Detected> {
         use Detected::*;
         let mut seq: Vec<Detected> = (0..10).map(Index).collect();
-        seq.extend(std::iter::repeat_n(Ambiguous, 5));
-        seq.extend((33..40).map(Index));
+        seq.extend(std::iter::repeat_n(Ambiguous, 20));
+        seq.extend((93..100).map(Index));
         seq
     }
 
     #[test]
     fn a_long_step_paid_for_by_counted_merges_is_forward() {
         let seq = merged_long_step();
-        // No budget: the 24-index step reads as backwards (and `prev` does not resync, so
+        // No budget: the 84-index step reads as backwards (and `prev` does not resync, so
         // every later marker of the run does too).
         assert!(analyze(&seq).reordered > 0);
         let r = analyze_with(
             &seq,
             AnalyzeOptions {
-                merged_frames: 18,
-                listener_catchup_frames: 6,
+                merged_frames: 63,
+                listener_catchup_frames: 21,
                 ..Default::default()
             },
         );
         assert_eq!(r.reordered, 0, "{r:?}");
-        assert_eq!(r.gaps, 18, "{r:?}");
-        assert_eq!(r.span, 9 + 24 + 6, "{r:?}");
+        assert_eq!(r.gaps, 63, "{r:?}");
+        assert_eq!(r.span, 9 + 84 + 6, "{r:?}");
         // Too few merges to pay for the skipped indices: still reordered.
         let short = analyze_with(
             &seq,
             AnalyzeOptions {
-                merged_frames: 17,
-                listener_catchup_frames: 6,
+                merged_frames: 62,
+                listener_catchup_frames: 21,
                 ..Default::default()
             },
         );
         assert!(short.reordered > 0, "{short:?}");
-        // Catch-up merges only: one index per frame, so six frames explain 6 of 18.
+        // Catch-up merges only: one index per frame, so 21 frames explain 21 of 63.
         let single = analyze_with(
             &seq,
             AnalyzeOptions {
-                merged_frames: 40,
-                listener_catchup_frames: 40,
+                merged_frames: 100,
+                listener_catchup_frames: 100,
                 ..Default::default()
             },
         );

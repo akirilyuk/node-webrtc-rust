@@ -31,6 +31,7 @@ use node_webrtc_rust_mixer::SourceStats;
 use tokio::sync::Mutex;
 use tokio::time::{sleep, sleep_until, timeout, Instant};
 
+/// Must stay below `MARKER_PERIOD`, so that no marker repeats within a stream.
 const FRAMES: u64 = 150;
 const FRAME: Duration = Duration::from_millis(20);
 

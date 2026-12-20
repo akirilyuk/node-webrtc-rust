@@ -60,6 +60,7 @@ const clientIds = (caseKey: string) => ({
 const SPEAKER_SESSION = 'session-fc-speaker'
 const LISTENER_SESSION = 'session-fc-listener'
 
+/** Must stay below `MARKER_PERIOD`, so that no marker repeats within a stream. */
 const MARKED_FRAMES = 150
 const FRAME_MS = 20
 /** Trailing silent frames (after the last marker) that mean the stream has ended. */
@@ -228,9 +229,9 @@ async function sendMarkedFrames(
         await stallHooks.onBacklogWritten()
         // Re-anchor: the frames after the backlog are paced from now. Otherwise the time the
         // backlog took (and the hold) leaves them overdue too, and each one arriving at
-        // capacity merges into the same head frame again; one frame that swallows 20 or more
-        // indices aliases the mod-40 marker (iteration 37 of the 50-run loop: overflow 40,
-        // `reordered` 2).
+        // capacity merges into the same head frame again (iteration 37 of the 50-run loop:
+        // overflow 40). With the marker of that time, which repeated every 40 frames, such a
+        // step was misread as `reordered`.
         start = Date.now() - (i + 1) * FRAME_MS
       }
     }
@@ -447,18 +448,19 @@ function mergedFrames(stats: MixStats | null): number {
  *   frame that vanished silently (before the listener catch-up fix, a 100 ms stall of the
  *   pump left holes of 8 to 9 frames with every counter clean).
  * - duplicates <= concealed: a concealment frame is a faded repeat of the previous frame.
- * - ambiguous <= 5 + concealed + compressed + listenerCatchupCompressed + jumps: three marker
- *   indices (index 39, 2350 Hz) are always unrecognisable (also through two Opus hops without any mixer; an ambiguous frame
- *   stands in for its missing index, see `analyseSequence`), plus one concealment frame at the
- *   stream edges; each concealed frame (faded) and each cross-faded merge is ambiguous too.
+ * - ambiguous <= 5 + concealed + compressed + listenerCatchupCompressed + jumps: each concealed
+ *   frame (faded) and each cross-faded merge is ambiguous (an ambiguous frame stands in for its
+ *   missing index, see `analyseSequence`). The 5 covers the stream edges and a few
+ *   frames no counter explains (a stalled run had two ambiguous frames in place of one source
+ *   frame, twice, with `concealed` 1).
  *   A jump (`listenerSkipped`) splices two distant frames, and the frame at the splice is
  *   ambiguous. A jump skips at least MAX_CATCHUP_TICKS frames in the arms a pump normally
  *   reaches, which bounds the jump count.
  * - reordered 0, decodeErrors 0, pushed == played + compressed + overflowCompressed + depth:
  *   conservation, nothing silently overwritten. `analyseSequence` is given the merge count, so a
  *   long run of merged frames that steps the marker more than half its period ahead is read as
- *   forward and not as a backward jump (mod-40 aliasing), while an adjacent swap still counts.
- * - played >= 145 - 2 * merged: a merge costs two advancing markers (the absorbed index and the
+ *   forward and not as a backward jump, while an adjacent swap still counts.
+ * - played >= 148 - 2 * merged: a merge costs two advancing markers (the absorbed index and the
  *   cross-faded frame itself, which is ambiguous).
  * - The pump renders at its scheduled slot time (`renderOutput(id, atMs)`), so a late timer
  *   or a catch-up double render plays the next frame and never repeats the previous.
@@ -470,10 +472,11 @@ function expectContinuous({ seq, stats }: { seq: SequenceAnalysis; stats: MixSta
   const merged = mergedFrames(s)
   expect(seq.gaps, detail).toBeLessThanOrEqual(merged)
   expect(seq.reordered, detail).toBe(0)
-  // A replay that the merge budget reads as a long forward step walks ~40 indices too far.
+  // A replay that the merge budget reads as a long forward step walks about one marker
+  // period too far.
   expect(seq.span, detail).toBeLessThanOrEqual(MARKED_FRAMES - 1)
   expect(seq.duplicates, detail).toBeLessThanOrEqual(s.concealed)
-  expect(seq.played, detail).toBeGreaterThanOrEqual(145 - 2 * merged)
+  expect(seq.played, detail).toBeGreaterThanOrEqual(148 - 2 * merged)
   expect(seq.ambiguous, detail).toBeLessThanOrEqual(
     5 +
       s.concealed +
@@ -818,7 +821,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
     const r = await runDirectControl('paced')
     expect(r.gaps, JSON.stringify(r)).toBe(0)
     expect(r.duplicates, JSON.stringify(r)).toBe(0)
-    expect(r.played, JSON.stringify(r)).toBeGreaterThanOrEqual(145)
+    expect(r.played, JSON.stringify(r)).toBeGreaterThanOrEqual(148)
   })
 
   it('paced 20 ms: no gaps, no duplicates', { timeout: 90_000 }, async () => {
@@ -830,9 +833,9 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
     { timeout: 90_000 },
     async () => {
       // The stall leaves ~15 frames to arrive as a burst, which the queue then merges (counted
-      // as `compressed`). 11 to 13 merged outputs step the marker 23 to 25 ahead, more than
-      // half its period, which a mod-40 unwrap reads as a backward jump unless the merges are
-      // accounted for (before the fix: `reordered` 13 to 17 on every run).
+      // as `compressed`). 11 to 13 merged outputs step the marker 23 to 25 ahead. That was
+      // more than half the marker period of 40 used at first, and read as a backward jump
+      // (`reordered` 13 to 17 on every run).
       const r = await runCase('paced-stall-300ms')
       expect(r.stats!.compressed, JSON.stringify(r)).toBeGreaterThanOrEqual(10)
       expectContinuous(r)

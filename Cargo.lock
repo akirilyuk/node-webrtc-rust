@@ -6844,8 +6844,6 @@ dependencies = [
 [[package]]
 name = "turn"
 version = "0.17.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab3ded20a139349f4268df15427a627a4810343253bd9d5ebfab24512431ba83"
 dependencies = [
  "async-trait",
  "base64 0.22.1",

@@ -34,6 +34,7 @@ crates/speech/* rust,node,sherpa
 crates/vendor-sherpa-onnx/* rust,node,sherpa
 crates/voice-catalog/* rust,node,sherpa
 third_party/dtls/* rust,node,sherpa
+third_party/turn/* rust,node,sherpa
 third_party/webrtc-ice/* rust,node,sherpa
 third_party/webrtc-sctp/* rust,node,sherpa
 third_party/webrtc/* rust,node,sherpa

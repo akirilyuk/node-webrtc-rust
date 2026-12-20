@@ -161,3 +161,8 @@ features = ["test-util"]
 [profile.dev]
 # line tables only: backtraces keep file:line, test binaries shrink (CI disk-write budget; same as the root Cargo.toml).
 debug = "line-tables-only"
+
+# The vendored `turn` (third_party/turn): this crate is built on its own by CI and is not a workspace member, so the
+# root `[patch.crates-io]` does not reach it. Without this its tests run against the published `turn`.
+[patch.crates-io]
+turn = { path = "../turn" }

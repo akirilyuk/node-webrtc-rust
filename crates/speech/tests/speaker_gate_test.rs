@@ -4371,7 +4371,8 @@ async fn stop_around_a_parked_step(
 ) -> Option<Duration> {
     let agent = Arc::clone(agent);
     let mut stop = tokio::spawn(async move { agent.stop().await });
-    let returned = tokio::time::timeout(Duration::from_millis(300), &mut stop).await;
+    // Well below the bounds of `stop()`, so a loaded host does not release after them.
+    let returned = tokio::time::timeout(Duration::from_millis(100), &mut stop).await;
     release();
     let released = Instant::now();
     match returned {

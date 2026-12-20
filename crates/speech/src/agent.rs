@@ -94,8 +94,9 @@ const DEFAULT_STT_READY_WAIT_MS: u64 = 15_000;
 /// call) beyond the language-ID gate that step may itself be waiting for.
 const STOP_STEP_WAIT_MS: u64 = 2_000;
 
-/// How long `stop` waits for the aborted STT result pump to end.
-const STOP_PUMP_WAIT_MS: u64 = 2_000;
+/// How long `stop` waits for the aborted STT result pump to end (an aborted poll ends at its
+/// next suspension, normally within microseconds).
+const STOP_PUMP_WAIT_MS: u64 = 500;
 
 /// Decrements `tts_worker_tasks_alive` on task exit (including abort).
 struct TtsWorkerAliveGuard(Arc<AtomicUsize>);

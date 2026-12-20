@@ -1707,6 +1707,19 @@ impl VoiceAgent {
         inner.closing.clear();
     }
 
+    /// The VAD and what was derived from its view of the caller end with the session: speech
+    /// after the next `start` is a new SpeechStart. Not part of `reset_stt_pipeline_state`, which
+    /// also runs when only STT is switched off while the VAD goes on.
+    fn reset_vad_session_state(inner: &mut AgentInner) {
+        if let Some(vad) = inner.vad.as_mut() {
+            vad.reset();
+        }
+        inner.turn_latency = TurnLatencyTracker::new();
+        inner.lid_pre_voiced_ms = 0;
+        inner.lid_onset_frame = None;
+        inner.lid_pre_roll_seed = None;
+    }
+
     fn clear_stt_listen_timer(inner: &mut AgentInner) {
         inner.stt_listen_deadline_ms = 0;
         inner.stt_listen_started_at = None;
@@ -2329,8 +2342,14 @@ impl VoiceAgent {
             let mut inner = self.inner.lock().await;
             let live = inner.live.take();
             Self::reset_stt_pipeline_state(&mut inner);
+            Self::reset_vad_session_state(&mut inner);
             if let Some(rec) = live {
                 inner.retain_for_lid(rec);
+            }
+            drop(inner);
+            // The reset VAD reports no SpeechEnd for speech that was running.
+            if let Some(gate) = self.speaker_gate.as_ref() {
+                gate.end_utterance();
             }
         }
 

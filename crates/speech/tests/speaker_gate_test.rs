@@ -4304,6 +4304,34 @@ async fn restart_at_once_keeps_the_end_of_turn_timer() {
     restarted_agent_ends_the_turn_without_more_audio(Duration::ZERO).await;
 }
 
+/// The user talks across a stop and a start: the speech after the start is a turn of its own,
+/// with its own SpeechStart and exactly one final.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_during_speech_hears_speech_that_goes_on() {
+    let mut rig = rig_with(agent_config(SpeakerGateConfig::default())).await;
+    rig.feed(&loud_stereo_frame(), 15).await;
+    rig.drain();
+    assert_eq!(rig.count(SpeechEventKind::VadTriggered), 1, "setup");
+    rig.agent.stop().await.unwrap();
+    rig.drain();
+    let restart = rig.log.len();
+    rig.agent.start(None).await.unwrap();
+    // No silence first.
+    rig.utterance("new words", 20).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    rig.drain();
+    let kinds: Vec<_> = rig.log[restart..].iter().map(|e| e.kind).collect();
+    let count = |kind| kinds.iter().filter(|k| **k == kind).count();
+    assert_eq!(
+        count(SpeechEventKind::VadTriggered),
+        1,
+        "one SpeechStart after the restart: {kinds:?}"
+    );
+    assert_eq!(count(SpeechEventKind::UserSpeechFinal), 1, "{kinds:?}");
+    assert_eq!(finals_with(&rig, restart, "new words"), 1);
+    rig.agent.stop().await.unwrap();
+}
+
 /// Speech that a real vendor transcribes: feeds `loud` frames one at a time and, once this
 /// utterance's STT stream is open (`stt_stream_start` logged after `base`), scripts one partial
 /// for it, then waits until the fake handed it out (no sleeps).

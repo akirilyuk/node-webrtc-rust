@@ -8,6 +8,13 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.30.3] - 2026-12-20
+
+### Fixed
+
+- **core:** A `LocalAudioTrack` added to a second `RTCPeerConnection` while the first one was still open sent no audio on the second connection, also after the first had closed, and the remote `ontrack` never fired. The newest connection now gets the audio, and closing or removing the track from one connection does not affect the others. An older connection that is still open is silent meanwhile. It continues, without a gap in its RTP sequence numbers, when the newest one closes or the track is removed from it.
+- **core:** `replaceTrack` on a connection that was never negotiated no longer takes the audio of a track that is playing on another connection.
+
 ## [0.30.2] - 2026-12-20
 
 ### Fixed

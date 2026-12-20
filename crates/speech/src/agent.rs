@@ -90,6 +90,10 @@ const REPLAY_CONTEXT_MAX_AGE: std::time::Duration = std::time::Duration::from_se
 /// Default wait for a new STT to become ready before replaying audio into it.
 const DEFAULT_STT_READY_WAIT_MS: u64 = 15_000;
 
+/// How long `stop` waits for a step of the ending session (inbound frame, ticker check, host
+/// call) beyond the language-ID gate that step may itself be waiting for.
+const STOP_STEP_WAIT_MS: u64 = 2_000;
+
 /// Decrements `tts_worker_tasks_alive` on task exit (including abort).
 struct TtsWorkerAliveGuard(Arc<AtomicUsize>);
 
@@ -640,6 +644,13 @@ pub type TtsPreEnqueueHook = Arc<
     dyn Fn(u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
 >;
 
+/// Test hook an inbound frame awaits right after it saw the agent running, before it changes any
+/// state. The frame holds the step lock there and takes the state lock next, so it can be
+/// suspended at this point without the hook as well.
+#[doc(hidden)]
+pub type InboundRunningHook =
+    Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
 /// One voice agent session bound to a single peer connection.
 ///
 /// Holds VAD (optional), STT/TTS providers, TTS outbound buffer, and utterance state
@@ -719,6 +730,8 @@ pub struct VoiceAgent {
     /// Test-only hook run by the synthesis worker right after it took the held job back (see
     /// [`VoiceAgent::set_tts_post_take_hook`]).
     tts_post_take_hook: Arc<std::sync::Mutex<Option<TtsPreEnqueueHook>>>,
+    /// Test-only, see [`InboundRunningHook`].
+    inbound_running_hook: std::sync::Mutex<Option<InboundRunningHook>>,
     /// True from the moment the worker pops a job (under the queue lock) until it marks
     /// `tts_synthesis_busy`. Closes the window in which a job is in neither the queue nor busy.
     tts_job_dequeued: Arc<AtomicBool>,
@@ -954,6 +967,7 @@ impl VoiceAgent {
             tts_pre_enqueue_hook: std::sync::Mutex::new(None),
             tts_pre_synthesis_hook: Arc::new(std::sync::Mutex::new(None)),
             tts_post_take_hook: Arc::new(std::sync::Mutex::new(None)),
+            inbound_running_hook: std::sync::Mutex::new(None),
             lid_completion_notify: Arc::new(Notify::new()),
             lid_gate_bound_hits: Arc::new(AtomicUsize::new(0)),
             tts_synthesis_epoch: Arc::new(AtomicU64::new(0)),
@@ -2337,6 +2351,9 @@ impl VoiceAgent {
 
         self.stop_stt_actor().await;
         {
+            // A frame that saw the agent running may still be in its step. Let it finish first, so
+            // the reset also ends an utterance that frame opened.
+            let _step = self.step_for_stop().await;
             // Drop the open utterance's state; keep its record only for a language-ID result
             // still to come (same as `start_new_live_record`).
             let mut inner = self.inner.lock().await;
@@ -2365,6 +2382,31 @@ impl VoiceAgent {
             return Err(SpeechError::TtsShutdownUnhealthy);
         }
         Ok(())
+    }
+
+    /// The step lock for the reset in `stop`, or `None` when the step that holds it does not end
+    /// within the bound: `stop` goes on without it then.
+    async fn step_for_stop(&self) -> Option<tokio::sync::MutexGuard<'_, ()>> {
+        let lid_gate_ms = {
+            let inner = self.inner.lock().await;
+            inner
+                .config
+                .language_id
+                .as_ref()
+                .filter(|_| language_id_enabled(&inner.config.language_id))
+                .map_or(0, crate::config::resolved_lid_gate_max_wait_ms)
+        };
+        let bound = std::time::Duration::from_millis(lid_gate_ms as u64 + STOP_STEP_WAIT_MS);
+        match tokio::time::timeout(bound, self.utterance_step.lock()).await {
+            Ok(step) => Some(step),
+            Err(_) => {
+                eprintln!(
+                    "[speech] stop: a step of the session did not end within {} ms; state reset without it",
+                    bound.as_millis()
+                );
+                None
+            }
+        }
     }
 
     async fn join_tts_worker_bounded(
@@ -2565,6 +2607,15 @@ impl VoiceAgent {
     pub fn set_tts_post_take_hook(&self, hook: Option<TtsPreEnqueueHook>) {
         *self
             .tts_post_take_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Installs (or clears) the [`InboundRunningHook`] (tests only).
+    #[doc(hidden)]
+    pub fn set_inbound_running_hook(&self, hook: Option<InboundRunningHook>) {
+        *self
+            .inbound_running_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hook;
     }
@@ -6369,6 +6420,14 @@ impl VoiceAgent {
                 "process_inbound_pcm call={call} skipped: agent not running"
             ));
             return Ok(());
+        }
+        let hook = self
+            .inbound_running_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook().await;
         }
 
         {

@@ -246,7 +246,7 @@ impl AgentInternal {
                     candidate_type: c.candidate_type(),
                     priority: c.priority(),
                     // URL string
-                    relay_protocol: "udp".to_owned(),
+                    relay_protocol: c.relay_protocol(),
                     // Deleted bool
                     ..CandidateStats::default()
                 };
@@ -271,7 +271,7 @@ impl AgentInternal {
                     candidate_type: c.candidate_type(),
                     priority: c.priority(),
                     // URL string
-                    relay_protocol: "udp".to_owned(),
+                    relay_protocol: c.relay_protocol(),
                     // Deleted bool
                     ..CandidateStats::default()
                 };

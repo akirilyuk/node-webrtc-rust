@@ -180,9 +180,10 @@ if suite_enabled rust; then
   # TURN TCP/TLS stream still leaving whole frames on it (turn_stream_conn_test), and a relay-only connection through a TURN
   # server 50 to 300 ms away (agent_relay_latency_test, relay_queue_conn_test: the permission request must not be
   # cancelled by the 100 ms send bound; refreshes and channel binds must not drop sends), and a CreatePermission or
-  # ChannelBind without an answer not counting as answered (relay_permission_test, against the vendored turn).
+  # ChannelBind without an answer not counting as answered (relay_permission_test, against the vendored turn), and the stats reporting a relay candidate's real protocol
+  # (agent_gather_turn_stream_test).
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendored webrtc-ice" -- \
-    cargo test --manifest-path third_party/webrtc-ice/Cargo.toml -- agent_stun_send_test agent_failover_test agent_state_delivery_test stun_retransmit_test turn_stream_conn_test agent_relay_latency_test relay_queue_conn_test relay_permission_test
+    cargo test --manifest-path third_party/webrtc-ice/Cargo.toml -- agent_stun_send_test agent_failover_test agent_state_delivery_test stun_retransmit_test turn_stream_conn_test agent_relay_latency_test relay_queue_conn_test relay_permission_test agent_gather_turn_stream_test
   # Vendored turn (third_party/turn), same reason. Guards a CreatePermission request without an answer not being
   # recorded as a permission (relay_conn_test, upstream's tests of webrtc-rs/webrtc#1013).
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendored turn" -- \

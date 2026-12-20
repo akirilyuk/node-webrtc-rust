@@ -180,6 +180,20 @@ async fn relay_candidates(
     a.set_turn_tls_config(turn_tls);
     Agent::gather_candidates_relay(vec![url], Arc::clone(&a.net), Arc::clone(&a.internal)).await;
     let candidates = a.get_local_candidates().await?;
+    // `getStats()` reports each local candidate with the protocol it reached its TURN server over.
+    let stats = a.get_local_candidates_stats().await;
+    assert_eq!(stats.len(), candidates.len(), "one stat per candidate");
+    for c in &candidates {
+        let stat = stats
+            .iter()
+            .find(|s| s.id == c.id())
+            .expect("a stat for the candidate");
+        assert_eq!(
+            stat.relay_protocol,
+            c.relay_protocol(),
+            "stats relay_protocol"
+        );
+    }
     a.close().await?;
     Ok(candidates)
 }
@@ -294,6 +308,66 @@ async fn test_gather_relay_over_tcp_through_a_name_with_both_families() -> Resul
         .expect("gathering took too long")?;
     assert_eq!(candidates.len(), 1, "one relay candidate");
     assert_eq!(candidates[0].relay_protocol(), "tcp");
+    Ok(())
+}
+
+/// Host candidates, local and remote, and a remote relay candidate report no relay protocol in the stats.
+#[tokio::test]
+async fn test_stats_of_non_relay_candidates_have_no_relay_protocol() -> Result<()> {
+    let agent = || {
+        Agent::new(AgentConfig {
+            network_types: vec![NetworkType::Udp4],
+            candidate_types: vec![CandidateType::Host],
+            include_loopback: true,
+            multicast_dns_mode: MulticastDnsMode::Disabled,
+            ..Default::default()
+        })
+    };
+    let (a, b) = (Arc::new(agent().await?), Arc::new(agent().await?));
+    super::agent_vnet_test::gather_and_exchange_candidates(&a, &b).await?;
+    let relay =
+        unmarshal_candidate("1 1 udp 16777215 10.0.0.1 5000 typ relay raddr 0.0.0.0 rport 0")?;
+    for raw in [
+        "1 1 udp 16777215 10.0.0.1 5000 typ relay raddr 0.0.0.0 rport 0",
+        "2 1 udp 2130706431 10.0.0.2 6000 typ host",
+    ] {
+        let c: Arc<dyn Candidate + Send + Sync> = Arc::new(unmarshal_candidate(raw)?);
+        a.add_remote_candidate(&c)?;
+    }
+
+    let local = a.get_local_candidates_stats().await;
+    assert!(!local.is_empty(), "a host candidate");
+    for s in &local {
+        assert_eq!(s.candidate_type, CandidateType::Host);
+        assert_eq!(s.relay_protocol, "", "local host candidate");
+    }
+    // Remote candidates are added by a task of the agent.
+    let mut remote = a.get_remote_candidates_stats().await;
+    for _ in 0..50 {
+        if remote.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        remote = a.get_remote_candidates_stats().await;
+    }
+    assert!(
+        remote
+            .iter()
+            .any(|s| s.candidate_type == CandidateType::Host)
+            && remote
+                .iter()
+                .any(|s| s.candidate_type == CandidateType::Relay),
+        "a remote host and a remote relay candidate"
+    );
+    for s in &remote {
+        assert_eq!(
+            s.relay_protocol, "",
+            "remote {} candidate",
+            s.candidate_type
+        );
+    }
+    a.close().await?;
+    b.close().await?;
     Ok(())
 }
 

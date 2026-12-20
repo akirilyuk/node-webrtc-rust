@@ -17,6 +17,8 @@ mod agent_transport_test;
 #[cfg(test)]
 pub(crate) mod agent_vnet_test;
 #[cfg(test)]
+mod relay_permission_test;
+#[cfg(test)]
 mod relay_queue_conn_test;
 #[cfg(test)]
 mod turn_stream_conn_test;

@@ -2,10 +2,13 @@
  * Frame-index marker for audio continuity tests.
  *
  * Each 20 ms source frame (960 samples @ 48 kHz, stereo, L=R) carries a sine at
- * `f(i) = 400 + 50 * (i mod 40)` Hz, amplitude 0.3 FS, phase-continuous across frames.
- * The 40 candidate frequencies are exact multiples of the 50 Hz bin spacing of a 960-sample
- * window, so the Goertzel detector sees them as orthogonal. A cross-faded merge of two frames
- * or concealment shows up as `ambiguous`, a missing frame as a gap in the unwrapped sequence.
+ * `f(i) = 400 + 50 * (i mod 160)` Hz (400 to 8350 Hz), amplitude 0.3 FS, phase-continuous
+ * across frames. The period is longer than the longest stream these tests send (150 frames),
+ * so a marker never repeats within a stream and a step of any length is read at its real
+ * length. The candidate frequencies are exact multiples of the 50 Hz bin spacing of a
+ * 960-sample window, so the Goertzel detector sees them as orthogonal. A cross-faded merge of
+ * two frames or concealment shows up as `ambiguous`, a missing frame as a gap in the unwrapped
+ * sequence.
  *
  * Rust twin (same constants): crates/conference/tests/support/frame_marker.rs.
  */
@@ -13,7 +16,8 @@
 export const MARKER_SAMPLE_RATE = 48_000
 export const MARKER_SAMPLES_PER_FRAME = 960
 export const MARKER_FRAME_BYTES = 3_840
-export const MARKER_PERIOD = 40
+/** Must stay above the number of frames in one marked stream, see the file comment. */
+export const MARKER_PERIOD = 160
 export const MARKER_BASE_HZ = 400
 export const MARKER_STEP_HZ = 50
 export const MARKER_AMPLITUDE = 0.3
@@ -138,22 +142,27 @@ export interface SequenceAnalysis {
    * unwrapped forward steps between consecutive advancing markers (a long forward step counts
    * at its unwrapped length). A stream of N source frames has a span of at most N - 1, so a
    * backward step (a replay) that a merge budget lets through as forward shows up as a span
-   * about 40 too long.
+   * about one period too long.
    */
   span: number
 }
 
 export interface AnalyseOptions {
   /**
+   * Marker period of `indices` (default `MARKER_PERIOD`). Only for sequences recorded with
+   * another period.
+   */
+  period?: number
+  /**
    * Output frames the mixer reports as merged (`mixStats`: `compressed + overflowCompressed +
    * listenerCatchupCompressed + listenerSkipped`). Each merge swallows one marker index, so a
    * run of merged (ambiguous) frames advances the index faster than one per frame.
    *
-   * The sequence is unwrapped mod 40, which is only unambiguous for a forward step of at most 20.
-   * A longer run of merges or concealed frames steps further than that (11 merged frames moved
-   * the marker 23 ahead in a stalled run). A step above 20 therefore counts as forward when the
-   * indices it skips beyond its unknown frames are paid for by the merges not used yet, and at
-   * most one per frame of the step. Anything else above 20 is `reordered`. Default 0: no merge
+   * The sequence is unwrapped mod the period, which is only unambiguous for a forward step of
+   * at most half of it (80). A longer run of merges or concealed frames can step further than
+   * that. A step above half the period therefore counts as forward when the indices it skips
+   * beyond its unknown frames are paid for by the merges not used yet, and at most one per frame
+   * of the step. Anything else above half the period is `reordered`. Default 0: no merge
    * is accounted for, so only a run of unknown frames can explain a long forward step.
    */
   mergedFrames?: number
@@ -184,11 +193,10 @@ export interface AnalyseOptions {
 const MAX_STACKED_MERGE_INDICES = 3
 
 /**
- * Analyse detected indices, unwrapping mod 40. Leading silence is ignored. An ambiguous or
+ * Analyse detected indices, unwrapping mod the period. Leading silence is ignored. An ambiguous or
  * interior-silent frame stands in for one unknown frame, so it explains one missing index
  * (the Rust twin `analyze` in `crates/conference/tests/support/frame_marker.rs` does the same;
- * it still treats every step above 20 as `reordered`, see `AnalyseOptions.mergedFrames` and
- * `AnalyseOptions.listenerCatchupFrames` and `AnalyseOptions.listenerSkippedFrames`).
+ * it has no counterpart of `AnalyseOptions.listenerSkippedFrames`).
  */
 export function analyseSequence(
   indices: readonly DetectedIndex[],
@@ -206,6 +214,7 @@ export function analyseSequence(
     firstIndexAt: -1,
     span: 0,
   }
+  const period = opts.period ?? MARKER_PERIOD
   let lastMarker = -1
   indices.forEach((idx, pos) => {
     if (typeof idx === 'number') lastMarker = pos
@@ -215,8 +224,8 @@ export function analyseSequence(
   let pendingDups = 0
   let mergesLeft = opts.mergedFrames ?? 0
   const catchup = Math.min(opts.listenerCatchupFrames ?? 0, mergesLeft)
-  // Listener catch-up merges stacked on queue compressions: one frame can absorb three indices.
   const jumped = 2 * (opts.listenerSkippedFrames ?? 0)
+  // Listener catch-up merges stacked on queue compressions: one frame can absorb three indices.
   const perFrame = catchup > 0 && mergesLeft - catchup > 0 ? MAX_STACKED_MERGE_INDICES : 1
   indices.forEach((idx, pos) => {
     if (idx === 'silence' && out.firstIndexAt >= 0) out.silent++
@@ -241,21 +250,20 @@ export function analyseSequence(
       prev = idx
       return
     }
-    const delta = (((idx - prev) % MARKER_PERIOD) + MARKER_PERIOD) % MARKER_PERIOD
+    const delta = (((idx - prev) % period) + period) % period
     if (delta === 0) {
       pendingDups++
       return
     }
     // Indices this step skips that no unknown frame (ambiguous / interior silence) stands in for.
     const unexplained = Math.max(0, delta - 1 - unknown)
-    // A step above half the period is ambiguous mod 40 (forward by `delta` or back by
-    // `40 - delta`). It is forward when the unknown frames cover it, or when unused merges pay
+    // A step above half the period is ambiguous (forward by `delta` or back by
+    // `period - delta`). It is forward when the unknown frames cover it, or when unused merges pay
     // for the rest and each frame of the step absorbed at most `perFrame` indices (one, or
     // three when listener catch-up merges two queue-compressed ticks), plus the ticks of a jump.
     const longForward =
-      delta > MARKER_PERIOD / 2 &&
-      unexplained <= Math.min(mergesLeft, perFrame * (unknown + 1) + jumped)
-    if (delta > MARKER_PERIOD / 2 && !longForward) {
+      delta > period / 2 && unexplained <= Math.min(mergesLeft, perFrame * (unknown + 1) + jumped)
+    if (delta > period / 2 && !longForward) {
       out.reordered++
     } else {
       if (longForward) mergesLeft -= unexplained

@@ -29,6 +29,7 @@ members = [
 ]
 exclude = [
     "third_party/dtls",
+    "third_party/turn",
     "third_party/webrtc",
     "third_party/webrtc-ice",
     "third_party/webrtc-sctp",
@@ -36,6 +37,7 @@ exclude = [
 
 [patch.crates-io]
 dtls = { path = "third_party/dtls" }
+turn = { path = "third_party/turn" }
 webrtc = { path = "third_party/webrtc" }
 webrtc-ice = { path = "third_party/webrtc-ice" }
 webrtc-sctp = { path = "third_party/webrtc-sctp" }

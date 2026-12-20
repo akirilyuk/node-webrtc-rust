@@ -20,6 +20,7 @@ use node_webrtc_rust_speech::pipeline::{
 use node_webrtc_rust_speech::speaker_gate::{
     recheck_barge_earliest_ms, Outcome, SpeakerGate, Verdict, DEFAULT_RECHECK_MAX_WINDOWS,
 };
+use node_webrtc_rust_speech::stt_hold::{BeginSttHoldOptions, ReleaseSttHoldOptions};
 use node_webrtc_rust_speech::{PcmWriter, SpeechResult, VendorRegistry, VoiceAgent};
 use node_webrtc_rust_vendor_mock::MockFactory;
 use tokio::sync::{broadcast, Notify};
@@ -4245,6 +4246,333 @@ async fn restart_after_stop_with_an_armed_timer_does_not_finish_the_old_utteranc
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_after_stop_during_speech_does_not_finish_the_old_utterance() {
     restart_after_stop(StopState::SpeechRunning).await;
+}
+
+/// The turn of `gate_hold_expiry_arms_the_end_of_turn_timer` on an agent that was stopped and
+/// started again, `pause` after `stop()`: no more audio comes, so only the wall-clock check can
+/// end the turn.
+async fn restarted_agent_ends_the_turn_without_more_audio(pause: Duration) {
+    let mut cfg = agent_config(SpeakerGateConfig::default());
+    cfg.vad.stt_gate_hold_ms = 200;
+    cfg.vad.utterance_finalize_timeout_ms = 300;
+    // The playback must go on while the user speaks.
+    cfg.vad.barge_in.enabled = false;
+    let mut rig = rig_with(cfg).await;
+    rig.agent.stop().await.unwrap();
+    if !pause.is_zero() {
+        sleep(pause).await;
+    }
+    rig.agent.start(None).await.unwrap();
+    rig.start_speaking_for(800).await;
+    let base = rig.log.len();
+    rig.script.lock().unwrap().final_on_finalize = Some("early words".into());
+    feed_speech_with_partial(&mut rig, base, 15, "early").await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechPartial).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    // One more silent frame ends the speech, ten run the 200 ms hold down.
+    rig.feed(&silent_stereo_frame(), 11).await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechFinal).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    rig.drain();
+    assert_eq!(finals_with(&rig, base, "early words"), 1);
+    assert_eq!(
+        rig.log[base..]
+            .iter()
+            .filter(|e| e.kind == SpeechEventKind::UserSpeechFinal)
+            .count(),
+        1
+    );
+    assert_eq!(
+        rig.log[base..]
+            .iter()
+            .filter(|e| e.kind == SpeechEventKind::AgentSpeakingEnd)
+            .count(),
+        0,
+        "the final did not wait for the playback end"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
+/// The check task of the first session has ended before the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_after_a_pause_keeps_the_end_of_turn_timer() {
+    restarted_agent_ends_the_turn_without_more_audio(Duration::from_millis(250)).await;
+}
+
+/// The check task of the first session is usually still asleep when the second one starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_at_once_keeps_the_end_of_turn_timer() {
+    restarted_agent_ends_the_turn_without_more_audio(Duration::ZERO).await;
+}
+
+/// The user talks across a stop and a start: the speech after the start is a turn of its own,
+/// with its own SpeechStart and exactly one final.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_during_speech_hears_speech_that_goes_on() {
+    let mut rig = rig_with(agent_config(SpeakerGateConfig::default())).await;
+    rig.feed(&loud_stereo_frame(), 15).await;
+    rig.drain();
+    assert_eq!(rig.count(SpeechEventKind::VadTriggered), 1, "setup");
+    rig.agent.stop().await.unwrap();
+    rig.drain();
+    let restart = rig.log.len();
+    rig.agent.start(None).await.unwrap();
+    // No silence first.
+    rig.utterance("new words", 20).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    rig.drain();
+    let kinds: Vec<_> = rig.log[restart..].iter().map(|e| e.kind).collect();
+    let count = |kind| kinds.iter().filter(|k| **k == kind).count();
+    assert_eq!(
+        count(SpeechEventKind::VadTriggered),
+        1,
+        "one SpeechStart after the restart: {kinds:?}"
+    );
+    assert_eq!(count(SpeechEventKind::UserSpeechFinal), 1, "{kinds:?}");
+    assert_eq!(finals_with(&rig, restart, "new words"), 1);
+    rig.agent.stop().await.unwrap();
+}
+
+/// The user is cut off by a stop. A host STT hold begun after the next start, before anyone
+/// speaks, holds nothing of the old session: its replay emits no result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_during_speech_does_not_seed_a_hold_with_old_audio() {
+    let mut rig = rig_with(agent_config(SpeakerGateConfig::default())).await;
+    rig.feed(&loud_stereo_frame(), 15).await;
+    rig.agent.stop().await.unwrap();
+    rig.drain();
+    let restart = rig.log.len();
+    rig.agent.start(None).await.unwrap();
+    rig.script.lock().unwrap().final_on_finalize = Some("old words".into());
+    rig.agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    rig.agent
+        .release_stt_hold(ReleaseSttHoldOptions { replay: true })
+        .await
+        .unwrap();
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    rig.drain();
+    assert_eq!(
+        results_since(&rig, restart),
+        vec![],
+        "nobody spoke after the restart"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
+/// Starts `stop()` while a step of the old session is parked, then releases the step: after
+/// `stop()` returned if it does not wait for the step, else while `stop()` waits for it. Returns
+/// once both are done: how long after the release `stop()` returned, `None` when it was first.
+async fn stop_around_a_parked_step(
+    agent: &Arc<VoiceAgent>,
+    release: impl FnOnce(),
+) -> Option<Duration> {
+    let agent = Arc::clone(agent);
+    let mut stop = tokio::spawn(async move { agent.stop().await });
+    // Well below the bounds of `stop()`, so a loaded host does not release after them.
+    let returned = tokio::time::timeout(Duration::from_millis(100), &mut stop).await;
+    release();
+    let released = Instant::now();
+    match returned {
+        Ok(result) => {
+            result.unwrap().unwrap();
+            None
+        }
+        Err(_) => {
+            stop.await.unwrap().unwrap();
+            Some(released.elapsed())
+        }
+    }
+}
+
+/// Results emitted at or after `base`.
+fn results_since(rig: &Rig, base: usize) -> Vec<(SpeechEventKind, Option<String>)> {
+    rig.log[base..]
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                SpeechEventKind::UserSpeechPartial
+                    | SpeechEventKind::UserSpeechFinal
+                    | SpeechEventKind::UserSttNotFound
+            )
+        })
+        .map(|e| (e.kind, e.text.clone()))
+        .collect()
+}
+
+/// A SpeechStart frame that saw the agent running just before `stop()` does not leave an open
+/// utterance for the next session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_drops_the_utterance_of_a_frame_in_flight_at_stop() {
+    let mut cfg = agent_config(SpeakerGateConfig::default());
+    // The parked frame alone is a SpeechStart.
+    cfg.vad.min_speech_duration_ms = 20;
+    cfg.vad.stt_listen_timeout_ms = 300;
+    let mut rig = rig_with(cfg).await;
+    let entered = Arc::new(Notify::new());
+    let go = Arc::new(Notify::new());
+    let (hook_entered, hook_go) = (Arc::clone(&entered), Arc::clone(&go));
+    rig.agent.set_inbound_running_hook(Some(Arc::new(move || {
+        let (entered, go) = (Arc::clone(&hook_entered), Arc::clone(&hook_go));
+        Box::pin(async move {
+            entered.notify_one();
+            go.notified().await;
+        })
+    })));
+    let agent = Arc::clone(&rig.agent);
+    let frame = tokio::spawn(async move {
+        agent
+            .process_inbound_pcm(Bytes::from(loud_stereo_frame()), 20)
+            .await
+    });
+    entered.notified().await;
+    rig.agent.set_inbound_running_hook(None);
+    stop_around_a_parked_step(&rig.agent, || go.notify_one()).await;
+    frame.await.unwrap().unwrap();
+    rig.drain();
+
+    let restart = rig.log.len();
+    rig.agent.start(None).await.unwrap();
+    // Silence only, for more than the listen timeout in audio and in wall time.
+    for _ in 0..30 {
+        rig.feed(&silent_stereo_frame(), 1).await;
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    rig.drain();
+    assert_eq!(
+        results_since(&rig, restart),
+        vec![],
+        "nobody spoke after the restart"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
+/// `stop()` does not wait for ever for a frame that never ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_stop_is_bounded_when_a_frame_never_ends() {
+    let rig = rig_with(agent_config(SpeakerGateConfig::default())).await;
+    let entered = Arc::new(Notify::new());
+    let hook_entered = Arc::clone(&entered);
+    rig.agent.set_inbound_running_hook(Some(Arc::new(move || {
+        let entered = Arc::clone(&hook_entered);
+        Box::pin(async move {
+            entered.notify_one();
+            std::future::pending::<()>().await;
+        })
+    })));
+    let agent = Arc::clone(&rig.agent);
+    let frame = tokio::spawn(async move {
+        agent
+            .process_inbound_pcm(Bytes::from(loud_stereo_frame()), 20)
+            .await
+    });
+    entered.notified().await;
+    tokio::time::timeout(Duration::from_secs(20), rig.agent.stop())
+        .await
+        .expect("stop() is bounded")
+        .unwrap();
+    frame.abort();
+}
+
+/// An event handler that stops the agent while a frame is being processed: `stop()` waits for
+/// the frame and returns soon after it ended. If the two waited for each other, `stop()` would
+/// return only at its 2 s bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_stop_from_an_event_handler_returns() {
+    let rig = rig_with(agent_config(SpeakerGateConfig::default())).await;
+    let mut events = rig.agent.subscribe_events();
+    let agent = Arc::clone(&rig.agent);
+    let handler = tokio::spawn(async move {
+        while events.recv().await.unwrap().kind != SpeechEventKind::VadTriggered {}
+        let entered = Arc::new(Notify::new());
+        let go = Arc::new(Notify::new());
+        let (hook_entered, hook_go) = (Arc::clone(&entered), Arc::clone(&go));
+        agent.set_inbound_running_hook(Some(Arc::new(move || {
+            let (entered, go) = (Arc::clone(&hook_entered), Arc::clone(&hook_go));
+            Box::pin(async move {
+                entered.notify_one();
+                go.notified().await;
+            })
+        })));
+        entered.notified().await;
+        agent.set_inbound_running_hook(None);
+        stop_around_a_parked_step(&agent, || go.notify_one()).await
+    });
+    // Frames go on until the handler is done; one of them is parked.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !handler.is_finished() {
+            rig.feed(&loud_stereo_frame(), 1).await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stop() returned");
+    let after_release = handler
+        .await
+        .unwrap()
+        .expect("stop() waited for the parked frame");
+    assert!(
+        after_release < Duration::from_millis(1500),
+        "stop() returned {after_release:?} after the frame was released"
+    );
+    assert!(!rig.agent.is_running());
+}
+
+/// A transcript the STT result pump took just before `stop()` is not applied once `stop()` has
+/// returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_drops_a_transcript_taken_before_stop() {
+    let mut cfg = agent_config(SpeakerGateConfig::default());
+    cfg.vad.utterance_finalize_timeout_ms = 300;
+    let mut rig = rig_with(cfg).await;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Mutex::new(Some(go_rx));
+    rig.agent.set_stt_result_taken_hook(Some(Arc::new(move || {
+        // Only the first result is parked.
+        let Some(go) = go_rx.lock().unwrap().take() else {
+            return;
+        };
+        entered_tx.send(()).unwrap();
+        let _ = tokio::task::block_in_place(|| go.recv_timeout(Duration::from_secs(20)));
+    })));
+    // The user speaks, and the vendor answers with a partial.
+    rig.feed(&loud_stereo_frame(), 10).await;
+    {
+        let mut script = rig.script.lock().unwrap();
+        script.partial_next = Some("old words".into());
+        script.partial_after_audio = true;
+    }
+    rig.feed(&loud_stereo_frame(), 1).await;
+    tokio::task::block_in_place(|| entered_rx.recv_timeout(Duration::from_secs(10)))
+        .expect("the pump took the partial");
+    stop_around_a_parked_step(&rig.agent, || go_tx.send(()).unwrap()).await;
+    // Barrier: the pump holds the agent while it handles a result, so once only the test holds it,
+    // that result has been applied or dropped.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(&rig.agent) > 1 {
+        assert!(Instant::now() < deadline, "the old pump never ended");
+        sleep(Duration::from_millis(1)).await;
+    }
+    rig.drain();
+
+    let stopped = rig.log.len();
+    rig.agent.start(None).await.unwrap();
+    rig.feed(&silent_stereo_frame(), 30).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    // Twice the finalize timeout, no audio.
+    sleep(Duration::from_millis(600)).await;
+    rig.drain();
+    assert_eq!(
+        results_since(&rig, stopped),
+        vec![],
+        "nobody spoke after the restart"
+    );
+    rig.agent.stop().await.unwrap();
 }
 
 /// Speech that a real vendor transcribes: feeds `loud` frames one at a time and, once this

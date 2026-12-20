@@ -115,9 +115,9 @@ type Row = Record<string, unknown>
 
 /**
  * The local candidate of the selected pair (nominated and succeeded), read from `getStats()`.
- * Uses only the `candidate-pair` fields `nominated`, `state`, `localCandidateId` and the
- * `local-candidate` field `candidateType`. It does not read `relayProtocol`: the native stats
- * set it to "udp" for every local candidate (agent_stats.rs), so it cannot tell TCP from UDP.
+ * Uses the `candidate-pair` fields `nominated`, `state` and `localCandidateId`, and the
+ * `local-candidate` fields `candidateType` and `relayProtocol` (how a relay candidate reaches its
+ * TURN server: `udp`, `tcp` or `tls`; absent for other candidates).
  */
 async function selectedLocalCandidate(pc: RTCPeerConnection): Promise<Row> {
   const report = await pc.getStats()
@@ -139,6 +139,13 @@ describe.skipIf(!turnAvailable)('TURN relay integration', () => {
 
     try {
       await exchangeSdp(pc1, pc2)
+      // The server is reached over the transport its URL names (UDP unless it says `transport=tcp`).
+      const transport = turnHost.includes('transport=tcp') ? 'tcp' : 'udp'
+      for (const pc of [pc1, pc2]) {
+        const local = await selectedLocalCandidate(pc)
+        expect(local.candidateType).toBe('relay')
+        expect(local.relayProtocol).toBe(transport)
+      }
     } finally {
       pc1.close()
       pc2.close()
@@ -185,6 +192,7 @@ describe.skipIf(!turnAvailable)('TURN relay through a delaying proxy', () => {
         for (const pc of [a, b]) {
           const local = await selectedLocalCandidate(pc)
           expect(local.candidateType).toBe('relay')
+          expect(local.relayProtocol).toBe(transport)
         }
         expect(proxy.bytesToServer()).toBeGreaterThan(0)
         expect(proxy.bytesToClient()).toBeGreaterThan(0)

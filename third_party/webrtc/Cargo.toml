@@ -178,3 +178,8 @@ version = "0.11.3"
 
 [dev-dependencies.regex]
 version = "1.9.5"
+
+# The vendored `turn` (third_party/turn): this crate is built on its own by CI and is not a workspace member, so the
+# root `[patch.crates-io]` does not reach it. Without this its tests run against the published `turn`.
+[patch.crates-io]
+turn = { path = "../turn" }

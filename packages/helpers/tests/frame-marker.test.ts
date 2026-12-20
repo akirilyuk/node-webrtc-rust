@@ -5,7 +5,9 @@ import {
   detectIndex,
   FrameMarkerGenerator,
   MARKER_FRAME_BYTES,
+  MARKER_PERIOD,
   markedFrame,
+  type AnalyseOptions,
   type DetectedIndex,
 } from './support/frame-marker.js'
 
@@ -27,9 +29,9 @@ describe('frame-marker helper', () => {
     }
   })
 
-  it('detects every index 0..79 (wraps mod 40) with phase-continuous frames', () => {
-    const detected = detectRun(seq(0, 80))
-    expect(detected).toEqual(seq(0, 80).map((i) => i % 40))
+  it('detects every index of two periods with phase-continuous frames', () => {
+    const detected = detectRun(seq(0, 2 * MARKER_PERIOD))
+    expect(detected).toEqual(seq(0, 2 * MARKER_PERIOD).map((i) => i % MARKER_PERIOD))
   })
 
   it('reports silence for a zero frame', () => {
@@ -37,12 +39,11 @@ describe('frame-marker helper', () => {
   })
 
   it('a clean run of 150 frames spans 149 indices', () => {
-    const marksOnly = seq(0, 150).map((i) => i % 40)
-    expect(analyseSequence(marksOnly)).toMatchObject({ span: 149, reordered: 0, gaps: 0 })
+    expect(analyseSequence(seq(0, 150))).toMatchObject({ span: 149, reordered: 0, gaps: 0 })
   })
 
   it('perfect sequence across the wrap: no gaps, no duplicates', () => {
-    const r = analyseSequence(detectRun(seq(30, 60)))
+    const r = analyseSequence(detectRun(seq(MARKER_PERIOD - 10, 60)))
     expect(r).toMatchObject({ played: 60, gaps: 0, duplicates: 0, ambiguous: 0 })
   })
 
@@ -59,7 +60,7 @@ describe('frame-marker helper', () => {
   })
 
   it('dropping one frame at the wrap counts one gap', () => {
-    const idx = seq(0, 50).filter((i) => i !== 40)
+    const idx = seq(MARKER_PERIOD - 20, 50).filter((i) => i !== MARKER_PERIOD)
     expect(analyseSequence(detectRun(idx))).toMatchObject({ gaps: 1, duplicates: 0 })
   })
 
@@ -105,7 +106,44 @@ describe('frame-marker helper', () => {
     expect(analyseSequence(detectRun(idx))).toMatchObject({ reordered: 1, duplicates: 0, gaps: 0 })
   })
 
-  describe('a forward step of more than half the period (mod-40 aliasing)', () => {
+  describe('a step of more than 40 frames (one period of the old marker)', () => {
+    // 0..49 heard, 14 merged outputs carry 50..91, then 92..149: one step of 43. The mixer
+    // counts 28 merges: each output is a catch-up merge of a compressed pair and a plain tick.
+    const run = (tail: number[]): DetectedIndex[] => [
+      ...detectRun(seq(0, 50)),
+      ...Array.from({ length: 14 }, (): DetectedIndex => 'ambiguous'),
+      ...detectRun(tail),
+    ]
+    const stats = { mergedFrames: 28, listenerCatchupFrames: 14 }
+
+    it('is read at its full length, with exactly the counted merges as gaps', () => {
+      const r = analyseSequence(run(seq(92, 58)), stats)
+      expect(r).toMatchObject({ span: 149, gaps: 28, reordered: 0, duplicates: 0 })
+    })
+
+    it.each([1, 5, 10])('a loss of %i frames after it exceeds the counted merges', (lost) => {
+      const heard = seq(92, 58).filter((i) => i < 120 || i >= 120 + lost)
+      const r = analyseSequence(run(heard), stats)
+      expect(r).toMatchObject({ span: 149, gaps: 28 + lost, reordered: 0 })
+    })
+
+    it('a replay of 10 frames after it is reordered', () => {
+      const r = analyseSequence(run([...seq(92, 28), ...seq(110, 40)]), stats)
+      expect(r.reordered).toBeGreaterThan(0)
+    })
+
+    it('period 40 read the step as 3 and hid the loss', () => {
+      const heard = run(seq(92, 58).filter((i) => i < 120 || i >= 125))
+      const mod40 = heard.map((i) => (typeof i === 'number' ? i % 40 : i))
+      expect(analyseSequence(mod40, { ...stats, period: 40 })).toMatchObject({ span: 109, gaps: 5 })
+    })
+  })
+
+  // Synthetic and recorded sequences from the time the marker repeated every 40 frames. They
+  // keep their period: the rule for a step above half the period is the same for any period.
+  describe('a forward step of more than half the period (sequences mod 40)', () => {
+    const analyseMod40 = (indices: readonly DetectedIndex[], opts: AnalyseOptions = {}) =>
+      analyseSequence(indices, { ...opts, period: 40 })
     /** Markers of source frames `from..from+count-1`, as the detector reports them. */
     const marks = (from: number, count: number): DetectedIndex[] =>
       seq(from, count).map((i) => i % 40)
@@ -117,7 +155,7 @@ describe('frame-marker helper', () => {
     const stalled = [...marks(0, 21), ...ambiguous(11), ...marks(83, 31)]
 
     it('is forward when the merges the mixer reports pay for it', () => {
-      const r = analyseSequence(stalled, { mergedFrames: 11 })
+      const r = analyseMod40(stalled, { mergedFrames: 11 })
       expect(r).toMatchObject({
         reordered: 0,
         gaps: 11,
@@ -129,19 +167,19 @@ describe('frame-marker helper', () => {
 
     it('is reordered when no merge is accounted for', () => {
       // 17 frames (3..19) read as backward steps of 17..1 until the marker wraps.
-      expect(analyseSequence(stalled).reordered).toBe(17)
-      expect(analyseSequence(stalled, { mergedFrames: 10 }).reordered).toBeGreaterThan(0)
+      expect(analyseMod40(stalled).reordered).toBe(17)
+      expect(analyseMod40(stalled, { mergedFrames: 10 }).reordered).toBeGreaterThan(0)
     })
 
     it('spends the merge budget: a second long step needs its own merges', () => {
       const twice = [...stalled, ...ambiguous(11), ...marks(83 + 31 + 22, 10)]
-      expect(analyseSequence(twice, { mergedFrames: 22 })).toMatchObject({ reordered: 0, gaps: 22 })
-      expect(analyseSequence(twice, { mergedFrames: 11 }).reordered).toBeGreaterThan(0)
+      expect(analyseMod40(twice, { mergedFrames: 22 })).toMatchObject({ reordered: 0, gaps: 22 })
+      expect(analyseMod40(twice, { mergedFrames: 11 }).reordered).toBeGreaterThan(0)
     })
 
     it('an adjacent swap is still reordered with a large merge budget', () => {
       const idx = [...marks(0, 10), 11, 10, ...marks(12, 9)]
-      expect(analyseSequence(idx, { mergedFrames: 100 })).toMatchObject({
+      expect(analyseMod40(idx, { mergedFrames: 100 })).toMatchObject({
         reordered: 1,
         gaps: 1,
         duplicates: 0,
@@ -151,25 +189,25 @@ describe('frame-marker helper', () => {
     it('a listener jump over compressed ticks is one forward step', () => {
       // 12 ticks skipped, each a compressed pair: 24 source frames gone in one step.
       const idx = [...marks(0, 11), ...marks(35, 11)]
-      expect(analyseSequence(idx, { mergedFrames: 24, listenerSkippedFrames: 12 })).toMatchObject({
+      expect(analyseMod40(idx, { mergedFrames: 24, listenerSkippedFrames: 12 })).toMatchObject({
         reordered: 0,
         gaps: 24,
         duplicates: 0,
         span: 45,
       })
-      expect(analyseSequence(idx, { mergedFrames: 24 }).reordered).toBeGreaterThan(0)
+      expect(analyseMod40(idx, { mergedFrames: 24 }).reordered).toBeGreaterThan(0)
     })
 
     it('a replay hidden by a jump budget walks a span longer than the stream', () => {
       const idx = [...marks(0, 31), ...marks(21, 129)]
-      const r = analyseSequence(idx, { mergedFrames: 40, listenerSkippedFrames: 20 })
+      const r = analyseMod40(idx, { mergedFrames: 40, listenerSkippedFrames: 20 })
       expect(r.span).toBeGreaterThan(149)
     })
 
     it('a long run of unknown frames explains the step by itself', () => {
       // 25 unknown frames then marker 5 + 26: forward, with no merge needed.
       const idx = [...marks(0, 6), ...ambiguous(25), ...marks(31, 5)]
-      expect(analyseSequence(idx)).toMatchObject({ reordered: 0, gaps: 0, ambiguous: 25 })
+      expect(analyseMod40(idx)).toMatchObject({ reordered: 0, gaps: 0, ambiguous: 25 })
     })
 
     describe('listener catch-up merges stacked on queue compressions', () => {
@@ -195,7 +233,7 @@ describe('frame-marker helper', () => {
       const stats = { mergedFrames: 11 + 40, listenerCatchupFrames: 40 }
 
       it('reads the recorded run as forward when both merge kinds are reported', () => {
-        const r = analyseSequence(recorded, stats)
+        const r = analyseMod40(recorded, stats)
         expect(r.reordered).toBe(0)
         expect(r.duplicates).toBe(0)
         expect(r.gaps).toBeLessThanOrEqual(stats.mergedFrames)
@@ -203,7 +241,7 @@ describe('frame-marker helper', () => {
       })
 
       it('misread it as 12 backward steps and a duplicate before (one index per frame)', () => {
-        expect(analyseSequence(recorded, { mergedFrames: stats.mergedFrames })).toMatchObject({
+        expect(analyseMod40(recorded, { mergedFrames: stats.mergedFrames })).toMatchObject({
           reordered: 12,
           duplicates: 1,
         })
@@ -214,18 +252,19 @@ describe('frame-marker helper', () => {
         // frame. No queue compression: a catch-up frame merges two plain ticks, absorbing one.
         const idx = [...marks(0, 21), ...ambiguous(5), ...marks(42, 10)]
         expect(
-          analyseSequence(idx, { mergedFrames: 40, listenerCatchupFrames: 40 }).reordered,
+          analyseMod40(idx, { mergedFrames: 40, listenerCatchupFrames: 40 }).reordered,
         ).toBeGreaterThan(0)
-        expect(analyseSequence(idx, { mergedFrames: 41, listenerCatchupFrames: 40 })).toMatchObject(
-          { reordered: 0, gaps: 16 },
-        )
+        expect(analyseMod40(idx, { mergedFrames: 41, listenerCatchupFrames: 40 })).toMatchObject({
+          reordered: 0,
+          gaps: 16,
+        })
       })
 
       it('a replay hidden by stacked merges walks a span longer than the stream', () => {
         // 41 source frames 0..40, but after 9 unknown frames the run steps back 15 (30 -> 15).
         // Mod 40 that is +25, which the stacked-merge budget pays for: not `reordered`.
         const idx = [...marks(0, 31), ...ambiguous(9), ...marks(15, 26)]
-        const r = analyseSequence(idx, { mergedFrames: 60, listenerCatchupFrames: 30 })
+        const r = analyseMod40(idx, { mergedFrames: 60, listenerCatchupFrames: 30 })
         expect(r.reordered).toBe(0)
         // The span check catches it: 30 + 25 + 25 = 80 > 40.
         expect(r.span).toBe(80)
@@ -234,9 +273,9 @@ describe('frame-marker helper', () => {
 
       it('an adjacent swap is still reordered with stacked merges', () => {
         const idx = [...marks(0, 10), 11, 10, ...marks(12, 9)]
-        expect(
-          analyseSequence(idx, { mergedFrames: 100, listenerCatchupFrames: 50 }).reordered,
-        ).toBe(1)
+        expect(analyseMod40(idx, { mergedFrames: 100, listenerCatchupFrames: 50 }).reordered).toBe(
+          1,
+        )
       })
     })
   })
@@ -263,7 +302,7 @@ describe('frame-marker helper', () => {
       seed = (seed * 1664525 + 1013904223) >>> 0
       return seed / 0xffffffff - 0.5
     }
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < MARKER_PERIOD; i++) {
       const f = gen.next(i, 0.05)
       for (let n = 0; n < 960; n++) {
         const s = Math.max(

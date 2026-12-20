@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.30.2] - 2026-12-20
+
+### Fixed
+
+- **stats:** `getStats()` reported `relayProtocol: "udp"` for every candidate. A local relay candidate now reports how it reaches its TURN server: `udp` or `tcp`. Other candidates, local and remote, no longer have the `relayProtocol` field.
+- **ice:** When a TURN server did not answer a permission request, the client treated the permission as granted. The first datagrams to that peer were lost, and if the channel bind that follows stayed unanswered too (in a test, an outage of 18 s), the peer could not be reached for at least 30 s. The client now asks again with the next datagram.
+- **speech:** Fixed several problems when a voice agent is stopped and started again on the same instance. Before, a turn after which no more audio arrived could stay without its final, because the end-of-turn timer did not run again. Speech that went on over the restart was not heard. An audio frame or a transcript that was still being processed at `stop()` could cause a `user_stt_not_found` or a final with the old words after the restart, and an STT hold begun right after it could replay the old audio. `stop()` now waits for such a frame or transcript, for a limited time.
+
 ## [0.30.1] - 2026-12-19
 
 ### Fixed

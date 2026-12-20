@@ -4247,6 +4247,63 @@ async fn restart_after_stop_during_speech_does_not_finish_the_old_utterance() {
     restart_after_stop(StopState::SpeechRunning).await;
 }
 
+/// The turn of `gate_hold_expiry_arms_the_end_of_turn_timer` on an agent that was stopped and
+/// started again, `pause` after `stop()`: no more audio comes, so only the wall-clock check can
+/// end the turn.
+async fn restarted_agent_ends_the_turn_without_more_audio(pause: Duration) {
+    let mut cfg = agent_config(SpeakerGateConfig::default());
+    cfg.vad.stt_gate_hold_ms = 200;
+    cfg.vad.utterance_finalize_timeout_ms = 300;
+    // The playback must go on while the user speaks.
+    cfg.vad.barge_in.enabled = false;
+    let mut rig = rig_with(cfg).await;
+    rig.agent.stop().await.unwrap();
+    if !pause.is_zero() {
+        sleep(pause).await;
+    }
+    rig.agent.start(None).await.unwrap();
+    rig.start_speaking_for(800).await;
+    let base = rig.log.len();
+    rig.script.lock().unwrap().final_on_finalize = Some("early words".into());
+    feed_speech_with_partial(&mut rig, base, 15, "early").await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechPartial).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    // One more silent frame ends the speech, ten run the 200 ms hold down.
+    rig.feed(&silent_stereo_frame(), 11).await;
+    wait_kind_since(&mut rig, base, SpeechEventKind::UserSpeechFinal).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    rig.drain();
+    assert_eq!(finals_with(&rig, base, "early words"), 1);
+    assert_eq!(
+        rig.log[base..]
+            .iter()
+            .filter(|e| e.kind == SpeechEventKind::UserSpeechFinal)
+            .count(),
+        1
+    );
+    assert_eq!(
+        rig.log[base..]
+            .iter()
+            .filter(|e| e.kind == SpeechEventKind::AgentSpeakingEnd)
+            .count(),
+        0,
+        "the final did not wait for the playback end"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
+/// The check task of the first session has ended before the restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_after_a_pause_keeps_the_end_of_turn_timer() {
+    restarted_agent_ends_the_turn_without_more_audio(Duration::from_millis(250)).await;
+}
+
+/// The check task of the first session is usually still asleep when the second one starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_at_once_keeps_the_end_of_turn_timer() {
+    restarted_agent_ends_the_turn_without_more_audio(Duration::ZERO).await;
+}
+
 /// Speech that a real vendor transcribes: feeds `loud` frames one at a time and, once this
 /// utterance's STT stream is open (`stt_stream_start` logged after `base`), scripts one partial
 /// for it, then waits until the fake handed it out (no sleeps).

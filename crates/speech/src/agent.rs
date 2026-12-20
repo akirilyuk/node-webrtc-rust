@@ -743,7 +743,9 @@ pub struct VoiceAgent {
     /// In-flight async vendor `synthesize` calls (may outlive aborted Tokio workers).
     tts_vendor_calls_inflight: Arc<AtomicUsize>,
     weak_self: Weak<VoiceAgent>,
-    c2_ticker_started: AtomicBool,
+    /// Raised by every `start`. The wall-clock ticker of an earlier session ends when it sees a
+    /// generation that is not its own, so a restart has exactly one ticker.
+    c2_ticker_generation: AtomicU64,
     /// True while a `process_inbound_pcm` call is running. The wall-clock ticker skips its C1/C2
     /// checks then: a long call (slow decode inside finalize) is not "PCM stopped".
     inbound_in_flight: AtomicBool,
@@ -964,7 +966,7 @@ impl VoiceAgent {
             tts_worker_tasks_alive: Arc::new(AtomicUsize::new(0)),
             tts_vendor_calls_inflight: Arc::new(AtomicUsize::new(0)),
             weak_self: weak.clone(),
-            c2_ticker_started: AtomicBool::new(false),
+            c2_ticker_generation: AtomicU64::new(0),
             inbound_in_flight: AtomicBool::new(false),
             running_flag: AtomicBool::new(false),
             epoch: Instant::now(),
@@ -1903,14 +1905,10 @@ impl VoiceAgent {
         std::time::Duration::from_millis(now.saturating_sub(last))
     }
 
-    fn ensure_c2_wall_clock_ticker(self: &Arc<Self>) {
-        if self
-            .c2_ticker_started
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
-        }
+    /// Starts this session's wall-clock ticker. It ends when the agent is not running or was
+    /// started again (up to 50 ms after `stop`, so a fast restart can overlap the old one).
+    fn start_c2_wall_clock_ticker(self: &Arc<Self>) {
+        let generation = self.c2_ticker_generation.fetch_add(1, Ordering::SeqCst) + 1;
         // Hold only a Weak: a strong ref here would keep the agent alive after the last
         // external owner drops it without stop(). `this` is loop-scoped and never held
         // across the sleep.
@@ -1925,7 +1923,7 @@ impl VoiceAgent {
                     let inner = this.inner.lock().await;
                     inner.running
                 };
-                if !running {
+                if !running || this.c2_ticker_generation.load(Ordering::SeqCst) != generation {
                     break;
                 }
                 if let Err(error) = this.c2_wall_clock_tick().await {
@@ -2082,7 +2080,7 @@ impl VoiceAgent {
             self.emit(SpeechEvent::speaker_gate_ready(self.speaker_gate_build_ms));
         }
         if let Some(this) = self.weak_self.upgrade() {
-            this.ensure_c2_wall_clock_ticker();
+            this.start_c2_wall_clock_ticker();
         }
         Ok(())
     }

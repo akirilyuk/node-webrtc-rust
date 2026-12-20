@@ -1,0 +1,3 @@
+### Fixed
+
+- **core:** A `LocalAudioTrack` added to a second `RTCPeerConnection` while the first one was still open sent no audio on the second connection, also after the first had closed, and the remote `ontrack` never fired. The track now sends to every connection it was added to, and closing or removing it from one connection does not affect the others. When two connections negotiated different codecs, the newest one gets the audio; the other is silent until the newest is closed or the track is removed from it. A connection that can no longer send does not make `writeSample` fail while another one can.

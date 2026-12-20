@@ -2,15 +2,28 @@
 //!
 //! Run serially in CI/local integration (`--test-threads=1`) — parallel runs flake on shared ICE.
 
+use std::any::Any;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use bytes::Bytes;
 use node_webrtc_rust_core::{
-    ConnectionState, DataChannelState, LocalAudioTrack, OfferOptions, PeerConnection,
-    PeerConnectionConfig, RtpTransceiverDirection, RtpTransceiverInit, TrackKind,
-    TransceiverSource,
+    ConnectionState, DataChannelState, DtmfOptions, LocalAudioTrack, OfferOptions, PeerConnection,
+    PeerConnectionConfig, RtpTransceiverDirection, RtpTransceiverInit, SdpType, SessionDescription,
+    TrackKind, TransceiverSource,
 };
 use tokio::time::{sleep, timeout};
+use webrtc::api::media_engine::MediaEngine;
+use webrtc::api::setting_engine::SettingEngine;
+use webrtc::api::APIBuilder;
+use webrtc::peer_connection::configuration::RTCConfiguration;
+use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
+use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtp_transceiver::rtp_codec::{
+    RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
+};
+use webrtc::track::track_local::{TrackLocal, TrackLocalContext};
 
 /// Gather loopback candidates (see `WEBRTC_INCLUDE_LOOPBACK_CANDIDATES`); must run before the first
 /// `PeerConnection::new` in this process because the setting engine is built once.
@@ -652,4 +665,380 @@ async fn test_unresolvable_stun_host_does_not_stall_gathering() {
     assert_eq!(msg.data.as_ref(), b"hello");
 
     close_peer_pair(&pc1, &pc2).await;
+}
+
+/// One connection of a track that is shared by several: the local nwr side, the remote
+/// webrtc-rs side, and the RTP packets that reached the remote as (payload type, payload).
+struct SharedTrackLink {
+    local: PeerConnection,
+    remote: Arc<RTCPeerConnection>,
+    received: Arc<Mutex<Vec<(u8, Bytes)>>>,
+}
+
+impl SharedTrackLink {
+    /// Connects `track` to a new remote that accepts only `codecs`.
+    async fn connect(track: &LocalAudioTrack, codecs: &[(&str, u8, u32, u16)]) -> Self {
+        Self::connect_local(track.as_track_local(), codecs).await
+    }
+
+    async fn connect_local(
+        track: Arc<dyn TrackLocal + Send + Sync>,
+        codecs: &[(&str, u8, u32, u16)],
+    ) -> Self {
+        let local = PeerConnection::new(test_config()).await.expect("local pc");
+        let mut engine = MediaEngine::default();
+        for (mime, payload_type, clock_rate, channels) in codecs {
+            engine
+                .register_codec(
+                    RTCRtpCodecParameters {
+                        capability: RTCRtpCodecCapability {
+                            mime_type: (*mime).to_owned(),
+                            clock_rate: *clock_rate,
+                            channels: *channels,
+                            ..Default::default()
+                        },
+                        payload_type: *payload_type,
+                        ..Default::default()
+                    },
+                    RTPCodecType::Audio,
+                )
+                .expect("register codec");
+        }
+        let mut setting = SettingEngine::default();
+        setting.set_include_loopback_candidate(true);
+        let api = APIBuilder::new()
+            .with_media_engine(engine)
+            .with_setting_engine(setting)
+            .build();
+        let remote = Arc::new(
+            api.new_peer_connection(RTCConfiguration::default())
+                .await
+                .expect("remote pc"),
+        );
+        let received: Arc<Mutex<Vec<(u8, Bytes)>>> = Arc::default();
+        let sink = Arc::clone(&received);
+        remote.on_track(Box::new(move |track, _, _| {
+            let sink = Arc::clone(&sink);
+            Box::pin(async move {
+                while let Ok((packet, _)) = track.read_rtp().await {
+                    sink.lock()
+                        .unwrap()
+                        .push((packet.header.payload_type, packet.payload));
+                }
+            })
+        }));
+
+        local.add_track(track).await.expect("add track");
+        let offer = local.create_offer(None).await.expect("create offer");
+        local.set_local_description(offer).await.expect("set offer");
+        local.gathering_complete().await;
+        let offer_sdp = local.local_description().await.expect("offer").sdp;
+        remote
+            .set_remote_description(RTCSessionDescription::offer(offer_sdp).unwrap())
+            .await
+            .expect("remote offer");
+        let answer = remote.create_answer(None).await.expect("create answer");
+        let mut gathered = remote.gathering_complete_promise().await;
+        remote
+            .set_local_description(answer)
+            .await
+            .expect("set answer");
+        let _ = gathered.recv().await;
+        let answer_sdp = remote.local_description().await.expect("answer").sdp;
+        local
+            .set_remote_description(SessionDescription {
+                sdp_type: SdpType::Answer,
+                sdp: answer_sdp,
+            })
+            .await
+            .expect("remote answer");
+        wait_for_connection(&local).await;
+        Self {
+            local,
+            remote,
+            received,
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.received.lock().unwrap().len()
+    }
+
+    fn last(&self) -> (u8, Bytes) {
+        self.received.lock().unwrap().last().cloned().unwrap()
+    }
+
+    /// Waits until 10 more packets arrive. `what` names the failed expectation.
+    async fn expect_audio(&self, what: &str) {
+        let start = self.count();
+        let arrived = timeout(Duration::from_secs(5), async {
+            while self.count() < start + 10 {
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(
+            arrived.is_ok(),
+            "{what}: only {} packets in 5 s",
+            self.count() - start
+        );
+    }
+
+    async fn close(&self) {
+        self.local.close().await.expect("close local");
+        self.remote.close().await.expect("close remote");
+    }
+}
+
+const OPUS: (&str, u8, u32, u16) = ("audio/opus", 111, 48_000, 2);
+const PCMU: (&str, u8, u32, u16) = ("audio/PCMU", 0, 8_000, 0);
+const TELEPHONE_EVENT: (&str, u8, u32, u16) = ("audio/telephone-event", 101, 8_000, 0);
+
+/// One writer at 50 frames/s until dropped. Records every `write_sample` error.
+struct ToneWriter {
+    task: tokio::task::JoinHandle<()>,
+    errors: Arc<Mutex<Vec<String>>>,
+}
+
+impl ToneWriter {
+    fn spawn(track: &LocalAudioTrack) -> Self {
+        let track = track.clone();
+        let errors: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&errors);
+        let pcm: Vec<u8> = (0..960)
+            .flat_map(|i| {
+                let phase = 2.0 * std::f64::consts::PI * 1_000.0 * f64::from(i) / 48_000.0;
+                let s = ((10_000.0 * phase.sin()) as i16).to_le_bytes();
+                [s[0], s[1], s[0], s[1]]
+            })
+            .collect();
+        let pcm = Bytes::from(pcm);
+        let task = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tick.tick().await;
+                let written = track.write_sample(pcm.clone(), Duration::from_millis(20));
+                if let Err(error) = written.await {
+                    sink.lock().unwrap().push(error.to_string());
+                }
+            }
+        });
+        Self { task, errors }
+    }
+
+    fn errors(&self) -> Vec<String> {
+        self.errors.lock().unwrap().clone()
+    }
+}
+
+impl Drop for ToneWriter {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The 1 kHz tone of [`ToneWriter`] as 20 ms of mu-law: 160 bytes that are not near-silence.
+fn assert_pcmu_tone((payload_type, payload): (u8, Bytes)) {
+    assert_eq!(payload_type, PCMU.1);
+    assert_eq!(payload.len(), 160);
+    // mu-law bytes are sent inverted; an exponent of 5 or more means a loud sample.
+    let loud = payload.iter().filter(|b| (!**b >> 4) & 0x07 >= 5).count();
+    assert!(loud > 80, "only {loud} of 160 samples are loud");
+}
+
+#[tokio::test]
+async fn test_track_on_second_connection_is_heard_while_the_first_is_open() {
+    let track = LocalAudioTrack::new("shared", "stream");
+    let writer = ToneWriter::spawn(&track);
+    let a = SharedTrackLink::connect(&track, &[OPUS]).await;
+    a.expect_audio("first connection").await;
+
+    let b = SharedTrackLink::connect(&track, &[OPUS]).await;
+    b.expect_audio("second connection, first still open").await;
+    a.expect_audio("first connection next to the second").await;
+
+    a.close().await;
+    b.expect_audio("second connection after the first closed")
+        .await;
+    assert_eq!(writer.errors(), Vec::<String>::new());
+    b.close().await;
+    settle_after_peer_activity().await;
+}
+
+#[tokio::test]
+async fn test_track_keeps_playing_when_the_first_remote_closes_before_the_local_side() {
+    let track = LocalAudioTrack::new("shared", "stream");
+    let writer = ToneWriter::spawn(&track);
+    let a = SharedTrackLink::connect(&track, &[OPUS]).await;
+    a.expect_audio("first connection").await;
+    // The remote end is gone, the local side stays open with its binding.
+    a.remote.close().await.expect("close remote a");
+
+    let b = SharedTrackLink::connect(&track, &[OPUS]).await;
+    b.expect_audio("second connection, first one dead").await;
+    a.local.close().await.expect("close local a");
+    b.expect_audio("second connection after the local close")
+        .await;
+    assert_eq!(writer.errors(), Vec::<String>::new());
+    b.close().await;
+    settle_after_peer_activity().await;
+}
+
+/// Delegates to a nwr track and keeps the context of its bind.
+struct ContextProbe {
+    track: Arc<dyn TrackLocal + Send + Sync>,
+    context: Mutex<Option<TrackLocalContext>>,
+}
+
+#[async_trait]
+impl TrackLocal for ContextProbe {
+    async fn bind(&self, t: &TrackLocalContext) -> webrtc::error::Result<RTCRtpCodecParameters> {
+        *self.context.lock().unwrap() = Some(t.clone());
+        self.track.bind(t).await
+    }
+
+    async fn unbind(&self, t: &TrackLocalContext) -> webrtc::error::Result<()> {
+        self.track.unbind(t).await
+    }
+
+    fn id(&self) -> &str {
+        self.track.id()
+    }
+
+    fn rid(&self) -> Option<&str> {
+        None
+    }
+
+    fn stream_id(&self) -> &str {
+        self.track.stream_id()
+    }
+
+    fn kind(&self) -> RTPCodecType {
+        self.track.kind()
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[tokio::test]
+async fn test_track_write_fails_only_when_no_connection_can_send() {
+    // The context of a connection that is closed: every write to it fails.
+    let probe = Arc::new(ContextProbe {
+        track: LocalAudioTrack::new("probe", "stream").as_track_local(),
+        context: Mutex::new(None),
+    });
+    let dead = SharedTrackLink::connect_local(Arc::clone(&probe) as _, &[OPUS]).await;
+    dead.close().await;
+    drop(dead);
+    let dead_context = probe.context.lock().unwrap().take().expect("bound once");
+
+    let track = LocalAudioTrack::new("shared", "stream");
+    track
+        .as_track_local()
+        .bind(&dead_context)
+        .await
+        .expect("bind the dead connection");
+    let frame = Bytes::from(vec![0u8; 3_840]);
+    let write = || track.write_sample(frame.clone(), Duration::from_millis(20));
+    write().await.expect_err("only a dead connection is bound");
+
+    let live = SharedTrackLink::connect(&track, &[OPUS]).await;
+    let writer = ToneWriter::spawn(&track);
+    live.expect_audio("live connection next to a dead one")
+        .await;
+    assert_eq!(writer.errors(), Vec::<String>::new());
+    live.close().await;
+    write().await.expect_err("the live connection is gone");
+    settle_after_peer_activity().await;
+}
+
+#[tokio::test]
+async fn test_track_keeps_playing_on_the_first_connection_when_the_second_closes() {
+    let track = LocalAudioTrack::new("shared", "stream");
+    let writer = ToneWriter::spawn(&track);
+    let a = SharedTrackLink::connect(&track, &[OPUS]).await;
+    let b = SharedTrackLink::connect(&track, &[OPUS]).await;
+    b.expect_audio("second connection").await;
+    b.close().await;
+    a.expect_audio("first connection after the second closed")
+        .await;
+    assert_eq!(writer.errors(), Vec::<String>::new());
+    a.close().await;
+    settle_after_peer_activity().await;
+}
+
+#[tokio::test]
+async fn test_track_with_different_codecs_plays_on_the_newest_connection() {
+    let track = LocalAudioTrack::new("shared", "stream");
+    let writer = ToneWriter::spawn(&track);
+    let opus = SharedTrackLink::connect(&track, &[OPUS]).await;
+    opus.expect_audio("opus connection").await;
+
+    let pcmu = SharedTrackLink::connect(&track, &[PCMU]).await;
+    pcmu.expect_audio("newer pcmu connection").await;
+    assert_pcmu_tone(pcmu.last());
+    let format = track.negotiated_format().await.expect("bound format");
+    assert_eq!(format.mime_type.to_ascii_lowercase(), "audio/pcmu");
+    // The older connection is silent: it never gets the other codec's payload.
+    sleep(Duration::from_millis(200)).await;
+    let while_pcmu = opus.count();
+    pcmu.expect_audio("pcmu connection").await;
+    assert_eq!(opus.count(), while_pcmu);
+
+    pcmu.close().await;
+    opus.expect_audio("opus connection after pcmu closed").await;
+    let packets = opus.received.lock().unwrap().clone();
+    assert!(packets.iter().all(|(pt, _)| *pt == OPUS.1));
+
+    // Same the other way round: the older, idle connection closing changes nothing.
+    let pcmu = SharedTrackLink::connect(&track, &[PCMU]).await;
+    pcmu.expect_audio("second pcmu connection").await;
+    opus.close().await;
+    pcmu.expect_audio("pcmu connection after opus closed").await;
+    assert_pcmu_tone(pcmu.last());
+    assert_eq!(writer.errors(), Vec::<String>::new());
+    pcmu.close().await;
+    settle_after_peer_activity().await;
+}
+
+#[tokio::test]
+async fn test_dtmf_stays_on_its_connection_and_fails_when_that_closes() {
+    let track = LocalAudioTrack::new("shared", "stream");
+    let _writer = ToneWriter::spawn(&track);
+    let a = SharedTrackLink::connect(&track, &[PCMU, TELEPHONE_EVENT]).await;
+    let b = SharedTrackLink::connect(&track, &[PCMU, TELEPHONE_EVENT]).await;
+    b.expect_audio("second connection").await;
+
+    let sending = {
+        let track = track.clone();
+        tokio::spawn(async move {
+            track
+                .send_dtmf(&"1".repeat(32), DtmfOptions::default())
+                .await
+        })
+    };
+    let has_event = |link: &SharedTrackLink| {
+        let packets = link.received.lock().unwrap();
+        packets.iter().any(|(pt, _)| *pt == TELEPHONE_EVENT.1)
+    };
+    timeout(Duration::from_secs(5), async {
+        while !has_event(&b) {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("no DTMF on the newest connection");
+    b.close().await;
+    let result = timeout(Duration::from_secs(5), sending)
+        .await
+        .expect("DTMF went on after its connection closed")
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    a.expect_audio("first connection after the DTMF ended")
+        .await;
+    assert!(!has_event(&a), "the tone moved to the other connection");
+    a.close().await;
+    settle_after_peer_activity().await;
 }

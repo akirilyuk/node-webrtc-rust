@@ -48,7 +48,7 @@ const RTP_OUTBOUND_MTU: usize = 1200;
 
 type BoxedPacketizer = Box<dyn Packetizer + Send + Sync>;
 
-/// How telephone-event packets reach the wire for the current bind.
+/// How telephone-event packets reach the wire for one binding.
 struct DtmfBinding {
     payload_type: u8,
     ssrc: u32,
@@ -57,10 +57,13 @@ struct DtmfBinding {
     is_paused: Arc<dyn Fn() -> bool + Send + Sync>,
 }
 
-/// State of the last successful `bind`, replaced and cleared as one unit so a write never
-/// pairs one codec's encoder with another codec's track, and DTMF never outlives its bind.
+/// State of one successful `bind`, added and removed as one unit so a write never pairs one
+/// codec's encoder with another codec's track, and DTMF never outlives its bind.
 struct Bound {
+    /// Context id of the sender: the key for `unbind` and for a rebind of the same sender.
+    id: String,
     generation: u64,
+    /// Holds this binding only, so a dead connection's write error stays its own.
     inner: Arc<TrackLocalStaticRTP>,
     format: NegotiatedAudioFormat,
     codec: AudioCodec,
@@ -71,7 +74,6 @@ struct Bound {
 #[derive(Clone)]
 struct BoundSnapshot {
     generation: u64,
-    inner: Arc<TrackLocalStaticRTP>,
     format: NegotiatedAudioFormat,
 }
 
@@ -80,11 +82,17 @@ struct TxState {
     sequencer: Box<dyn Sequencer + Send + Sync>,
     /// Created at the first bind of a codec and kept across rebinds (continuous seq and ts).
     packetizers: Vec<(AudioCodec, BoxedPacketizer)>,
-    bound: Option<Bound>,
+    /// One entry per sender, oldest first. The last one is the active binding.
+    bindings: Vec<Bound>,
     next_generation: u64,
 }
 
 impl TxState {
+    /// The newest binding: its format is encoded and it can start DTMF.
+    fn active(&self) -> Option<&Bound> {
+        self.bindings.last()
+    }
+
     fn packetizer(&mut self, codec: AudioCodec) -> Option<&mut BoxedPacketizer> {
         self.packetizers
             .iter_mut()
@@ -95,13 +103,14 @@ impl TxState {
 
 /// Underlying track local: PCM in, negotiated codec out.
 ///
-/// One inner RTP track per supported codec (Opus, PCMU, PCMA). `bind` picks the inner track
-/// for the negotiated send codec; only that one ever writes RTP (one writer per track).
+/// The track can be bound to several connections at once. Each frame is encoded once, for the
+/// codec of the newest binding, and goes to every binding that negotiated the same codec. A
+/// binding with a different codec gets no audio meanwhile; it continues when the newer binding
+/// with the other codec is gone. DTMF goes only to the binding that was the newest when the
+/// send began.
 pub struct PcmAudioTrackLocal {
-    /// Opus inner track; also the identity (`id`, `stream_id`) of the whole track.
-    opus: Arc<TrackLocalStaticRTP>,
-    pcmu: Arc<TrackLocalStaticRTP>,
-    pcma: Arc<TrackLocalStaticRTP>,
+    id: String,
+    stream_id: String,
     tx: Arc<Mutex<TxState>>,
     encoder: PcmEncoder,
     /// Set for the whole of a `send_dtmf` call: audio frames are dropped (not queued) so the
@@ -117,39 +126,13 @@ pub struct PcmAudioTrackLocal {
 
 impl PcmAudioTrackLocal {
     pub fn new(id: &str, stream_id: &str) -> Result<Self, CoreError> {
-        let opus = Arc::new(TrackLocalStaticRTP::new(
-            RTCRtpCodecCapability {
-                mime_type: MIME_TYPE_OPUS.to_owned(),
-                clock_rate: 48_000,
-                channels: 2,
-                sdp_fmtp_line: opus_sdp_fmtp_line(),
-                ..Default::default()
-            },
-            id.to_owned(),
-            stream_id.to_owned(),
-        ));
-
-        let g711 = |mime: &str| {
-            Arc::new(TrackLocalStaticRTP::new(
-                RTCRtpCodecCapability {
-                    mime_type: mime.to_owned(),
-                    clock_rate: 8_000,
-                    channels: 0,
-                    ..Default::default()
-                },
-                id.to_owned(),
-                stream_id.to_owned(),
-            ))
-        };
-
         Ok(Self {
-            opus,
-            pcmu: g711(MIME_TYPE_PCMU),
-            pcma: g711(MIME_TYPE_PCMA),
+            id: id.to_owned(),
+            stream_id: stream_id.to_owned(),
             tx: Arc::new(Mutex::new(TxState {
                 sequencer: Box::new(new_random_sequencer()),
                 packetizers: Vec::new(),
-                bound: None,
+                bindings: Vec::new(),
                 next_generation: 0,
             })),
             encoder: PcmEncoder::new()?,
@@ -160,34 +143,29 @@ impl PcmAudioTrackLocal {
     }
 
     pub fn id(&self) -> &str {
-        self.opus.id()
+        &self.id
     }
 
     pub fn stream_id(&self) -> &str {
-        self.opus.stream_id()
+        &self.stream_id
     }
 
-    /// Returns the negotiated audio format after SDP bind, if available.
+    /// Returns the negotiated audio format after SDP bind (newest binding), if available.
     pub async fn negotiated_format(&self) -> Option<NegotiatedAudioFormat> {
-        self.tx
-            .lock()
-            .await
-            .bound
-            .as_ref()
-            .map(|b| b.format.clone())
+        self.tx.lock().await.active().map(|b| b.format.clone())
     }
 
     async fn snapshot(&self) -> Option<BoundSnapshot> {
-        self.tx.lock().await.bound.as_ref().map(|b| BoundSnapshot {
+        self.tx.lock().await.active().map(|b| BoundSnapshot {
             generation: b.generation,
-            inner: Arc::clone(&b.inner),
             format: b.format.clone(),
         })
     }
 
     /// Encodes PCM to the negotiated codec and writes one RTP sample.
     ///
-    /// Dropped (returns `Ok`) while a DTMF send is in progress.
+    /// Dropped (returns `Ok`) while a DTMF send is in progress. A connection that can no longer
+    /// send is an error only when no other binding took the frame.
     pub async fn write_pcm_sample(&self, pcm: Bytes, duration: Duration) -> Result<(), CoreError> {
         debug_call!(
             "core::pcm_audio_track",
@@ -226,7 +204,7 @@ impl PcmAudioTrackLocal {
         // The lock is held across the send: sequence numbers and wire order must match, and a
         // DTMF request (which starts after setting `dtmf_active`) waits for a frame in flight.
         let mut tx = self.tx.lock().await;
-        let Some(bound) = tx.bound.as_ref() else {
+        let Some(bound) = tx.active() else {
             return Ok(());
         };
         if bound.generation != snapshot.generation || self.dtmf_active.load(Ordering::SeqCst) {
@@ -234,12 +212,18 @@ impl PcmAudioTrackLocal {
             // previous codec/bind, drop it.
             return Ok(());
         }
-        if bound.inner.all_binding_paused().await {
+        let codec = bound.codec;
+        let samples = (duration.as_secs_f64() * bound.clock_rate) as u32;
+        let mut targets = Vec::with_capacity(1);
+        for b in tx.bindings.iter().filter(|b| b.codec == codec) {
+            if !b.inner.all_binding_paused().await {
+                targets.push(Arc::clone(&b.inner));
+            }
+        }
+        if targets.is_empty() {
             // Do not consume sequence numbers while every binding is paused.
             return Ok(());
         }
-        let codec = bound.codec;
-        let samples = (duration.as_secs_f64() * bound.clock_rate) as u32;
         let pending = self.dtmf_pending_samples.swap(0, Ordering::SeqCst);
         let Some(packetizer) = tx.packetizer(codec) else {
             return Ok(());
@@ -251,11 +235,17 @@ impl PcmAudioTrackLocal {
             .packetize(&payload, samples)
             .map_err(|e| CoreError::Track(e.to_string()))?;
         for p in packets {
-            snapshot
-                .inner
-                .write_rtp_with_extensions(&p, &[])
-                .await
-                .map_err(|e| CoreError::Track(e.to_string()))?;
+            let mut sent = false;
+            let mut failed = None;
+            for target in &targets {
+                match target.write_rtp_with_extensions(&p, &[]).await {
+                    Ok(_) => sent = true,
+                    Err(e) => failed = Some(e),
+                }
+            }
+            if let (false, Some(e)) = (sent, failed) {
+                return Err(CoreError::Track(e.to_string()));
+            }
         }
         Ok(())
     }
@@ -274,21 +264,27 @@ impl PcmAudioTrackLocal {
         };
         let options = options.clamped();
         let _gate = self.dtmf_gate.lock().await;
-        {
+        let binding_id = {
             let tx = self.tx.lock().await;
-            if tx.bound.as_ref().and_then(|b| b.dtmf.as_ref()).is_none() {
-                return Ok(DtmfSendResult::Unsupported);
+            match tx.active() {
+                Some(b) if b.dtmf.is_some() => b.id.clone(),
+                _ => return Ok(DtmfSendResult::Unsupported),
             }
-        }
+        };
         // Cleared on every exit, including this future being dropped mid-send (timeout).
         self.dtmf_active.store(true, Ordering::SeqCst);
         let _active = ActiveGuard(&self.dtmf_active);
-        self.run_dtmf(&steps, options)
+        self.run_dtmf(&binding_id, &steps, options)
             .await
             .map(|()| DtmfSendResult::Sent)
     }
 
-    async fn run_dtmf(&self, steps: &[DtmfStep], options: DtmfOptions) -> Result<(), CoreError> {
+    async fn run_dtmf(
+        &self,
+        binding_id: &str,
+        steps: &[DtmfStep],
+        options: DtmfOptions,
+    ) -> Result<(), CoreError> {
         let last = steps.len() - 1;
         let gap_units = options.gap_ms * (TELEPHONE_EVENT_CLOCK_RATE / 1000);
         for (i, step) in steps.iter().enumerate() {
@@ -301,7 +297,8 @@ impl PcmAudioTrackLocal {
                     );
                 }
                 DtmfStep::Digit(event) => {
-                    self.send_event(event, options.duration_ms).await?;
+                    self.send_event(binding_id, event, options.duration_ms)
+                        .await?;
                     if i != last && options.gap_ms > 0 {
                         tokio::time::sleep(Duration::from_millis(u64::from(options.gap_ms))).await;
                         self.dtmf_pending_samples
@@ -317,7 +314,12 @@ impl PcmAudioTrackLocal {
     /// [`DTMF_END_PACKETS`] times with the end bit. All packets carry the event's start
     /// timestamp; the media clock moves by one packet interval per packet stamped
     /// (`dtmf_pending_samples`), also when the send is cancelled part-way.
-    async fn send_event(&self, event: u8, duration_ms: u32) -> Result<(), CoreError> {
+    async fn send_event(
+        &self,
+        binding_id: &str,
+        event: u8,
+        duration_ms: u32,
+    ) -> Result<(), CoreError> {
         let packets = duration_ms.div_ceil(20);
         let mut ticker = tokio::time::interval_at(
             tokio::time::Instant::now() + DTMF_PACKET_INTERVAL,
@@ -332,12 +334,12 @@ impl PcmAudioTrackLocal {
                 volume: DTMF_VOLUME,
                 duration: (k * DTMF_SAMPLES_PER_PACKET) as u16,
             };
-            self.write_event_packet(payload, k == 1).await?;
+            self.write_event_packet(binding_id, payload, k == 1).await?;
             if end {
                 // End packets repeat at the update interval (RFC 4733 §2.5.1.4).
                 for _ in 1..DTMF_END_PACKETS {
                     ticker.tick().await;
-                    self.write_event_packet(payload, false).await?;
+                    self.write_event_packet(binding_id, payload, false).await?;
                 }
             }
         }
@@ -346,12 +348,13 @@ impl PcmAudioTrackLocal {
 
     async fn write_event_packet(
         &self,
+        binding_id: &str,
         payload: DtmfPayload,
         marker: bool,
     ) -> Result<(), CoreError> {
         let (packet, writer) = {
             let mut tx = self.tx.lock().await;
-            let Some(bound) = tx.bound.as_ref() else {
+            let Some(bound) = tx.bindings.iter().find(|b| b.id == binding_id) else {
                 return Err(CoreError::Track("track unbound during DTMF".to_owned()));
             };
             let Some(dtmf) = bound.dtmf.as_ref() else {
@@ -396,12 +399,24 @@ impl PcmAudioTrackLocal {
         Ok(())
     }
 
-    fn inner_for(&self, codec: AudioCodec) -> &Arc<TrackLocalStaticRTP> {
-        match codec {
-            AudioCodec::Opus => &self.opus,
-            AudioCodec::Pcmu => &self.pcmu,
-            AudioCodec::Pcma => &self.pcma,
-        }
+    /// A new RTP track for one binding.
+    fn new_inner(&self, codec: AudioCodec) -> TrackLocalStaticRTP {
+        let (mime_type, clock_rate, channels, sdp_fmtp_line) = match codec {
+            AudioCodec::Opus => (MIME_TYPE_OPUS, 48_000, 2, opus_sdp_fmtp_line()),
+            AudioCodec::Pcmu => (MIME_TYPE_PCMU, 8_000, 0, String::new()),
+            AudioCodec::Pcma => (MIME_TYPE_PCMA, 8_000, 0, String::new()),
+        };
+        TrackLocalStaticRTP::new(
+            RTCRtpCodecCapability {
+                mime_type: mime_type.to_owned(),
+                clock_rate,
+                channels,
+                sdp_fmtp_line,
+                ..Default::default()
+            },
+            self.id.clone(),
+            self.stream_id.clone(),
+        )
     }
 }
 
@@ -436,7 +451,7 @@ impl TrackLocal for PcmAudioTrackLocal {
         };
         let mut chosen = None;
         for audio in order {
-            let inner = Arc::clone(self.inner_for(audio));
+            let inner = Arc::new(self.new_inner(audio));
             if let Ok(codec) = inner.bind(context).await {
                 chosen = Some((audio, inner, codec));
                 break;
@@ -454,17 +469,10 @@ impl TrackLocal for PcmAudioTrackLocal {
                     "id={}, codec_parse_error={error}",
                     self.id()
                 );
-                let _ = inner.unbind(context).await;
                 return Err(WebRtcError::ErrUnsupportedCodec);
             }
         };
-        let payloader = match codec.capability.payloader_for_codec() {
-            Ok(p) => p,
-            Err(error) => {
-                let _ = inner.unbind(context).await;
-                return Err(error);
-            }
-        };
+        let payloader = codec.capability.payloader_for_codec()?;
         debug_call!(
             "core::pcm_audio_track",
             "bind",
@@ -474,10 +482,10 @@ impl TrackLocal for PcmAudioTrackLocal {
         );
 
         let mut tx = self.tx.lock().await;
-        // A rebind without an unbind first drops the previous bind (and its DTMF writer).
-        if let Some(old) = tx.bound.take() {
-            let _ = old.inner.unbind(context).await;
-        }
+        // A rebind of the same sender without an unbind first drops its previous bind (and its
+        // DTMF writer). Bindings of other senders stay.
+        let id = context.id();
+        tx.bindings.retain(|b| b.id != id);
         if tx.packetizer(audio).is_none() {
             let packetizer: BoxedPacketizer = Box::new(new_packetizer(
                 RTP_OUTBOUND_MTU,
@@ -506,7 +514,8 @@ impl TrackLocal for PcmAudioTrackLocal {
         };
         tx.next_generation += 1;
         let generation = tx.next_generation;
-        tx.bound = Some(Bound {
+        tx.bindings.push(Bound {
+            id,
             generation,
             inner,
             format,
@@ -518,27 +527,25 @@ impl TrackLocal for PcmAudioTrackLocal {
     }
 
     async fn unbind(&self, context: &TrackLocalContext) -> WebRtcResult<()> {
-        let bound = self.tx.lock().await.bound.take();
-        if let Some(bound) = bound {
-            bound.inner.unbind(context).await?;
-        }
+        let id = context.id();
+        self.tx.lock().await.bindings.retain(|b| b.id != id);
         Ok(())
     }
 
     fn id(&self) -> &str {
-        self.opus.id()
+        &self.id
     }
 
     fn rid(&self) -> Option<&str> {
-        self.opus.rid()
+        None
     }
 
     fn stream_id(&self) -> &str {
-        self.opus.stream_id()
+        &self.stream_id
     }
 
     fn kind(&self) -> RTPCodecType {
-        self.opus.kind()
+        RTPCodecType::Audio
     }
 
     fn as_any(&self) -> &dyn Any {

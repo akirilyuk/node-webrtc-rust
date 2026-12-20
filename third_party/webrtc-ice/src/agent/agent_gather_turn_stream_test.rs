@@ -325,8 +325,6 @@ async fn test_stats_of_non_relay_candidates_have_no_relay_protocol() -> Result<(
     };
     let (a, b) = (Arc::new(agent().await?), Arc::new(agent().await?));
     super::agent_vnet_test::gather_and_exchange_candidates(&a, &b).await?;
-    let relay =
-        unmarshal_candidate("1 1 udp 16777215 10.0.0.1 5000 typ relay raddr 0.0.0.0 rport 0")?;
     for raw in [
         "1 1 udp 16777215 10.0.0.1 5000 typ relay raddr 0.0.0.0 rport 0",
         "2 1 udp 2130706431 10.0.0.2 6000 typ host",
@@ -342,9 +340,11 @@ async fn test_stats_of_non_relay_candidates_have_no_relay_protocol() -> Result<(
         assert_eq!(s.relay_protocol, "", "local host candidate");
     }
     // Remote candidates are added by a task of the agent.
+    let has =
+        |stats: &[CandidateStats], t: CandidateType| stats.iter().any(|s| s.candidate_type == t);
     let mut remote = a.get_remote_candidates_stats().await;
     for _ in 0..50 {
-        if remote.len() >= 2 {
+        if has(&remote, CandidateType::Host) && has(&remote, CandidateType::Relay) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

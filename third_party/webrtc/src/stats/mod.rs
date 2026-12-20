@@ -334,6 +334,9 @@ pub struct ICECandidateStats {
     pub network_type: NetworkType,
     pub port: u16,
     pub priority: u32,
+    /// How a local relay candidate reaches its TURN server (`udp`, `tcp` or `tls`). Left out when empty, as W3C's
+    /// `relayProtocol` exists for local relay candidates only.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub relay_protocol: String,
     pub url: String,
 }
@@ -683,4 +686,37 @@ pub struct RemoteOutboundRTPStats {
     pub reports_sent: u64,
     pub total_round_trip_time: f64,
     pub round_trip_time_measurements: u64,
+}
+
+#[cfg(test)]
+mod relay_protocol_stats_test {
+    use super::*;
+
+    fn candidate(relay_protocol: &str, stats_type: RTCStatsType) -> serde_json::Value {
+        let stats = CandidateStats {
+            relay_protocol: relay_protocol.to_owned(),
+            ..CandidateStats::default()
+        };
+        serde_json::to_value(ICECandidateStats::new(stats, stats_type)).unwrap()
+    }
+
+    #[test]
+    fn relay_protocol_is_present_for_a_relay_candidate() {
+        let json = candidate("tcp", RTCStatsType::LocalCandidate);
+        assert_eq!(json["relayProtocol"], "tcp");
+    }
+
+    #[test]
+    fn relay_protocol_is_absent_when_empty() {
+        for stats_type in [RTCStatsType::LocalCandidate, RTCStatsType::RemoteCandidate] {
+            let json = candidate("", stats_type);
+            assert!(
+                json.as_object().unwrap().get("relayProtocol").is_none(),
+                "relayProtocol must be left out: {json}"
+            );
+            // The report still reads back without the field.
+            let back: ICECandidateStats = serde_json::from_value(json).unwrap();
+            assert_eq!(back.relay_protocol, "");
+        }
+    }
 }

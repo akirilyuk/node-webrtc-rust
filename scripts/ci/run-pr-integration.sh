@@ -180,8 +180,8 @@ if suite_enabled rust; then
   # TURN TCP/TLS stream still leaving whole frames on it (turn_stream_conn_test), and a relay-only connection through a TURN
   # server 50 to 300 ms away (agent_relay_latency_test, relay_queue_conn_test: the permission request must not be
   # cancelled by the 100 ms send bound; refreshes and channel binds must not drop sends), and a CreatePermission or
-  # ChannelBind without an answer not counting as answered (relay_permission_test, against the vendored turn), and the stats reporting a relay candidate's real protocol
-  # (agent_gather_turn_stream_test).
+  # ChannelBind without an answer not counting as answered (relay_permission_test, against the vendored turn), and the
+  # stats reporting a relay candidate's real protocol (agent_gather_turn_stream_test).
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendored webrtc-ice" -- \
     cargo test --manifest-path third_party/webrtc-ice/Cargo.toml -- agent_stun_send_test agent_failover_test agent_state_delivery_test stun_retransmit_test turn_stream_conn_test agent_relay_latency_test relay_queue_conn_test relay_permission_test agent_gather_turn_stream_test
   # Vendored turn (third_party/turn), same reason. Guards a CreatePermission request without an answer not being
@@ -196,9 +196,10 @@ if suite_enabled rust; then
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendored webrtc-sctp" -- \
     cargo test --lib --manifest-path third_party/webrtc-sctp/Cargo.toml -- test_assoc_reset_after_unread_message_still_reads_message test_stream_reset_between_check_and_wait_wakes_reader test_pending_queue_cancelled_append_large_queues_whole_message test_assoc_cancelled_large_ordered_send_does_not_starve_other_streams
   # Vendored webrtc (third_party/webrtc), same reason. Guards addTrack after
-  # setRemoteDescription(offer) reusing the offered transceiver (answer sendrecv).
+  # setRemoteDescription(offer) reusing the offered transceiver (answer sendrecv), and a candidate's stats
+  # leaving `relayProtocol` out unless it is a relay (relay_protocol_stats_test).
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendored webrtc" -- \
-    cargo test --lib --manifest-path third_party/webrtc/Cargo.toml -- add_track_reuse_test
+    cargo test --lib --manifest-path third_party/webrtc/Cargo.toml -- add_track_reuse_test relay_protocol_stats_test
   # Perf benches only compile here; timing thresholds are not a PR gate (scripts/perf/).
   # Type-check benches only: `cargo bench --no-run` compiles in the release profile, which CI
   # does not cache, and exceeded the 180 s step timeout on a cold cache (#311, #313).

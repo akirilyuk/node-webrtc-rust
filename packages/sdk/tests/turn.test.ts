@@ -117,7 +117,7 @@ type Row = Record<string, unknown>
  * The local candidate of the selected pair (nominated and succeeded), read from `getStats()`.
  * Uses the `candidate-pair` fields `nominated`, `state` and `localCandidateId`, and the
  * `local-candidate` fields `candidateType` and `relayProtocol` (how a relay candidate reaches its
- * TURN server: `udp`, `tcp` or `tls`; empty for other candidates).
+ * TURN server: `udp`, `tcp` or `tls`; absent for other candidates).
  */
 async function selectedLocalCandidate(pc: RTCPeerConnection): Promise<Row> {
   const report = await pc.getStats()

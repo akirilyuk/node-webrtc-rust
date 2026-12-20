@@ -4364,15 +4364,25 @@ async fn restart_during_speech_does_not_seed_a_hold_with_old_audio() {
 
 /// Starts `stop()` while a step of the old session is parked, then releases the step: after
 /// `stop()` returned if it does not wait for the step, else while `stop()` waits for it. Returns
-/// once both are done.
-async fn stop_around_a_parked_step(rig: &Rig, release: impl FnOnce()) {
-    let agent = Arc::clone(&rig.agent);
+/// once both are done: how long after the release `stop()` returned, `None` when it was first.
+async fn stop_around_a_parked_step(
+    agent: &Arc<VoiceAgent>,
+    release: impl FnOnce(),
+) -> Option<Duration> {
+    let agent = Arc::clone(agent);
     let mut stop = tokio::spawn(async move { agent.stop().await });
     let returned = tokio::time::timeout(Duration::from_millis(300), &mut stop).await;
     release();
+    let released = Instant::now();
     match returned {
-        Ok(result) => result.unwrap().unwrap(),
-        Err(_) => stop.await.unwrap().unwrap(),
+        Ok(result) => {
+            result.unwrap().unwrap();
+            None
+        }
+        Err(_) => {
+            stop.await.unwrap().unwrap();
+            Some(released.elapsed())
+        }
     }
 }
 
@@ -4419,7 +4429,7 @@ async fn restart_drops_the_utterance_of_a_frame_in_flight_at_stop() {
     });
     entered.notified().await;
     rig.agent.set_inbound_running_hook(None);
-    stop_around_a_parked_step(&rig, || go.notify_one()).await;
+    stop_around_a_parked_step(&rig.agent, || go.notify_one()).await;
     frame.await.unwrap().unwrap();
     rig.drain();
 
@@ -4467,23 +4477,47 @@ async fn restart_stop_is_bounded_when_a_frame_never_ends() {
     frame.abort();
 }
 
-/// An event handler that stops the agent while the frame that raised the event is still being
-/// processed does not deadlock with it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+/// An event handler that stops the agent while a frame is being processed: `stop()` waits for
+/// the frame and returns soon after it ended. If the two waited for each other, `stop()` would
+/// return only at its 2 s bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn restart_stop_from_an_event_handler_returns() {
     let rig = rig_with(agent_config(SpeakerGateConfig::default())).await;
     let mut events = rig.agent.subscribe_events();
     let agent = Arc::clone(&rig.agent);
     let handler = tokio::spawn(async move {
         while events.recv().await.unwrap().kind != SpeechEventKind::VadTriggered {}
-        agent.stop().await
+        let entered = Arc::new(Notify::new());
+        let go = Arc::new(Notify::new());
+        let (hook_entered, hook_go) = (Arc::clone(&entered), Arc::clone(&go));
+        agent.set_inbound_running_hook(Some(Arc::new(move || {
+            let (entered, go) = (Arc::clone(&hook_entered), Arc::clone(&hook_go));
+            Box::pin(async move {
+                entered.notify_one();
+                go.notified().await;
+            })
+        })));
+        entered.notified().await;
+        agent.set_inbound_running_hook(None);
+        stop_around_a_parked_step(&agent, || go.notify_one()).await
     });
-    rig.feed(&loud_stereo_frame(), 15).await;
-    tokio::time::timeout(Duration::from_secs(20), handler)
+    // Frames go on until the handler is done; one of them is parked.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !handler.is_finished() {
+            rig.feed(&loud_stereo_frame(), 1).await;
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("stop() returned");
+    let after_release = handler
         .await
-        .expect("stop() returned")
         .unwrap()
-        .unwrap();
+        .expect("stop() waited for the parked frame");
+    assert!(
+        after_release < Duration::from_millis(1500),
+        "stop() returned {after_release:?} after the frame was released"
+    );
     assert!(!rig.agent.is_running());
 }
 
@@ -4515,7 +4549,7 @@ async fn restart_drops_a_transcript_taken_before_stop() {
     rig.feed(&loud_stereo_frame(), 1).await;
     tokio::task::block_in_place(|| entered_rx.recv_timeout(Duration::from_secs(10)))
         .expect("the pump took the partial");
-    stop_around_a_parked_step(&rig, || go_tx.send(()).unwrap()).await;
+    stop_around_a_parked_step(&rig.agent, || go_tx.send(()).unwrap()).await;
     // Barrier: the pump holds the agent while it handles a result, so once only the test holds it,
     // that result has been applied or dropped.
     let deadline = Instant::now() + Duration::from_secs(10);

@@ -15,6 +15,7 @@
    - `test_readd_after_remove_track_keeps_upstream_behaviour`: pins upstream's re-add path as is. In 0.17.4 a re-add after `remove_track` matches the original transceiver but fails with `ErrRTPSenderNewTrackHasIncorrectEnvelope` (`remove_track` emptied the sender's encodings). The patch does not touch that path.
 
 4. `src/stats/mod.rs` › `ICECandidateStats::relay_protocol`: `#[serde(default, skip_serializing_if = "String::is_empty")]`, so the field is left out of a candidate's stats unless it is set. W3C's `RTCIceCandidateStats.relayProtocol` exists for local relay candidates only; upstream 0.17.4 serialises an empty string for every other candidate (with `webrtc-ice` 0.17.4, `"udp"` for all). The vendored `webrtc-ice` now fills it for local relay candidates only (`third_party/webrtc-ice/README-vendored.md`). Guard: `relay_protocol_stats_test` in the same file (`tcp` present, empty absent, absent reads back as empty). Not filed upstream.
+5. `Cargo.toml`: a `[patch.crates-io]` entry `turn = { path = "../turn" }`, because CI builds this crate on its own (see `third_party/turn/README-vendored.md`).
 
 Everything else is byte-identical to the published crate. CI runs the guards in `scripts/ci/run-pr-integration.sh` ("cargo vendored webrtc").
 

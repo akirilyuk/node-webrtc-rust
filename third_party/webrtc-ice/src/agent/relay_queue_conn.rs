@@ -1,10 +1,13 @@
 //! A relay conn whose sends go through a queue, so a caller that gives up does not cancel the TURN client's request.
 //!
-//! `turn` 0.17.4 asks the server for a permission (and later binds a channel, refreshes the permission and the
+//! The published `turn` 0.17.4 asks the server for a permission (and later binds a channel, refreshes the permission and the
 //! allocation) inside `send_to`. The agent bounds each send with a timeout of 100 ms and drops the future when it
 //! passes, which cancels the request: with a TURN server further away than that, the permission is never recorded and
 //! the relay never sends. [`QueuedRelayConn`] hands the datagram to one worker task that does the send, so the caller's
 //! bound only limits the wait for room in the queue.
+//!
+//! The vendored `turn` (`third_party/turn`) keeps the permission request alive by itself. The queue is still needed: a
+//! send that overlaps a channel bind waits for it inside the caller's future and would be dropped after 100 ms.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};

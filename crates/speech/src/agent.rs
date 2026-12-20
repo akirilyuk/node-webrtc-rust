@@ -1740,6 +1740,8 @@ impl VoiceAgent {
         if let Some(vad) = inner.vad.as_mut() {
             vad.reset();
         }
+        // Speech that was running never ends: a later STT hold must not start with its audio.
+        inner.utterance_replay_buffer.invalidate();
         inner.turn_latency = TurnLatencyTracker::new();
         inner.lid_pre_voiced_ms = 0;
         inner.lid_onset_frame = None;

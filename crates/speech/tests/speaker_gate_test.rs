@@ -20,6 +20,7 @@ use node_webrtc_rust_speech::pipeline::{
 use node_webrtc_rust_speech::speaker_gate::{
     recheck_barge_earliest_ms, Outcome, SpeakerGate, Verdict, DEFAULT_RECHECK_MAX_WINDOWS,
 };
+use node_webrtc_rust_speech::stt_hold::{BeginSttHoldOptions, ReleaseSttHoldOptions};
 use node_webrtc_rust_speech::{PcmWriter, SpeechResult, VendorRegistry, VoiceAgent};
 use node_webrtc_rust_vendor_mock::MockFactory;
 use tokio::sync::{broadcast, Notify};
@@ -4329,6 +4330,35 @@ async fn restart_during_speech_hears_speech_that_goes_on() {
     );
     assert_eq!(count(SpeechEventKind::UserSpeechFinal), 1, "{kinds:?}");
     assert_eq!(finals_with(&rig, restart, "new words"), 1);
+    rig.agent.stop().await.unwrap();
+}
+
+/// The user is cut off by a stop. A host STT hold begun after the next start, before anyone
+/// speaks, holds nothing of the old session: its replay emits no result.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_during_speech_does_not_seed_a_hold_with_old_audio() {
+    let mut rig = rig_with(agent_config(SpeakerGateConfig::default())).await;
+    rig.feed(&loud_stereo_frame(), 15).await;
+    rig.agent.stop().await.unwrap();
+    rig.drain();
+    let restart = rig.log.len();
+    rig.agent.start(None).await.unwrap();
+    rig.script.lock().unwrap().final_on_finalize = Some("old words".into());
+    rig.agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    rig.agent
+        .release_stt_hold(ReleaseSttHoldOptions { replay: true })
+        .await
+        .unwrap();
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    rig.drain();
+    assert_eq!(
+        results_since(&rig, restart),
+        vec![],
+        "nobody spoke after the restart"
+    );
     rig.agent.stop().await.unwrap();
 }
 

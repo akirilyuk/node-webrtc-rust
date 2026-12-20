@@ -4457,6 +4457,59 @@ async fn restart_stop_from_an_event_handler_returns() {
     assert!(!rig.agent.is_running());
 }
 
+/// A transcript the STT result pump took just before `stop()` is not applied once `stop()` has
+/// returned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_drops_a_transcript_taken_before_stop() {
+    let mut cfg = agent_config(SpeakerGateConfig::default());
+    cfg.vad.utterance_finalize_timeout_ms = 300;
+    let mut rig = rig_with(cfg).await;
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let go_rx = Mutex::new(Some(go_rx));
+    rig.agent.set_stt_result_taken_hook(Some(Arc::new(move || {
+        // Only the first result is parked.
+        let Some(go) = go_rx.lock().unwrap().take() else {
+            return;
+        };
+        entered_tx.send(()).unwrap();
+        let _ = tokio::task::block_in_place(|| go.recv_timeout(Duration::from_secs(20)));
+    })));
+    // The user speaks, and the vendor answers with a partial.
+    rig.feed(&loud_stereo_frame(), 10).await;
+    {
+        let mut script = rig.script.lock().unwrap();
+        script.partial_next = Some("old words".into());
+        script.partial_after_audio = true;
+    }
+    rig.feed(&loud_stereo_frame(), 1).await;
+    tokio::task::block_in_place(|| entered_rx.recv_timeout(Duration::from_secs(10)))
+        .expect("the pump took the partial");
+    stop_around_a_parked_step(&rig, || go_tx.send(()).unwrap()).await;
+    // Barrier: the pump holds the agent while it handles a result, so once only the test holds it,
+    // that result has been applied or dropped.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Arc::strong_count(&rig.agent) > 1 {
+        assert!(Instant::now() < deadline, "the old pump never ended");
+        sleep(Duration::from_millis(1)).await;
+    }
+    rig.drain();
+
+    let stopped = rig.log.len();
+    rig.agent.start(None).await.unwrap();
+    rig.feed(&silent_stereo_frame(), 30).await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    // Twice the finalize timeout, no audio.
+    sleep(Duration::from_millis(600)).await;
+    rig.drain();
+    assert_eq!(
+        results_since(&rig, stopped),
+        vec![],
+        "nobody spoke after the restart"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
 /// Speech that a real vendor transcribes: feeds `loud` frames one at a time and, once this
 /// utterance's STT stream is open (`stt_stream_start` logged after `base`), scripts one partial
 /// for it, then waits until the fake handed it out (no sleeps).

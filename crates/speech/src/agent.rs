@@ -94,6 +94,9 @@ const DEFAULT_STT_READY_WAIT_MS: u64 = 15_000;
 /// call) beyond the language-ID gate that step may itself be waiting for.
 const STOP_STEP_WAIT_MS: u64 = 2_000;
 
+/// How long `stop` waits for the aborted STT result pump to end.
+const STOP_PUMP_WAIT_MS: u64 = 2_000;
+
 /// Decrements `tts_worker_tasks_alive` on task exit (including abort).
 struct TtsWorkerAliveGuard(Arc<AtomicUsize>);
 
@@ -651,6 +654,12 @@ pub type TtsPreEnqueueHook = Arc<
 pub type InboundRunningHook =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
+/// Test hook the STT result pump calls after it took a result and before it applies it.
+/// Synchronous: blocking in it stands for a pump thread that is not scheduled in the middle of a
+/// poll, which an abort does not interrupt.
+#[doc(hidden)]
+pub type SttResultTakenHook = Arc<dyn Fn() + Send + Sync>;
+
 /// One voice agent session bound to a single peer connection.
 ///
 /// Holds VAD (optional), STT/TTS providers, TTS outbound buffer, and utterance state
@@ -732,6 +741,8 @@ pub struct VoiceAgent {
     tts_post_take_hook: Arc<std::sync::Mutex<Option<TtsPreEnqueueHook>>>,
     /// Test-only, see [`InboundRunningHook`].
     inbound_running_hook: std::sync::Mutex<Option<InboundRunningHook>>,
+    /// Test-only, see [`SttResultTakenHook`].
+    stt_result_taken_hook: std::sync::Mutex<Option<SttResultTakenHook>>,
     /// True from the moment the worker pops a job (under the queue lock) until it marks
     /// `tts_synthesis_busy`. Closes the window in which a job is in neither the queue nor busy.
     tts_job_dequeued: Arc<AtomicBool>,
@@ -968,6 +979,7 @@ impl VoiceAgent {
             tts_pre_synthesis_hook: Arc::new(std::sync::Mutex::new(None)),
             tts_post_take_hook: Arc::new(std::sync::Mutex::new(None)),
             inbound_running_hook: std::sync::Mutex::new(None),
+            stt_result_taken_hook: std::sync::Mutex::new(None),
             lid_completion_notify: Arc::new(Notify::new()),
             lid_gate_bound_hits: Arc::new(AtomicUsize::new(0)),
             tts_synthesis_epoch: Arc::new(AtomicU64::new(0)),
@@ -2183,6 +2195,14 @@ impl VoiceAgent {
                 let Some(agent) = weak.upgrade() else {
                     break;
                 };
+                let hook = agent
+                    .stt_result_taken_hook
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
                 agent.handle_stt_result(result).await;
             }
         });
@@ -2241,13 +2261,21 @@ impl VoiceAgent {
                 actor.join.abort();
             }
         }
-        if let Some(pump) = self
+        let pump = self
             .stt_pump
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(pump) = pump {
             pump.abort();
+            // The abort does not interrupt a poll that is already running: wait until it ended, so
+            // the result it holds is not applied to the state `stop` resets next.
+            if tokio::time::timeout(std::time::Duration::from_millis(STOP_PUMP_WAIT_MS), pump)
+                .await
+                .is_err()
+            {
+                eprintln!("[speech] stt result pump did not end within {STOP_PUMP_WAIT_MS} ms");
+            }
         }
         self.inner.lock().await.closing.clear();
     }
@@ -2616,6 +2644,15 @@ impl VoiceAgent {
     pub fn set_inbound_running_hook(&self, hook: Option<InboundRunningHook>) {
         *self
             .inbound_running_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Installs (or clears) the [`SttResultTakenHook`] (tests only).
+    #[doc(hidden)]
+    pub fn set_stt_result_taken_hook(&self, hook: Option<SttResultTakenHook>) {
+        *self
+            .stt_result_taken_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hook;
     }

@@ -20,6 +20,7 @@ use webrtc::api::APIBuilder;
 use webrtc::peer_connection::configuration::RTCConfiguration;
 use webrtc::peer_connection::sdp::session_description::RTCSessionDescription;
 use webrtc::peer_connection::RTCPeerConnection;
+use webrtc::rtp::packet::Packet;
 use webrtc::rtp_transceiver::rtp_codec::{
     RTCRtpCodecCapability, RTCRtpCodecParameters, RTPCodecType,
 };
@@ -668,11 +669,11 @@ async fn test_unresolvable_stun_host_does_not_stall_gathering() {
 }
 
 /// One connection of a track that is shared by several: the local nwr side, the remote
-/// webrtc-rs side, and the RTP packets that reached the remote as (payload type, payload).
+/// webrtc-rs side, and the RTP packets that reached the remote.
 struct SharedTrackLink {
     local: PeerConnection,
     remote: Arc<RTCPeerConnection>,
-    received: Arc<Mutex<Vec<(u8, Bytes)>>>,
+    received: Arc<Mutex<Vec<Packet>>>,
 }
 
 impl SharedTrackLink {
@@ -715,15 +716,13 @@ impl SharedTrackLink {
                 .await
                 .expect("remote pc"),
         );
-        let received: Arc<Mutex<Vec<(u8, Bytes)>>> = Arc::default();
+        let received: Arc<Mutex<Vec<Packet>>> = Arc::default();
         let sink = Arc::clone(&received);
         remote.on_track(Box::new(move |track, _, _| {
             let sink = Arc::clone(&sink);
             Box::pin(async move {
                 while let Ok((packet, _)) = track.read_rtp().await {
-                    sink.lock()
-                        .unwrap()
-                        .push((packet.header.payload_type, packet.payload));
+                    sink.lock().unwrap().push(packet);
                 }
             })
         }));
@@ -764,8 +763,22 @@ impl SharedTrackLink {
         self.received.lock().unwrap().len()
     }
 
-    fn last(&self) -> (u8, Bytes) {
-        self.received.lock().unwrap().last().cloned().unwrap()
+    fn packets(&self) -> Vec<Packet> {
+        self.received.lock().unwrap().clone()
+    }
+
+    fn has_dtmf(&self) -> bool {
+        let events = |p: &Packet| p.header.payload_type == TELEPHONE_EVENT.1;
+        self.received.lock().unwrap().iter().any(events)
+    }
+
+    /// Asserts that every packet so far is the next one in a single sequence space and SSRC.
+    fn assert_continuous(&self) {
+        for pair in self.packets().windows(2) {
+            let (a, b) = (&pair[0].header, &pair[1].header);
+            assert_eq!(b.sequence_number, a.sequence_number.wrapping_add(1));
+            assert_eq!(b.ssrc, a.ssrc);
+        }
     }
 
     /// Waits until 10 more packets arrive. `what` names the failed expectation.
@@ -838,8 +851,9 @@ impl Drop for ToneWriter {
 }
 
 /// The 1 kHz tone of [`ToneWriter`] as 20 ms of mu-law: 160 bytes that are not near-silence.
-fn assert_pcmu_tone((payload_type, payload): (u8, Bytes)) {
-    assert_eq!(payload_type, PCMU.1);
+fn assert_pcmu_tone(packet: &Packet) {
+    let payload = &packet.payload;
+    assert_eq!(packet.header.payload_type, PCMU.1);
     assert_eq!(payload.len(), 160);
     // mu-law bytes are sent inverted; an exponent of 5 or more means a loud sample.
     let loud = payload.iter().filter(|b| (!**b >> 4) & 0x07 >= 5).count();
@@ -855,7 +869,11 @@ async fn test_track_on_second_connection_is_heard_while_the_first_is_open() {
 
     let b = SharedTrackLink::connect(&track, &[OPUS]).await;
     b.expect_audio("second connection, first still open").await;
-    a.expect_audio("first connection next to the second").await;
+    // Only the newest connection is written to; the first one is idle.
+    sleep(Duration::from_millis(200)).await;
+    let idle = a.count();
+    b.expect_audio("second connection").await;
+    assert_eq!(a.count(), idle, "the older connection was written to");
 
     a.close().await;
     b.expect_audio("second connection after the first closed")
@@ -923,7 +941,7 @@ impl TrackLocal for ContextProbe {
 }
 
 #[tokio::test]
-async fn test_track_write_fails_only_when_no_connection_can_send() {
+async fn test_track_write_error_of_a_dead_older_connection_is_not_returned() {
     // The context of a connection that is closed: every write to it fails.
     let probe = Arc::new(ContextProbe {
         track: LocalAudioTrack::new("probe", "stream").as_track_local(),
@@ -955,16 +973,66 @@ async fn test_track_write_fails_only_when_no_connection_can_send() {
 }
 
 #[tokio::test]
-async fn test_track_keeps_playing_on_the_first_connection_when_the_second_closes() {
+async fn test_track_resumes_on_the_first_connection_without_a_sequence_gap() {
     let track = LocalAudioTrack::new("shared", "stream");
     let writer = ToneWriter::spawn(&track);
     let a = SharedTrackLink::connect(&track, &[OPUS]).await;
+    a.expect_audio("first connection").await;
     let b = SharedTrackLink::connect(&track, &[OPUS]).await;
-    b.expect_audio("second connection").await;
+    for _ in 0..3 {
+        b.expect_audio("second connection").await;
+    }
+    let before = a.count();
     b.close().await;
     a.expect_audio("first connection after the second closed")
         .await;
+    assert!(before > 0);
+    a.assert_continuous();
+    b.assert_continuous();
     assert_eq!(writer.errors(), Vec::<String>::new());
+    a.close().await;
+    settle_after_peer_activity().await;
+}
+
+#[tokio::test]
+async fn test_replace_track_with_the_same_track_keeps_the_sequence() {
+    let track = LocalAudioTrack::new("shared", "stream");
+    let _writer = ToneWriter::spawn(&track);
+    let a = SharedTrackLink::connect(&track, &[OPUS]).await;
+    a.expect_audio("before replaceTrack").await;
+    let senders = a.local.get_senders().await;
+    senders[0]
+        .replace_track(Some(track.as_track_local()))
+        .await
+        .expect("replace track");
+    a.expect_audio("after replaceTrack").await;
+    a.assert_continuous();
+    a.close().await;
+    settle_after_peer_activity().await;
+}
+
+#[tokio::test]
+async fn test_replace_track_before_negotiation_does_not_take_the_audio() {
+    let track = LocalAudioTrack::new("shared", "stream");
+    let _writer = ToneWriter::spawn(&track);
+    let a = SharedTrackLink::connect(&track, &[PCMU]).await;
+    a.expect_audio("negotiated connection").await;
+
+    let never_negotiated = PeerConnection::new(test_config()).await.expect("pc");
+    let other = LocalAudioTrack::new("other", "stream");
+    let sender = never_negotiated
+        .add_track(other.as_track_local())
+        .await
+        .expect("add other track");
+    sender
+        .replace_track(Some(track.as_track_local()))
+        .await
+        .expect("replace track");
+    a.expect_audio("after replaceTrack elsewhere").await;
+    never_negotiated.close().await.expect("close");
+    a.expect_audio("after the other connection closed").await;
+    let format = track.negotiated_format().await.expect("bound format");
+    assert_eq!(format.mime_type.to_ascii_lowercase(), "audio/pcmu");
     a.close().await;
     settle_after_peer_activity().await;
 }
@@ -978,7 +1046,7 @@ async fn test_track_with_different_codecs_plays_on_the_newest_connection() {
 
     let pcmu = SharedTrackLink::connect(&track, &[PCMU]).await;
     pcmu.expect_audio("newer pcmu connection").await;
-    assert_pcmu_tone(pcmu.last());
+    assert_pcmu_tone(pcmu.packets().last().unwrap());
     let format = track.negotiated_format().await.expect("bound format");
     assert_eq!(format.mime_type.to_ascii_lowercase(), "audio/pcmu");
     // The older connection is silent: it never gets the other codec's payload.
@@ -989,15 +1057,17 @@ async fn test_track_with_different_codecs_plays_on_the_newest_connection() {
 
     pcmu.close().await;
     opus.expect_audio("opus connection after pcmu closed").await;
-    let packets = opus.received.lock().unwrap().clone();
-    assert!(packets.iter().all(|(pt, _)| *pt == OPUS.1));
+    assert!(opus
+        .packets()
+        .iter()
+        .all(|p| p.header.payload_type == OPUS.1));
 
     // Same the other way round: the older, idle connection closing changes nothing.
     let pcmu = SharedTrackLink::connect(&track, &[PCMU]).await;
     pcmu.expect_audio("second pcmu connection").await;
     opus.close().await;
     pcmu.expect_audio("pcmu connection after opus closed").await;
-    assert_pcmu_tone(pcmu.last());
+    assert_pcmu_tone(pcmu.packets().last().unwrap());
     assert_eq!(writer.errors(), Vec::<String>::new());
     pcmu.close().await;
     settle_after_peer_activity().await;
@@ -1019,12 +1089,8 @@ async fn test_dtmf_stays_on_its_connection_and_fails_when_that_closes() {
                 .await
         })
     };
-    let has_event = |link: &SharedTrackLink| {
-        let packets = link.received.lock().unwrap();
-        packets.iter().any(|(pt, _)| *pt == TELEPHONE_EVENT.1)
-    };
     timeout(Duration::from_secs(5), async {
-        while !has_event(&b) {
+        while !b.has_dtmf() {
             sleep(Duration::from_millis(20)).await;
         }
     })
@@ -1038,7 +1104,38 @@ async fn test_dtmf_stays_on_its_connection_and_fails_when_that_closes() {
     assert!(result.is_err(), "{result:?}");
     a.expect_audio("first connection after the DTMF ended")
         .await;
-    assert!(!has_event(&a), "the tone moved to the other connection");
+    assert!(!a.has_dtmf(), "the tone moved to the other connection");
     a.close().await;
+    settle_after_peer_activity().await;
+}
+
+#[tokio::test]
+async fn test_new_connection_is_heard_while_dtmf_runs_on_the_older_one() {
+    let track = LocalAudioTrack::new("shared", "stream");
+    let _writer = ToneWriter::spawn(&track);
+    let a = SharedTrackLink::connect(&track, &[PCMU, TELEPHONE_EVENT]).await;
+    a.expect_audio("first connection").await;
+    let sending = {
+        let track = track.clone();
+        let options = DtmfOptions {
+            duration_ms: 500,
+            ..Default::default()
+        };
+        tokio::spawn(async move { track.send_dtmf(&"1".repeat(32), options).await })
+    };
+    let b = SharedTrackLink::connect(&track, &[PCMU, TELEPHONE_EVENT]).await;
+    b.expect_audio("new connection during DTMF").await;
+    assert!(!sending.is_finished());
+    assert!(a.has_dtmf() && !b.has_dtmf());
+    a.close().await;
+    let result = timeout(Duration::from_secs(5), sending)
+        .await
+        .expect("DTMF went on after its connection closed")
+        .unwrap();
+    assert!(result.is_err(), "{result:?}");
+    b.expect_audio("new connection after the old one closed")
+        .await;
+    b.assert_continuous();
+    b.close().await;
     settle_after_peer_activity().await;
 }

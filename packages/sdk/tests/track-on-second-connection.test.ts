@@ -23,7 +23,7 @@ async function connect(track: LocalAudioTrack) {
   return { local, remote, tracks: () => tracks }
 }
 
-test('a track added to a second connection while the first is open reaches both', async () => {
+test('a track added to a second connection while the first is open is heard there', async () => {
   const track = new LocalAudioTrack('shared', 'shared-stream')
   const frame = Buffer.alloc(3840)
   const peers: RTCPeerConnection[] = []

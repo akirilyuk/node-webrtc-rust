@@ -1,0 +1,623 @@
+//! Local mock OpenAI Live server. Guards the handshake (URL, bearer), the exact `session.start`
+//! body, two turns across a server Ping, the absence of interruption events, the delegated
+//! tool-result flow, an error event mid-response, `session.closed`, a bounded `close()` and a 401.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use node_webrtc_rust_speech::error::SpeechError;
+use node_webrtc_rust_speech::s2s::{
+    S2sFactory, S2sOutput, S2sProvider, S2sSessionConfig, S2sTool, S2sVendor,
+};
+use node_webrtc_rust_vendor_s2s_openai::OpenAiS2sFactory;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::Message;
+
+const KEY: &str = "test-secret-key";
+const MODEL: &str = "gpt-live-1.2";
+const BOUND: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Seen {
+    authorization: Vec<String>,
+    uris: Vec<String>,
+}
+
+struct Mock {
+    endpoint: String,
+    seen: Arc<Mutex<Seen>>,
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+#[allow(clippy::result_large_err)] // the handshake callback signature is fixed by tungstenite
+async fn start<F, Fut>(behave: F) -> Mock
+where
+    F: Fn(Ws) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let behave = Arc::new(behave);
+    {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                let behave = behave.clone();
+                tokio::spawn(async move {
+                    let ws = tokio_tungstenite::accept_hdr_async(stream, move |req: &_, resp| {
+                        let req: &tokio_tungstenite::tungstenite::handshake::server::Request = req;
+                        let mut s = seen.lock().unwrap();
+                        s.uris.push(req.uri().to_string());
+                        if let Some(v) = req.headers().get("authorization") {
+                            s.authorization
+                                .push(v.to_str().unwrap_or_default().to_string());
+                        }
+                        Ok(resp)
+                    })
+                    .await
+                    .unwrap();
+                    behave(ws).await;
+                });
+            }
+        });
+    }
+    Mock { endpoint, seen }
+}
+
+fn cfg(endpoint: &str) -> S2sSessionConfig {
+    let mut c = S2sSessionConfig::new(S2sVendor::Openai);
+    c.model = Some(MODEL.into());
+    c.api_key = Some(KEY.into());
+    c.endpoint = Some(endpoint.into());
+    c.instructions = Some("be brief".into());
+    c.delegate_model = Some("gpt-6.3-astra".into());
+    c
+}
+
+async fn open(cfg: &S2sSessionConfig) -> Arc<dyn S2sProvider> {
+    let p = OpenAiS2sFactory.create(cfg).unwrap();
+    p.open(cfg).await.unwrap();
+    p
+}
+
+async fn send(ws: &mut Ws, v: Value) {
+    ws.send(Message::Text(v.to_string().into())).await.unwrap();
+}
+
+async fn recv(ws: &mut Ws) -> Value {
+    loop {
+        match tokio::time::timeout(BOUND, ws.next()).await.unwrap() {
+            Some(Ok(Message::Text(t))) => return serde_json::from_str(t.as_str()).unwrap(),
+            Some(Ok(_)) => {}
+            other => panic!("mock server: no text frame: {other:?}"),
+        }
+    }
+}
+
+/// Reads the client's `session.start`, answers `session.started`, returns the start body.
+async fn handshake(ws: &mut Ws) -> Value {
+    let start = recv(ws).await;
+    send(
+        ws,
+        json!({"type": "session.started", "event_id": "e0", "session": {"id": "sess_1"}}),
+    )
+    .await;
+    start
+}
+
+fn audio(bytes: &[u8]) -> Value {
+    use base64::Engine as _;
+    json!({"type": "session.output_audio.delta",
+           "delta": base64::engine::general_purpose::STANDARD.encode(bytes)})
+}
+
+fn call_event(delegation: &str, call_id: &str) -> Value {
+    json!({"type": "response.event", "event_id": "e5", "delegation_id": delegation,
+           "event": {"type": "response.output_item.done", "output_index": 0,
+                     "item": {"type": "function_call", "call_id": call_id, "name": "lookup",
+                              "arguments": "{\"q\":\"x\"}"}}})
+}
+
+fn nested(delegation: &str, kind: &str) -> Value {
+    json!({"type": "response.event", "delegation_id": delegation, "event": {"type": kind,
+           "response": {"id": "resp_1"}}})
+}
+
+async fn next(p: &Arc<dyn S2sProvider>) -> S2sOutput {
+    let started = Instant::now();
+    loop {
+        if let Some(o) = p.next_output(Duration::from_millis(100)).await.unwrap() {
+            return o;
+        }
+        assert!(started.elapsed() < BOUND, "no output in time");
+    }
+}
+
+fn pcm(bytes: &[u8]) -> bytes::Bytes {
+    bytes::Bytes::copy_from_slice(bytes)
+}
+
+fn audio_out(bytes: &[u8]) -> S2sOutput {
+    S2sOutput::Audio {
+        pcm: pcm(bytes),
+        sample_rate: 24000,
+        output_index: None,
+    }
+}
+
+#[tokio::test]
+async fn handshake_url_bearer_and_session_start_bodies() {
+    let starts: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let u = starts.clone();
+    let mock = start(move |mut ws| {
+        let u = u.clone();
+        async move {
+            let s = handshake(&mut ws).await;
+            u.lock().unwrap().push(s);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await;
+
+    let c = cfg(&mock.endpoint);
+    let p1 = open(&c).await;
+    assert!(!p1.emits_response_end());
+    // No delegate model set: the catalog default is used.
+    let mut with_tools = cfg(&mock.endpoint);
+    with_tools.delegate_model = None;
+    with_tools.voice = Some("marin".into());
+    with_tools.tools = vec![S2sTool {
+        name: "lookup".into(),
+        description: "Look it up".into(),
+        parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+    }];
+    let _p2 = open(&with_tools).await;
+    let started = Instant::now();
+    while starts.lock().unwrap().len() < 2 {
+        assert!(started.elapsed() < BOUND, "starts not seen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    {
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.uris, vec!["/v1/live/sessions", "/v1/live/sessions"]);
+        assert!(seen
+            .authorization
+            .iter()
+            .all(|a| a == "Bearer test-secret-key"));
+    }
+    let starts = starts.lock().unwrap();
+    let plain = json!({"type": "session.start", "session": {
+        "model": "gpt-live-1.2", "instructions": "be brief",
+        "audio": {"format": {"type": "audio/pcm", "rate": 24000}},
+        "delegation": {"type": "responses", "responses": {"model": "gpt-6.3-astra"}}}});
+    let full = json!({"type": "session.start", "session": {
+        "model": "gpt-live-1.2", "instructions": "be brief",
+        "audio": {"format": {"type": "audio/pcm", "rate": 24000},
+                  "output": {"voice": "marin"}},
+        "delegation": {"type": "responses", "responses": {
+            "model": "gpt-6.3-astra", "tool_choice": "auto",
+            "tools": [{"type": "function", "name": "lookup", "description": "Look it up",
+                       "parameters": {"type": "object",
+                                      "properties": {"q": {"type": "string"}}}}]}}}});
+    assert!(starts.contains(&plain), "plain start missing: {starts:?}");
+    assert!(starts.contains(&full), "full start missing: {starts:?}");
+}
+
+#[tokio::test]
+async fn two_turns_with_ping_in_between_arrive_in_order() {
+    let mock = start(|mut ws| async move {
+        handshake(&mut ws).await;
+        for i in 0..2u8 {
+            send(&mut ws, audio(&[i, 1, 2, 3])).await;
+            send(
+                &mut ws,
+                json!({"type": "session.output_transcript.delta", "delta": "He", "start_ms": 0,
+                       "end_ms": 10}),
+            )
+            .await;
+            send(
+                &mut ws,
+                json!({"type": "session.input_transcript.delta", "delta": "hi", "start_ms": 0,
+                       "end_ms": 10}),
+            )
+            .await;
+            send(
+                &mut ws,
+                json!({"type": "session.usage.updated", "usage": {"seconds": 3 + i},
+                       "context_window": {"usage_ratio": 0.5}}),
+            )
+            .await;
+            ws.send(Message::Ping(vec![1].into())).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    for i in 0..2u8 {
+        assert_eq!(next(&p).await, audio_out(&[i, 1, 2, 3]));
+        assert_eq!(
+            next(&p).await,
+            S2sOutput::AgentTranscript {
+                text: "He".into(),
+                is_final: false
+            }
+        );
+        assert_eq!(
+            next(&p).await,
+            S2sOutput::UserTranscript {
+                text: "hi".into(),
+                is_final: false
+            }
+        );
+        assert_eq!(
+            next(&p).await,
+            S2sOutput::Usage {
+                json: format!(
+                    r#"{{"context_window":{{"usage_ratio":0.5}},"usage":{{"seconds":{}}}}}"#,
+                    3 + i
+                )
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn input_audio_is_appended_and_barge_in_events_are_not_invented() {
+    let got: Arc<Mutex<Option<Value>>> = Arc::default();
+    let g = got.clone();
+    let mock = start(move |mut ws| {
+        let g = g.clone();
+        async move {
+            handshake(&mut ws).await;
+            // Not Live events: the adapter must neither interrupt nor end a response on them.
+            send(
+                &mut ws,
+                json!({"type": "input_audio_buffer.speech_started"}),
+            )
+            .await;
+            send(
+                &mut ws,
+                json!({"type": "response.done", "response": {"status": "completed"}}),
+            )
+            .await;
+            send(&mut ws, audio(&[7, 7])).await;
+            *g.lock().unwrap() = Some(recv(&mut ws).await);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert_eq!(next(&p).await, audio_out(&[7, 7]));
+    p.push_audio(pcm(&[1, 2, 3, 4])).await.unwrap();
+    let started = Instant::now();
+    while got.lock().unwrap().is_none() {
+        assert!(started.elapsed() < BOUND, "append not seen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        got.lock().unwrap().clone().unwrap(),
+        json!({"type": "session.input_audio.append", "audio": "AQIDBA=="})
+    );
+}
+
+#[tokio::test]
+async fn function_call_result_sends_function_call_output_then_response_create() {
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let g = got.clone();
+    let mock = start(move |mut ws| {
+        let g = g.clone();
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, nested("d1", "response.created")).await;
+            send(&mut ws, call_event("d1", "call_1")).await;
+            send(&mut ws, nested("d1", "response.completed")).await;
+            let first = recv(&mut ws).await;
+            let second = recv(&mut ws).await;
+            g.lock().unwrap().extend([first, second]);
+            send(&mut ws, audio(&[4, 4])).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::ToolCall {
+            call_id: "call_1".into(),
+            name: "lookup".into(),
+            arguments: "{\"q\":\"x\"}".into()
+        }
+    );
+    assert!(p.submit_tool_result("nope", "x", false).await.is_err());
+    p.submit_tool_result("call_1", "{\"ok\":true}", false)
+        .await
+        .unwrap();
+    assert_eq!(next(&p).await, audio_out(&[4, 4]));
+    assert_eq!(
+        *got.lock().unwrap(),
+        vec![
+            json!({"type": "response.item.create", "item": {
+                "type": "function_call_output", "call_id": "call_1", "output": "{\"ok\":true}"}}),
+            json!({"type": "response.create"}),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn one_response_create_after_the_last_of_two_calls() {
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let g = got.clone();
+    let mock = start(move |mut ws| {
+        let g = g.clone();
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, nested("d1", "response.created")).await;
+            send(&mut ws, call_event("d1", "call_1")).await;
+            send(&mut ws, call_event("d1", "call_2")).await;
+            send(&mut ws, nested("d1", "response.completed")).await;
+            while let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_millis(800), ws.next()).await
+            {
+                g.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(t.as_str()).unwrap());
+            }
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    p.submit_tool_result("call_1", "a", false).await.unwrap();
+    p.submit_tool_result("call_2", "b", true).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let types: Vec<String> = got
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| v["type"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "response.item.create",
+            "response.item.create",
+            "response.create"
+        ]
+    );
+    assert_eq!(
+        got.lock().unwrap()[1]["item"]["output"],
+        json!(r#"{"error":"b"}"#)
+    );
+}
+
+#[tokio::test]
+async fn response_create_waits_for_the_open_response_to_end() {
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let g = got.clone();
+    let mock = start(move |mut ws| {
+        let g = g.clone();
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, nested("d1", "response.created")).await;
+            send(&mut ws, call_event("d1", "call_1")).await;
+            // The result arrives while the response is still open.
+            let item = recv(&mut ws).await;
+            g.lock().unwrap().push(item);
+            assert!(
+                no_frame(&mut ws, 300).await,
+                "response.create sent too early"
+            );
+            send(&mut ws, nested("d1", "response.completed")).await;
+            let create = recv(&mut ws).await;
+            g.lock().unwrap().push(create);
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    p.submit_tool_result("call_1", "a", false).await.unwrap();
+    let started = Instant::now();
+    while got.lock().unwrap().len() < 2 {
+        assert!(started.elapsed() < BOUND, "response.create not seen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(got.lock().unwrap()[1], json!({"type": "response.create"}));
+}
+
+async fn no_frame(ws: &mut Ws, ms: u64) -> bool {
+    tokio::time::timeout(Duration::from_millis(ms), ws.next())
+        .await
+        .is_err()
+}
+
+#[tokio::test]
+async fn error_event_mid_response_is_reported_and_the_loop_continues() {
+    let mock = start(|mut ws| async move {
+        handshake(&mut ws).await;
+        send(&mut ws, audio(&[1, 1])).await;
+        send(
+            &mut ws,
+            json!({"type": "error", "event_id": "e9", "error": {
+                "type": "invalid_request_error", "code": "invalid_value",
+                "message": "bad value", "param": null, "client_event_id": null}}),
+        )
+        .await;
+        send(&mut ws, audio(&[2, 2])).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert_eq!(next(&p).await, audio_out(&[1, 1]));
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Error {
+            code: Some("invalid_value".into()),
+            message: "bad value".into(),
+            fatal: false
+        }
+    );
+    assert_eq!(next(&p).await, audio_out(&[2, 2]));
+}
+
+#[tokio::test]
+async fn error_before_session_started_fails_open_without_the_key() {
+    let mock = start(|mut ws| async move {
+        let _ = recv(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"type": "error", "error": {"type": "invalid_request_error",
+                   "code": "invalid_value", "message": "bad model"}}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+    let c = cfg(&mock.endpoint);
+    let p = OpenAiS2sFactory.create(&c).unwrap();
+    let err = p.open(&c).await.unwrap_err().to_string();
+    assert!(err.contains("bad model"), "{err}");
+    assert!(!err.contains(KEY), "{err}");
+}
+
+#[tokio::test]
+async fn session_closed_yields_one_closed_then_errors() {
+    let mock = start(|mut ws| async move {
+        handshake(&mut ws).await;
+        send(&mut ws, audio(&[1, 1])).await;
+        send(
+            &mut ws,
+            json!({"type": "session.closed", "reason": "expired", "usage": {"seconds": 9}}),
+        )
+        .await;
+        ws.close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "bye".into(),
+        }))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert_eq!(next(&p).await, audio_out(&[1, 1]));
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Usage {
+            json: r#"{"usage":{"seconds":9}}"#.into()
+        }
+    );
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Closed {
+            reason: "expired".into()
+        }
+    );
+    // The socket close that follows does not produce a second Closed.
+    let started = Instant::now();
+    loop {
+        match p.next_output(Duration::from_millis(100)).await {
+            Ok(Some(o)) => panic!("unexpected output after Closed: {o:?}"),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+        assert!(started.elapsed() < BOUND, "output channel never closed");
+    }
+    let err = p.push_audio(pcm(&[0, 0])).await.unwrap_err();
+    match err {
+        SpeechError::Vendor { vendor, message } => {
+            assert_eq!(vendor, "openai");
+            assert_eq!(message, "openai s2s websocket closed");
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn socket_close_without_session_closed_yields_closed() {
+    let mock = start(|mut ws| async move {
+        handshake(&mut ws).await;
+        send(&mut ws, audio(&[1, 1])).await;
+        ws.close(Some(CloseFrame {
+            code: CloseCode::Away,
+            reason: "bye".into(),
+        }))
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert_eq!(next(&p).await, audio_out(&[1, 1]));
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Closed {
+            reason: "1001 bye".into()
+        }
+    );
+    assert!(p.push_audio(pcm(&[0, 0])).await.is_err());
+}
+
+#[tokio::test]
+async fn close_sends_session_close_and_returns_within_the_bound_on_a_silent_server() {
+    let got: Arc<Mutex<Option<Value>>> = Arc::default();
+    let g = got.clone();
+    let mock = start(move |mut ws| {
+        let g = g.clone();
+        async move {
+            handshake(&mut ws).await;
+            // Reads `session.close`, then never answers.
+            *g.lock().unwrap() = Some(recv(&mut ws).await);
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            drop(ws);
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    let started = Instant::now();
+    p.close().await.unwrap();
+    assert!(
+        started.elapsed() <= Duration::from_millis(2500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        got.lock().unwrap().clone(),
+        Some(json!({"type": "session.close"}))
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // the handshake callback signature is fixed by tungstenite
+async fn upgrade_401_is_an_error_without_the_key() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let _ = tokio_tungstenite::accept_hdr_async(stream, |_req: &_, _resp| {
+                    let mut r = tokio_tungstenite::tungstenite::http::Response::new(Some(
+                        "denied".to_string(),
+                    ));
+                    *r.status_mut() =
+                        tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED;
+                    Err(r)
+                })
+                .await;
+            });
+        }
+    });
+    let c = cfg(&endpoint);
+    let p = OpenAiS2sFactory.create(&c).unwrap();
+    let err = p.open(&c).await.unwrap_err().to_string();
+    assert!(err.contains("401"), "{err}");
+    assert!(!err.contains(KEY), "{err}");
+}

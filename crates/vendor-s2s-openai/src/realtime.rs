@@ -5,7 +5,7 @@
 //!
 //! The key is never logged or put into an error message.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,9 +24,9 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::ws::{closed_error, connect, vendor_error, CLOSE_BOUND, SEND_BOUND, WS_BOUND};
+use crate::ws::{closed_error, connect, vendor_error, ws_base, CLOSE_BOUND, SEND_BOUND, WS_BOUND};
 
-const DEFAULT_ENDPOINT: &str = "wss://api.openai.com";
+pub(crate) const DEFAULT_ENDPOINT: &str = "wss://api.openai.com";
 const CMD_QUEUE: usize = 256;
 
 /// Per-vendor differences of the Realtime GA protocol.
@@ -56,14 +56,7 @@ fn any_voice(_: &str) -> SpeechResult<()> {
 /// `wss://api.openai.com/v1/realtime?model=<model>`; `endpoint` (tests) replaces the host and
 /// may use `http`/`https`/`ws`/`wss`.
 pub fn openai_profile(model: &str, endpoint: Option<&str>) -> RealtimeGaProfile {
-    let base = endpoint.unwrap_or(DEFAULT_ENDPOINT).trim_end_matches('/');
-    let base = if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        base.to_string()
-    };
+    let base = ws_base(endpoint.unwrap_or(DEFAULT_ENDPOINT));
     RealtimeGaProfile {
         url: format!("{base}/v1/realtime?model={model}"),
         auth_header: "authorization",
@@ -76,7 +69,7 @@ pub fn openai_profile(model: &str, endpoint: Option<&str>) -> RealtimeGaProfile 
     }
 }
 
-enum Command {
+pub(crate) enum Command {
     Text(String),
     Close,
 }
@@ -92,10 +85,27 @@ struct AudioItem {
 
 #[derive(Default)]
 struct Truncate {
-    /// Newest assistant audio item, until the agent reports it played (done).
-    last_item: Option<AudioItem>,
-    /// Item snapshot taken when the user started speaking over it.
-    interrupted: Option<AudioItem>,
+    /// Assistant audio items in arrival order, until the agent reports playback done. The front
+    /// item is the one playing.
+    items: VecDeque<AudioItem>,
+    /// Ids of the items that were queued when the user started speaking over them.
+    interrupted: Option<Vec<String>>,
+}
+
+/// The item that was playing after `played_ms` of cumulative playback over `items` (arrival
+/// order) and the ms played within it. Played ms beyond an item's received ms carry into the
+/// next item; the last item takes the remainder, clamped to its received ms (the server errors
+/// when `audio_end_ms` exceeds the audio it sent).
+fn truncate_target(items: &[AudioItem], played_ms: u64) -> Option<(AudioItem, u64)> {
+    let mut left = played_ms;
+    for (i, item) in items.iter().enumerate() {
+        if left >= item.received_ms && i + 1 < items.len() {
+            left -= item.received_ms;
+            continue;
+        }
+        return Some((item.clone(), left.min(item.received_ms)));
+    }
+    None
 }
 
 struct Shared {
@@ -228,13 +238,18 @@ fn session_update(profile: &RealtimeGaProfile, cfg: &S2sSessionConfig) -> Value 
 }
 
 /// Replaces base64 audio payloads with `"<N bytes>"` for `raw_vendor_events`.
-fn redact(v: &Value) -> String {
+pub(crate) fn redact(v: &Value) -> String {
     let mut v = v.clone();
     if let Some(o) = v.as_object_mut() {
         for key in ["delta", "audio"] {
             let is_audio = matches!(
                 o.get("type").and_then(Value::as_str),
-                Some("response.output_audio.delta" | "input_audio_buffer.append")
+                Some(
+                    "response.output_audio.delta"
+                        | "input_audio_buffer.append"
+                        | "session.output_audio.delta"
+                        | "session.input_audio.append"
+                )
             );
             if is_audio {
                 if let Some(s) = o.get(key).and_then(Value::as_str) {
@@ -248,6 +263,7 @@ fn redact(v: &Value) -> String {
 }
 
 struct ReaderState {
+    vendor_name: &'static str,
     cmd_tx: mpsc::Sender<Command>,
     last_output_index: Option<u32>,
     ready: Option<oneshot::Sender<()>>,
@@ -291,15 +307,13 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
             let item_id = str_of(v, "item_id");
             let ms = pcm.len() as u64 / 48;
             let mut t = shared.truncate.lock().unwrap_or_else(|e| e.into_inner());
-            match t.last_item.as_mut() {
+            match t.items.back_mut() {
                 Some(item) if item.item_id == item_id => item.received_ms += ms,
-                _ => {
-                    t.last_item = Some(AudioItem {
-                        item_id: item_id.to_string(),
-                        content_index: content,
-                        received_ms: ms,
-                    })
-                }
+                _ => t.items.push_back(AudioItem {
+                    item_id: item_id.to_string(),
+                    content_index: content,
+                    received_ms: ms,
+                }),
             }
             drop(t);
             out.push(S2sOutput::Audio {
@@ -337,15 +351,13 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
             // gated on an open response. Once interrupted, further speech_started is ignored
             // until the agent's playback report arrives.
             let mut t = shared.truncate.lock().unwrap_or_else(|e| e.into_inner());
-            if t.interrupted.is_none() {
-                if let Some(item) = t.last_item.clone() {
-                    if st.truncate_on_interrupt {
-                        t.interrupted = Some(item);
-                    }
-                    out.push(S2sOutput::Interrupted {
-                        output_index: st.last_output_index,
-                    });
+            if t.interrupted.is_none() && !t.items.is_empty() {
+                if st.truncate_on_interrupt {
+                    t.interrupted = Some(t.items.iter().map(|i| i.item_id.clone()).collect());
                 }
+                out.push(S2sOutput::Interrupted {
+                    output_index: st.last_output_index,
+                });
             }
         }
         "response.function_call_arguments.done" => {
@@ -384,10 +396,10 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
             if none_pending && shared.create_due.swap(false, Ordering::SeqCst) {
                 let create = json!({"type": "response.create"}).to_string();
                 match st.cmd_tx.try_send(Command::Text(create)) {
-                    Ok(()) => s2s_debug("openai", "send", "response.create", ""),
+                    Ok(()) => s2s_debug(st.vendor_name, "send", "response.create", ""),
                     Err(mpsc::error::TrySendError::Full(_)) => out.push(S2sOutput::Error {
                         code: None,
-                        message: "openai s2s send stalled".into(),
+                        message: format!("{} s2s send stalled", st.vendor_name),
                         fatal: false,
                     }),
                     Err(mpsc::error::TrySendError::Closed(_)) => {}
@@ -538,6 +550,7 @@ impl S2sProvider for RealtimeGaSession {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let st = ReaderState {
+            vendor_name: name,
             cmd_tx: cmd_tx.clone(),
             last_output_index: None,
             ready: Some(ready_tx),
@@ -645,23 +658,35 @@ impl S2sProvider for RealtimeGaSession {
             return Ok(());
         }
         let inner = self.inner()?;
-        let item = {
+        let target = {
             let mut t = inner
                 .shared
                 .truncate
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            let interrupted = t.interrupted.take();
-            match &interrupted {
-                // Keep a newer item that arrived after the interruption.
-                Some(i) if t.last_item.as_ref().is_some_and(|l| l.item_id != i.item_id) => {}
-                _ => t.last_item = None,
+            match t.interrupted.take() {
+                // Interrupted: truncate the item that was playing, then forget the items that
+                // were queued then. A newer item that arrived after the interruption stays.
+                Some(ids) => {
+                    let queued: Vec<AudioItem> = t
+                        .items
+                        .iter()
+                        .filter(|i| ids.contains(&i.item_id))
+                        .cloned()
+                        .collect();
+                    t.items.retain(|i| !ids.contains(&i.item_id));
+                    truncate_target(&queued, u64::from(r.played_ms))
+                }
+                // Natural end (or a vendor that does not truncate): everything was played.
+                None => {
+                    t.items.clear();
+                    None
+                }
             }
-            interrupted
         };
-        let Some(item) = item else { return Ok(()) };
-        // The server errors when `audio_end_ms` exceeds the audio it sent.
-        let end = u64::from(r.played_ms).min(item.received_ms);
+        let Some((item, end)) = target else {
+            return Ok(());
+        };
         let v = json!({"type": "conversation.item.truncate", "item_id": item.item_id,
             "content_index": item.content_index, "audio_end_ms": end});
         self.send_json(&inner, v).await

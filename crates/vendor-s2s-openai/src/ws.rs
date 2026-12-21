@@ -55,3 +55,15 @@ pub(crate) async fn connect(
         Ok(Ok((ws, _))) => Ok(ws),
     }
 }
+
+/// Turns `endpoint` (`http`/`https`/`ws`/`wss`) into a `ws`/`wss` base without a trailing slash.
+pub(crate) fn ws_base(endpoint: &str) -> String {
+    let base = endpoint.trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    }
+}

@@ -512,8 +512,10 @@ fn factory_rejects_unknown_live_and_non_openai_models() {
     c.api_key = Some(KEY.into());
     c.model = Some("gpt-realtime-nope".into());
     assert!(OpenAiS2sFactory.create(&c).is_err());
-    c.model = Some("gpt-live-1.2".into());
+    c.model = Some("gpt-live-9.9".into());
     assert!(OpenAiS2sFactory.create(&c).is_err());
+    c.model = Some("gpt-live-1.2".into());
+    assert!(OpenAiS2sFactory.create(&c).is_ok());
     c.model = Some(MODEL.into());
     assert!(OpenAiS2sFactory.create(&c).is_ok());
     c.vendor = S2sVendor::Gemini;
@@ -776,4 +778,77 @@ async fn natural_end_report_sends_no_truncate() {
         .unwrap()
         .is_none());
     assert!(got.lock().unwrap().is_none());
+}
+
+/// item_1 then item_2 (400 ms each, same output index), then `speech_started`; stores every
+/// client frame that follows within 700 ms.
+async fn two_items_server(got: Arc<Mutex<Vec<Value>>>) -> Mock {
+    start(move |mut ws| {
+        let got = got.clone();
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, audio("item_1", 0, &vec![3u8; 400 * 48])).await;
+            send(&mut ws, done("completed")).await;
+            send(&mut ws, audio("item_2", 0, &vec![4u8; 400 * 48])).await;
+            send(&mut ws, done("completed")).await;
+            send(
+                &mut ws,
+                json!({"type": "input_audio_buffer.speech_started",
+                       "item_id": "u1", "audio_start_ms": 900}),
+            )
+            .await;
+            while let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_millis(700), ws.next()).await
+            {
+                got.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(t.as_str()).unwrap());
+            }
+        }
+    })
+    .await
+}
+
+async fn truncates_for_played(played_ms: u32) -> Vec<Value> {
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let mock = two_items_server(got.clone()).await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    loop {
+        if matches!(next(&p).await, S2sOutput::Interrupted { .. }) {
+            break;
+        }
+    }
+    p.report_playback(PlaybackReport {
+        output_index: 0,
+        played_ms,
+        done: true,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let frames = got.lock().unwrap().clone();
+    frames
+        .into_iter()
+        .filter(|f| f["type"] == "conversation.item.truncate")
+        .collect()
+}
+
+#[tokio::test]
+async fn truncate_targets_playing_item_when_next_response_arrived() {
+    // 500 ms played: item_1 (400 ms) is fully played, item_2 played 100 ms.
+    assert_eq!(
+        truncates_for_played(500).await,
+        vec![
+            json!({"type": "conversation.item.truncate", "item_id": "item_2",
+                    "content_index": 0, "audio_end_ms": 100})
+        ]
+    );
+    // 300 ms played: still inside item_1.
+    assert_eq!(
+        truncates_for_played(300).await,
+        vec![
+            json!({"type": "conversation.item.truncate", "item_id": "item_1",
+                    "content_index": 0, "audio_end_ms": 300})
+        ]
+    );
 }

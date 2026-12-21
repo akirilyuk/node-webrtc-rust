@@ -52,7 +52,7 @@ fn default_true() -> bool {
 }
 
 /// Session configuration passed to [`S2sProvider::open`].
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct S2sSessionConfig {
     pub vendor: S2sVendor,
@@ -79,6 +79,31 @@ pub struct S2sSessionConfig {
     /// Emit [`S2sOutput::VendorEvent`] for every vendor message (default false).
     #[serde(default)]
     pub raw_vendor_events: bool,
+}
+
+impl std::fmt::Debug for S2sSessionConfig {
+    /// Prints `api_key` as `Some("<redacted>")` / `None`, never the key.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("S2sSessionConfig")
+            .field("vendor", &self.vendor)
+            .field("model", &self.model)
+            .field("voice", &self.voice)
+            .field("instructions", &self.instructions)
+            .field("language", &self.language)
+            .field("tools", &self.tools)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("endpoint", &self.endpoint)
+            .field("delegate_model", &self.delegate_model)
+            .field("user_transcripts", &self.user_transcripts)
+            .field("raw_vendor_events", &self.raw_vendor_events)
+            .finish()
+    }
+}
+
+/// Debug line for adapters: `s2s_debug(vendor, "recv", message_type, summary)`. Prints only with
+/// `VOICE_DEBUG=1`. Pass audio payloads as byte counts, never the key or an auth header.
+pub fn s2s_debug(vendor: &str, dir: &str, message_type: &str, summary: &str) {
+    crate::agent::voice_debug(format!("s2s[{vendor}] {dir} {message_type} {summary}"));
 }
 
 impl S2sSessionConfig {
@@ -115,10 +140,12 @@ pub enum S2sOutput {
         sample_rate: u32,
         output_index: Option<u32>,
     },
+    /// `is_final: false` text is a delta (appended by the agent); a final carries the full text.
     UserTranscript {
         text: String,
         is_final: bool,
     },
+    /// `is_final: false` text is a delta (appended by the agent); a final carries the full text.
     AgentTranscript {
         text: String,
         is_final: bool,
@@ -243,6 +270,17 @@ mod tests {
         assert!(cfg.user_transcripts);
         assert!(!cfg.raw_vendor_events);
         assert!(cfg.tools.is_empty());
+    }
+
+    #[test]
+    fn session_config_debug_redacts_api_key() {
+        let mut cfg = S2sSessionConfig::new(S2sVendor::Openai);
+        cfg.api_key = Some("sk-secret".into());
+        let shown = format!("{cfg:?}");
+        assert!(!shown.contains("sk-secret"));
+        assert!(shown.contains("<redacted>"));
+        let none = format!("{:?}", S2sSessionConfig::new(S2sVendor::Openai));
+        assert!(none.contains("api_key: None"));
     }
 
     #[test]

@@ -252,7 +252,9 @@ struct ReaderCtx {
 fn handle_frame(shared: &Shared, ctx: &mut ReaderCtx, v: &Value) -> Vec<S2sOutput> {
     let mut out = Vec::new();
     if ctx.raw {
-        out.push(S2sOutput::VendorEvent { json: redact(v) });
+        out.push(S2sOutput::VendorEvent {
+            json: scrub(&ctx.key, &redact(v)),
+        });
     }
     if let Some((code, message)) = ctx.proto.error_of(v) {
         let message = scrub(&ctx.key, &message);
@@ -271,7 +273,13 @@ fn handle_frame(shared: &Shared, ctx: &mut ReaderCtx, v: &Value) -> Vec<S2sOutpu
             let _ = tx.send(Ok(()));
         }
     }
-    for o in ctx.proto.handle(v, &mut ctx.st) {
+    for mut o in ctx.proto.handle(v, &mut ctx.st) {
+        if let S2sOutput::Error { message, .. } = &mut o {
+            *message = scrub(&ctx.key, message);
+            if let Some(tx) = ctx.ready.take() {
+                let _ = tx.send(Err(message.clone()));
+            }
+        }
         match &o {
             S2sOutput::ToolCall { call_id, name, .. } => {
                 shared

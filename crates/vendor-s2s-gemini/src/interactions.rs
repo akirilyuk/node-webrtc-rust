@@ -114,10 +114,8 @@ impl Protocol for Interactions {
     }
 
     fn error_of(&self, v: &Value) -> Option<(Option<String>, String)> {
-        events_of(v)
-            .into_iter()
-            .find(|e| str_of(e, "event_type") == "error")
-            .map(error_parts)
+        // Errors inside an `events` batch go through `handle`, so the rest of the batch survives.
+        (str_of(v, "event_type") == "error").then(|| error_parts(v))
     }
 
     fn audio_frame(&self, pcm: &[u8]) -> Value {
@@ -145,6 +143,14 @@ impl Protocol for Interactions {
         let mut out = Vec::new();
         for e in events_of(v) {
             match str_of(e, "event_type") {
+                "error" => {
+                    let (code, message) = error_parts(e);
+                    out.push(S2sOutput::Error {
+                        code,
+                        message,
+                        fatal: false,
+                    });
+                }
                 "output.audio.start" => {
                     st.out_rate = rate_of(str_of(e, "mime_type")).unwrap_or(24000);
                 }

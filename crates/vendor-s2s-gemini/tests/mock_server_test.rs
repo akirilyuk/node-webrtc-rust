@@ -565,6 +565,134 @@ async fn raw_vendor_events_redact_audio_and_never_carry_the_key() {
     p.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn bidi_two_turns_with_ping_between() {
+    let mock = start(|mut ws| async move {
+        bidi_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"serverContent": {
+                "modelTurn": {"parts": [{"inlineData": {"data": b64(&[1, 1]), "mimeType": "audio/pcm;rate=24000"}}]},
+                "outputTranscription": {"text": "one"}}}),
+        )
+        .await;
+        send(&mut ws, json!({"serverContent": {"turnComplete": true}})).await;
+        ws.send(Message::Ping(vec![1, 2].into())).await.unwrap();
+        send(
+            &mut ws,
+            json!({"serverContent": {
+                "modelTurn": {"parts": [{"inlineData": {"data": b64(&[2, 2]), "mimeType": "audio/pcm;rate=24000"}}]},
+                "outputTranscription": {"text": "two"}}}),
+        )
+        .await;
+        send(&mut ws, json!({"serverContent": {"turnComplete": true}})).await;
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, BIDI)).await;
+    let mut got = Vec::new();
+    for _ in 0..6 {
+        got.push(next(&p).await);
+    }
+    let audio = |b: &[u8]| S2sOutput::Audio {
+        pcm: pcm(b),
+        sample_rate: 24000,
+        output_index: None,
+    };
+    let text = |t: &str| S2sOutput::AgentTranscript {
+        text: t.into(),
+        is_final: false,
+    };
+    let end = S2sOutput::ResponseEnd {
+        status: "completed".into(),
+    };
+    assert_eq!(
+        got,
+        vec![
+            audio(&[1, 1]),
+            text("one"),
+            end.clone(),
+            audio(&[2, 2]),
+            text("two"),
+            end
+        ]
+    );
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn bidi_server_close_mid_response() {
+    let mock = start(|mut ws| async move {
+        bidi_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"serverContent": {"modelTurn": {"parts": [{"inlineData": {
+                "data": b64(&[3, 3]), "mimeType": "audio/pcm;rate=24000"}}]}}}),
+        )
+        .await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "bye".into(),
+            }))
+            .await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, BIDI)).await;
+    assert!(matches!(next(&p).await, S2sOutput::Audio { .. }));
+    match next(&p).await {
+        S2sOutput::Closed { reason } => assert!(reason.contains("1001"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_closed_error(&p).await;
+}
+
+/// Waits until `push_audio` reports the closed session and checks the error text.
+async fn assert_closed_error(p: &Arc<dyn S2sProvider>) {
+    let err = loop {
+        match p.push_audio(pcm(&[0, 0])).await {
+            Err(e) => break e,
+            Ok(()) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    match err {
+        SpeechError::Vendor { message, .. } => {
+            assert_eq!(message, "gemini s2s websocket closed")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn raw_vendor_events_scrub_key_in_server_text() {
+    let mock = start(|mut ws| async move {
+        bidi_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"error": {"status": "INVALID", "message": format!("bad key {KEY} here")}}),
+        )
+        .await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let mut c = cfg(&mock.endpoint, BIDI);
+    c.raw_vendor_events = true;
+    let p = open(&c).await;
+    let mut seen_raw = false;
+    for _ in 0..2 {
+        match next(&p).await {
+            S2sOutput::VendorEvent { json } => {
+                seen_raw = true;
+                assert!(!json.contains(KEY), "{json}");
+            }
+            S2sOutput::Error { message, .. } => assert!(!message.contains(KEY), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(seen_raw);
+    p.close().await.unwrap();
+}
+
 // ---------------------------------------------------------------- Live Interactions
 
 #[tokio::test]
@@ -864,6 +992,125 @@ async fn duplex_gap_filler_keeps_sending_while_inbound_stalls() {
     let n = *count.lock().unwrap();
     agent.stop().await.unwrap();
     assert!(n >= 5, "only {n} audio frames reached the server");
+}
+
+#[tokio::test]
+async fn duplex_two_turns_with_ping_between() {
+    let mock = start(|mut ws| async move {
+        duplex_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"event_type": "output.audio.append", "data": b64(&[1, 1])}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"event_type": "output.transcript.start", "transcript_id": "t1", "source": "model"}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"event_type": "output.transcript.delta", "transcript_id": "t1", "text": "one"}),
+        )
+        .await;
+        ws.send(Message::Ping(vec![1, 2].into())).await.unwrap();
+        send(
+            &mut ws,
+            json!({"event_type": "output.audio.append", "data": b64(&[2, 2])}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"event_type": "output.transcript.delta", "transcript_id": "t1", "text": "two"}),
+        )
+        .await;
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        got.push(next(&p).await);
+    }
+    let audio = |b: &[u8]| S2sOutput::Audio {
+        pcm: pcm(b),
+        sample_rate: 24000,
+        output_index: None,
+    };
+    let text = |t: &str| S2sOutput::AgentTranscript {
+        text: t.into(),
+        is_final: false,
+    };
+    assert_eq!(
+        got,
+        vec![audio(&[1, 1]), text("one"), audio(&[2, 2]), text("two")]
+    );
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn duplex_server_close_mid_response() {
+    let mock = start(|mut ws| async move {
+        duplex_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"event_type": "output.audio.append", "data": b64(&[3, 3])}),
+        )
+        .await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "bye".into(),
+            }))
+            .await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    assert!(matches!(next(&p).await, S2sOutput::Audio { .. }));
+    match next(&p).await {
+        S2sOutput::Closed { reason } => assert!(reason.contains("1001"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_closed_error(&p).await;
+}
+
+#[tokio::test]
+async fn duplex_error_inside_batch_keeps_other_events() {
+    let mock = start(|mut ws| async move {
+        duplex_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"events": [
+                {"event_type": "function_call", "call_id": "c1", "name": "get_time", "arguments": {}},
+                {"event_type": "error", "error": {"code": 400, "message": format!("bad {KEY}")}}
+            ]}),
+        )
+        .await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::ToolCall {
+            call_id: "c1".into(),
+            name: "get_time".into(),
+            arguments: "{}".into()
+        }
+    );
+    match next(&p).await {
+        S2sOutput::Error {
+            code,
+            message,
+            fatal,
+        } => {
+            assert_eq!(code.as_deref(), Some("400"));
+            assert!(!message.contains(KEY), "{message}");
+            assert!(!fatal);
+        }
+        other => panic!("{other:?}"),
+    }
+    p.close().await.unwrap();
 }
 
 // ---------------------------------------------------------------- Factory

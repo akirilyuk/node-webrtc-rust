@@ -2519,6 +2519,139 @@ mod tests {
         );
     }
 
+    /// Push seqs named by a merged pair (either side may be the one not heard).
+    fn merged_sides(log: &[AccountingEntry]) -> HashSet<u64> {
+        log.iter()
+            .filter_map(|e| match (e.reason, e.seqs) {
+                (AccountingReason::Merged, AccountingSeqs::Pair { older, newer }) => {
+                    Some([older, newer])
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Listener on time for slots 1-10, absent for 11-39, one render `behind` ticks behind the
+    /// clock at slot 40, then on time up to 60 (frame k has push seq k). Returns the heard
+    /// indices, the listener's log, `listener_skipped` before and after the late render, and
+    /// what the late render alone logged against what it must log.
+    #[allow(clippy::type_complexity)]
+    fn run_late_return(
+        behind: u64,
+    ) -> (
+        HashSet<u64>,
+        Vec<AccountingEntry>,
+        u64,
+        u64,
+        (Vec<AccountingEntry>, Vec<AccountingEntry>),
+    ) {
+        let mut graph = MixGraph::new();
+        graph.set_accounting(true);
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        graph.set_listener_sources("driver", &["talker".to_string()]);
+        let table: HashMap<i16, u64> = (0..62u64)
+            .map(|k| (first_sample(&graph_pan(marker_amp(k))), k))
+            .collect();
+        let mut heard: HashSet<u64> = HashSet::new();
+        let (mut before, mut after) = (0, 0);
+        // The on-time driver hears one tick per slot: `driver_heard[s]` is the tick of slot s.
+        let mut driver_heard: Vec<Option<u64>> = Vec::new();
+        let mut late = (Vec::new(), Vec::new());
+        let (mut log_len, mut first) = (0, 0);
+        for slot in 0..=60u64 {
+            graph.push_frame_at(
+                "talker",
+                tone_frame(1, marker_amp(slot)),
+                t0() + ms(20 * slot),
+            );
+            let out = graph.render_output("driver", t0() + ms(20 * slot + 3));
+            driver_heard.push(indices_in(&out, &table).first().copied());
+            if slot == 40 {
+                log_len = graph.accounting_log("listener", "talker").len();
+                first = heard.iter().max().unwrap() + 1;
+            }
+            let at = if slot == 40 {
+                before = graph.source_stats("talker").unwrap().listener_skipped;
+                Some(20 * slot + 7 - 20 * behind)
+            } else if (1..=10).contains(&slot) || (41..=60).contains(&slot) {
+                Some(20 * slot + 7)
+            } else {
+                None
+            };
+            if let Some(at) = at {
+                let out = graph.render_output("listener", t0() + ms(at));
+                heard.extend(indices_in(&out, &table));
+            }
+            if slot == 40 {
+                after = graph.source_stats("talker").unwrap().listener_skipped;
+                // The oldest held tick at slot 40 is the one the driver heard at slot 23
+                // (HISTORY_TICKS - 1 = 17 slots earlier): the late render skips everything
+                // after the last heard frame up to just before it.
+                let oldest_held = driver_heard[40 - (HISTORY_TICKS - 1)].unwrap();
+                late = (
+                    graph.accounting_log("listener", "talker")[log_len..].to_vec(),
+                    vec![AccountingEntry {
+                        reason: AccountingReason::Skipped,
+                        seqs: AccountingSeqs::Range {
+                            first,
+                            last: oldest_held - 1,
+                        },
+                    }],
+                );
+            }
+        }
+        (
+            heard,
+            graph.accounting_log("listener", "talker"),
+            before,
+            after,
+            late,
+        )
+    }
+
+    fn assert_every_unheard_frame_named(heard: &HashSet<u64>, log: &[AccountingEntry]) {
+        let skipped = skipped_seqs(log);
+        assert!(heard.is_disjoint(&skipped), "heard and skipped: {log:?}");
+        let named: HashSet<u64> = skipped.union(&merged_sides(log)).copied().collect();
+        let first = *heard.iter().min().unwrap();
+        let last = *heard.iter().max().unwrap();
+        let missing: Vec<u64> = (first..=last)
+            .filter(|k| !heard.contains(k) && !named.contains(k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "unheard, not named: {missing:?} {log:?}"
+        );
+    }
+
+    #[test]
+    fn accounting_skip_to_oldest_held_names_every_unheard_frame() {
+        // 12 ticks behind: the landing tick is held and `newest - oldest_held` is below
+        // MAX_CATCHUP_TICKS, so the render hears the oldest held tick.
+        let (heard, log, before, after, (logged, expected)) = run_late_return(12);
+        assert!(
+            after > before,
+            "the late render must skip ({before} -> {after})"
+        );
+        assert_eq!(logged, expected, "the late render's own entry");
+        assert_every_unheard_frame_named(&heard, &log);
+    }
+
+    #[test]
+    fn accounting_skip_beyond_history_names_every_unheard_frame() {
+        // 20 ticks behind: the landing tick is older than the history (`newest < oldest_held`),
+        // so the render plays silence.
+        let (heard, log, before, after, (logged, expected)) = run_late_return(20);
+        assert!(
+            after > before,
+            "the late render must skip ({before} -> {after})"
+        );
+        assert_eq!(logged, expected, "the late render's own entry");
+        assert_every_unheard_frame_named(&heard, &log);
+    }
+
     #[test]
     fn accounting_off_records_nothing_and_allocates_no_ring() {
         let mut graph = MixGraph::new();

@@ -118,6 +118,7 @@ struct Inner {
     queue: Mutex<VecDeque<Frame>>,
     generation: AtomicU64,
     played_ms: AtomicU32,
+    speaking: AtomicBool,
     notify: Notify,
     started: AtomicBool,
     stopped: AtomicBool,
@@ -399,7 +400,12 @@ impl Inner {
                         }
                     }
                 }
-                st.output_index = output_index.unwrap_or(0);
+                let idx = output_index.unwrap_or(0);
+                if idx != st.output_index {
+                    // Frames never mix two outputs: pad the previous output's tail first.
+                    self.flush_carry(st);
+                }
+                st.output_index = idx;
                 st.response_audio_ms += (pcm.len() as u64 / 2) * 1000 / u64::from(sample_rate);
                 if let Some(conv) = st.conv.as_mut() {
                     let stereo = conv.push(&pcm);
@@ -439,7 +445,7 @@ impl Inner {
                 self.log_op(|log, now| log.agent_text(&text, is_final, now));
             }
             S2sOutput::AgentHeard { text, .. } => {
-                lk(&self.log).agent_heard(&text);
+                self.log_op(|log, _| log.agent_heard(&text));
             }
             S2sOutput::ToolCall {
                 call_id,
@@ -448,11 +454,12 @@ impl Inner {
             } => self.on_tool_call(call_id, name, arguments),
             S2sOutput::ToolCallCancelled { call_ids } => self.on_tool_cancelled(call_ids),
             S2sOutput::Interrupted { output_index } => {
-                let played = self.played_ms.load(Ordering::SeqCst);
+                let played;
                 {
                     let mut q = lk(&self.queue);
                     self.generation.fetch_add(1, Ordering::SeqCst);
                     q.clear();
+                    played = self.played_ms.load(Ordering::SeqCst);
                 }
                 st.carry.clear();
                 if let Some(rate) = st.rate {
@@ -480,7 +487,14 @@ impl Inner {
                 let mut ev = RealtimeEvent::new(RealtimeEventKind::ResponseEnd);
                 ev.reason = Some(status);
                 self.emit(ev);
-                self.log_op(|log, now| log.agent_end(total, false, now));
+                // Text-only response, or playback already drained: finish now. Otherwise the item
+                // stays open until the writer drains it or an interruption arrives.
+                let idle = !self.speaking.load(Ordering::SeqCst) && lk(&self.queue).is_empty();
+                if idle || total == 0 {
+                    self.log_op(|log, now| log.agent_end(total, false, now));
+                } else {
+                    lk(&self.log).agent_response_done();
+                }
             }
             S2sOutput::VendorEvent { json } => {
                 if self.cfg.raw_vendor_events {
@@ -503,6 +517,7 @@ impl Inner {
                 if fatal {
                     self.closed.store(true, Ordering::SeqCst);
                     self.end_session();
+                    self.emit_closed("error");
                     return Flow::End;
                 }
             }
@@ -565,6 +580,7 @@ impl Inner {
         let mut cur_index: u32 = 0;
         loop {
             if self.writer_stop.load(Ordering::SeqCst) {
+                self.speaking.store(false, Ordering::SeqCst);
                 if speaking {
                     self.emit_speaking_end(played);
                 }
@@ -591,6 +607,7 @@ impl Inner {
                 speak_gen = self.generation.load(Ordering::SeqCst);
                 silence_left = self.cfg.post_speech_silence_ms;
                 self.played_ms.store(0, Ordering::SeqCst);
+                self.speaking.store(true, Ordering::SeqCst);
                 self.emit(RealtimeEvent::new(RealtimeEventKind::AgentSpeakingStart));
             } else {
                 let mut deadline = anchor + Duration::from_millis(FRAME_MS * n);
@@ -607,6 +624,7 @@ impl Inner {
             }
             if self.generation.load(Ordering::SeqCst) != speak_gen {
                 speaking = false;
+                self.speaking.store(false, Ordering::SeqCst);
                 self.emit_speaking_end(played);
                 self.played_ms.store(0, Ordering::SeqCst);
                 continue;
@@ -614,6 +632,7 @@ impl Inner {
             // Pop and write under the queue lock so an interruption (which bumps the
             // generation under the same lock) can never be followed by an old-generation frame.
             let mut natural_end = false;
+            let mut output_done: Option<PlaybackReport> = None;
             {
                 let mut q = lk(&self.queue);
                 let gen = self.generation.load(Ordering::SeqCst);
@@ -622,6 +641,15 @@ impl Inner {
                 }
                 match q.pop_front() {
                     Some(f) if f.gen == gen => {
+                        if f.output_index != cur_index && played > 0 {
+                            output_done = Some(PlaybackReport {
+                                output_index: cur_index,
+                                played_ms: played,
+                                done: true,
+                            });
+                            played = 0;
+                            since_report = 0;
+                        }
                         cur_index = f.output_index;
                         self.write_frame(&writer, f.data);
                         played += FRAME_MS as u32;
@@ -640,10 +668,17 @@ impl Inner {
                     }
                 }
             }
+            if let Some(r) = output_done {
+                if let Err(e) = provider.report_playback(r).await {
+                    self.debug_line(&format!("s2s report_playback failed: {e}"));
+                }
+            }
             if natural_end {
                 speaking = false;
                 self.emit_speaking_end(played);
-                self.log_op(|log, now| log.agent_end(played, false, now));
+                self.speaking.store(false, Ordering::SeqCst);
+                let require_done = provider.emits_response_end();
+                self.log_op(|log, now| log.agent_natural_end(played, require_done, now));
                 let report = PlaybackReport {
                     output_index: cur_index,
                     played_ms: played,
@@ -718,6 +753,7 @@ impl RealtimeVoiceAgent {
                 queue: Mutex::new(VecDeque::new()),
                 generation: AtomicU64::new(0),
                 played_ms: AtomicU32::new(0),
+                speaking: AtomicBool::new(false),
                 notify: Notify::new(),
                 started: AtomicBool::new(false),
                 stopped: AtomicBool::new(false),

@@ -209,6 +209,12 @@ pub trait S2sProvider: Send + Sync {
     /// Connect and handshake. The adapter bounds connect and handshake at 10 s each.
     async fn open(&self, cfg: &S2sSessionConfig) -> SpeechResult<()>;
 
+    /// False when the vendor has no response-end event (OpenAI Live): the agent then finishes
+    /// an agent item when playback drains.
+    fn emits_response_end(&self) -> bool {
+        true
+    }
+
     /// PCM format `push_audio` expects.
     fn input_format(&self) -> S2sAudioFormat;
 

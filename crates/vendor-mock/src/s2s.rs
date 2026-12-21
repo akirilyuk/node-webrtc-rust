@@ -27,6 +27,7 @@ struct State {
     hang_close: AtomicBool,
     input_rate: u32,
     continuous: AtomicBool,
+    emits_response_end: AtomicBool,
 }
 
 /// Scripted [`S2sProvider`]. Clones share state, so a test keeps one and gives another to a
@@ -52,6 +53,7 @@ impl MockS2s {
                 hang_close: AtomicBool::new(false),
                 input_rate,
                 continuous: AtomicBool::new(false),
+                emits_response_end: AtomicBool::new(true),
             }),
         }
     }
@@ -60,6 +62,11 @@ impl MockS2s {
     pub fn with_continuous_input(self) -> Self {
         self.state.continuous.store(true, Ordering::SeqCst);
         self
+    }
+
+    /// Sets what `emits_response_end()` returns (default true).
+    pub fn set_emits_response_end(&self, v: bool) {
+        self.state.emits_response_end.store(v, Ordering::SeqCst);
     }
 
     /// Queues an output for the agent's `next_output`.
@@ -125,6 +132,10 @@ impl S2sProvider for MockS2s {
         S2sAudioFormat {
             sample_rate: self.state.input_rate,
         }
+    }
+
+    fn emits_response_end(&self) -> bool {
+        self.state.emits_response_end.load(Ordering::SeqCst)
     }
 
     fn needs_continuous_input(&self) -> bool {

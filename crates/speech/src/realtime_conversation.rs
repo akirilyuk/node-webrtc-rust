@@ -13,6 +13,9 @@ pub enum TextSource {
 }
 
 /// One finished (or in-progress) history item.
+///
+/// Consumers upsert by `id`: an item can be emitted again with the same id when later data
+/// arrives (for example `heard_text` after the item finished).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -54,6 +57,8 @@ pub enum ConversationItem {
 struct Entry {
     item: ConversationItem,
     open: bool,
+    /// Agent items: the vendor's response end arrived (playback may still be running).
+    response_done: bool,
 }
 
 /// Ordered history with a cap. Every method that completes items returns them so the caller can
@@ -98,7 +103,11 @@ impl ConversationLog {
     }
 
     fn push(&mut self, item: ConversationItem, open: bool) {
-        self.items.push(Entry { item, open });
+        self.items.push(Entry {
+            item,
+            open,
+            response_done: false,
+        });
         while self.items.len() > self.max_items {
             self.items.remove(0);
             self.truncated = true;
@@ -185,7 +194,11 @@ impl ConversationLog {
                 done.push(self.items[i].item.clone());
             }
         }
-        if self.open_agent().is_none() {
+        let need_new = match self.open_agent() {
+            None => true,
+            Some(i) => self.items[i].response_done,
+        };
+        if need_new {
             let id = self.new_id();
             self.push(
                 ConversationItem::Agent {
@@ -227,23 +240,67 @@ impl ConversationLog {
         done
     }
 
-    /// What the user actually heard (vendors with a heard event).
-    pub fn agent_heard(&mut self, heard: &str) {
-        if let Some(i) = self.open_agent() {
-            if let ConversationItem::Agent { heard_text, .. } = &mut self.items[i].item {
-                *heard_text = Some(heard.to_string());
-            }
+    /// What the user actually heard: sets it on the most recent agent item, open or finished.
+    /// A finished item is returned so the caller emits it again (same id, updated text).
+    pub fn agent_heard(&mut self, heard: &str) -> Vec<ConversationItem> {
+        let Some(i) = self
+            .items
+            .iter()
+            .rposition(|e| matches!(e.item, ConversationItem::Agent { .. }))
+        else {
+            return Vec::new();
+        };
+        if let ConversationItem::Agent { heard_text, .. } = &mut self.items[i].item {
+            *heard_text = Some(heard.to_string());
+        }
+        if self.items[i].open {
+            Vec::new()
+        } else {
+            vec![self.items[i].item.clone()]
         }
     }
 
-    /// Finishes the open agent item.
+    /// The vendor's response end arrived: marks the newest open agent item so the next agent
+    /// activity starts a new item. The item stays open until playback ends or is interrupted.
+    pub fn agent_response_done(&mut self) {
+        if let Some(i) = self.open_agent() {
+            self.items[i].response_done = true;
+        }
+    }
+
+    /// Writer natural end: finishes the oldest open agent item when its response is done, or
+    /// unconditionally when `require_response_done` is false (vendor has no response end).
+    pub fn agent_natural_end(
+        &mut self,
+        played_ms: u32,
+        require_response_done: bool,
+        now: u64,
+    ) -> Vec<ConversationItem> {
+        let Some(i) = self
+            .items
+            .iter()
+            .position(|e| e.open && matches!(e.item, ConversationItem::Agent { .. }))
+        else {
+            return Vec::new();
+        };
+        if require_response_done && !self.items[i].response_done {
+            return Vec::new();
+        }
+        self.agent_end(played_ms, false, now)
+    }
+
+    /// Finishes the oldest open agent item.
     pub fn agent_end(
         &mut self,
         played_ms: u32,
         interrupted: bool,
         now: u64,
     ) -> Vec<ConversationItem> {
-        let Some(i) = self.open_agent() else {
+        let Some(i) = self
+            .items
+            .iter()
+            .position(|e| e.open && matches!(e.item, ConversationItem::Agent { .. }))
+        else {
             return Vec::new();
         };
         if let ConversationItem::Agent {

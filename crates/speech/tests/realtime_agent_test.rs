@@ -64,6 +64,10 @@ fn kinds(evs: &[RealtimeEvent]) -> Vec<K> {
 
 /// `ms` of mono s16le at `rate` Hz, constant non-zero amplitude.
 fn audio(ms: u32, rate: u32) -> S2sOutput {
+    audio_idx(ms, rate, 0)
+}
+
+fn audio_idx(ms: u32, rate: u32, idx: u32) -> S2sOutput {
     let samples = (rate * ms / 1000) as usize;
     let mut pcm = Vec::with_capacity(samples * 2);
     for _ in 0..samples {
@@ -72,7 +76,7 @@ fn audio(ms: u32, rate: u32) -> S2sOutput {
     S2sOutput::Audio {
         pcm: Bytes::from(pcm),
         sample_rate: rate,
-        output_index: Some(0),
+        output_index: Some(idx),
     }
 }
 
@@ -461,4 +465,152 @@ async fn m_vendor_events_only_with_raw_vendor_events() {
     let ev = evs.iter().find(|e| e.kind == K::VendorEvent).unwrap();
     assert_eq!(ev.json.as_deref(), Some(json));
     assert!(on.mock.opened_config().unwrap().raw_vendor_events);
+}
+
+fn agent_items(evs: &[RealtimeEvent]) -> Vec<(String, ConversationItem)> {
+    evs.iter()
+        .filter_map(|e| match &e.item {
+            Some(it @ ConversationItem::Agent { id, .. }) => Some((id.clone(), it.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn n_interrupt_after_response_end_marks_item_interrupted() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio(2000, 24_000));
+    h.mock.send(response_end());
+    sleep(Duration::from_millis(300)).await;
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(0),
+    });
+    sleep(Duration::from_millis(50)).await;
+    let items = agent_items(&drain(&mut h.rx));
+    assert_eq!(items.len(), 1, "{items:?}");
+    match &items[0].1 {
+        ConversationItem::Agent {
+            interrupted,
+            played_ms,
+            ..
+        } => {
+            assert!(*interrupted);
+            assert!((260..=340).contains(played_ms), "played_ms={played_ms}");
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn o_response_end_item_played_ms_is_played() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio(480, 24_000));
+    h.mock.send(response_end());
+    sleep(Duration::from_secs(1)).await;
+    let evs = drain(&mut h.rx);
+    let end = evs
+        .iter()
+        .position(|e| e.kind == K::AgentSpeakingEnd)
+        .unwrap();
+    let item = evs
+        .iter()
+        .position(|e| matches!(e.item, Some(ConversationItem::Agent { .. })))
+        .unwrap();
+    assert!(end < item);
+    match &h.agent.conversation()[0] {
+        ConversationItem::Agent {
+            played_ms,
+            interrupted,
+            ..
+        } => {
+            assert_eq!(*played_ms, 480);
+            assert!(!interrupted);
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn o2_stall_does_not_split_response() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio(200, 24_000));
+    sleep(Duration::from_millis(800)).await;
+    h.mock.send(audio(200, 24_000));
+    h.mock.send(response_end());
+    sleep(Duration::from_secs(1)).await;
+    let items = agent_items(&drain(&mut h.rx));
+    assert_eq!(items.len(), 1, "{items:?}");
+    assert_eq!(
+        h.agent
+            .conversation()
+            .iter()
+            .filter(|i| matches!(i, ConversationItem::Agent { .. }))
+            .count(),
+        1
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn p_back_to_back_outputs_each_report_done() {
+    let h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio_idx(240, 24_000, 0));
+    h.mock.send(audio_idx(240, 24_000, 1));
+    sleep(Duration::from_secs(1)).await;
+    let reports = h.mock.reports();
+    let done: Vec<_> = reports.iter().filter(|r| r.done).collect();
+    assert_eq!(done.len(), 2, "{reports:?}");
+    assert_eq!((done[0].output_index, done[0].played_ms), (0, 240));
+    assert_eq!((done[1].output_index, done[1].played_ms), (1, 240));
+    assert!(reports
+        .iter()
+        .filter(|r| r.output_index == 1)
+        .all(|r| r.played_ms <= 240));
+}
+
+#[tokio::test(start_paused = true)]
+async fn q_heard_after_interrupt_sets_heard_text() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio(1000, 24_000));
+    sleep(Duration::from_millis(100)).await;
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(0),
+    });
+    h.mock.send(S2sOutput::AgentHeard {
+        output_index: Some(0),
+        text: "It is".into(),
+    });
+    sleep(Duration::from_millis(50)).await;
+    match h.agent.conversation().last().unwrap() {
+        ConversationItem::Agent { heard_text, .. } => {
+            assert_eq!(heard_text.as_deref(), Some("It is"));
+        }
+        other => panic!("{other:?}"),
+    }
+    let items = agent_items(&drain(&mut h.rx));
+    assert_eq!(items.len(), 2, "{items:?}");
+    assert_eq!(items[0].0, items[1].0);
+    assert!(
+        matches!(&items[1].1, ConversationItem::Agent { heard_text: Some(t), .. } if t == "It is")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn r_fatal_error_emits_closed_once() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio(500, 24_000));
+    sleep(Duration::from_millis(50)).await;
+    h.mock.send(S2sOutput::Error {
+        code: Some("boom".into()),
+        message: "bad".into(),
+        fatal: true,
+    });
+    sleep(Duration::from_millis(50)).await;
+    h.agent.stop().await.unwrap();
+    let evs = drain(&mut h.rx);
+    let closed: Vec<_> = evs.iter().filter(|e| e.kind == K::Closed).collect();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].reason.as_deref(), Some("error"));
+    let err = evs.iter().position(|e| e.kind == K::Error).unwrap();
+    let cl = evs.iter().position(|e| e.kind == K::Closed).unwrap();
+    assert!(err < cl);
 }

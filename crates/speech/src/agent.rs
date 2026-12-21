@@ -40,7 +40,7 @@ use crate::stt_actor::{
 };
 use crate::stt_hold::{
     resolved_hold_max_buffer_ms, resolved_replay_max_age_ms, BeginSttHoldOptions,
-    ReleaseSttHoldOptions, SttHold,
+    ReleaseSttHoldOptions, SttHold, SttHoldRelease,
 };
 use crate::stt_pre_roll::{ShortBurstRetainer, SttPreRollBuffer, SHORT_BURST_SEPARATOR_MS};
 use crate::tts_buffer::{ReplyTransition, TtsBuffer};
@@ -1343,12 +1343,34 @@ impl VoiceAgent {
                 return Err(SpeechError::Internal("STT hold already active".into()));
             }
             let open_utterance = inner.utterance_replay_buffer.is_active();
-            let seed = if open_utterance {
+            let mut seed = if open_utterance {
                 inner.utterance_replay_buffer.snapshot_pcm()
             } else {
                 None
             };
+            // The decision can land after the utterance closed but before the old STT's final:
+            // the old model's result is ignored while held, so the hold takes over that
+            // utterance's audio (its snapshot, committed at the close) and replays it.
+            let mut seeded_from_closed = false;
+            if !open_utterance && !Self::utterance_in_progress(&inner) {
+                let closing_id = inner
+                    .closing
+                    .iter()
+                    .rev()
+                    .find(|r| !r.terminal && r.kind == UttKind::Live)
+                    .map(|r| r.id.clone());
+                let max_age_ms = resolved_replay_max_age_ms(&inner.config.replay);
+                if let (Some(id), Some(snapshot)) =
+                    (closing_id, inner.last_replay_snapshot.as_ref())
+                {
+                    if snapshot.utterance_id == id && snapshot.replayable_within(max_age_ms) {
+                        seed = Some(snapshot.pcm.clone());
+                        seeded_from_closed = true;
+                    }
+                }
+            }
             let mut hold = SttHold::new(options.mode, max_ms, seed.as_deref());
+            hold.seeded_from_closed = seeded_from_closed;
             hold.gen_at_begin = generation;
             let from_live = if open_utterance || Self::utterance_in_progress(&inner) {
                 inner.live_id()
@@ -1394,7 +1416,10 @@ impl VoiceAgent {
     ///
     /// With `replay: true`, first waits up to `SPEECH_STT_READY_WAIT_MS` (default 15 s) for the new
     /// STT to be ready ([`SttProvider::wait_ready`]) before feeding the held audio.
-    pub async fn release_stt_hold(&self, options: ReleaseSttHoldOptions) -> SpeechResult<()> {
+    pub async fn release_stt_hold(
+        &self,
+        options: ReleaseSttHoldOptions,
+    ) -> SpeechResult<SttHoldRelease> {
         if self.inner.lock().await.stt_hold.is_none() {
             return Err(SpeechError::Internal("no STT hold active".into()));
         }
@@ -1409,8 +1434,17 @@ impl VoiceAgent {
                     hold.buffered_ms(),
                     hold.dropped_ms(),
                 ));
+                return Ok(SttHoldRelease {
+                    outcome: "released_drop",
+                    buffered_ms: hold.buffered_ms(),
+                    dropped_ms: hold.dropped_ms(),
+                });
             }
-            return Ok(());
+            return Ok(SttHoldRelease {
+                outcome: "released_drop",
+                buffered_ms: 0,
+                dropped_ms: 0,
+            });
         }
 
         let stt_configured = self.inner.lock().await.config.stt.is_some();
@@ -1424,12 +1458,15 @@ impl VoiceAgent {
 
         let mut fed_bytes: usize = 0;
         let mut failed = false;
-        let (replaces, dropped_ms, replay_rx) = {
+        let (replaces, dropped_ms, replay_rx, live_open_at_release) = {
             let _step = self.utterance_step.lock().await;
             let mut replay_rx = None;
+            let live_open_at_release;
+            let mut seed_skip: Option<usize> = None;
+            let mut seed_left_out = false;
             let (replaces, dropped_ms) = loop {
                 let mut inner = self.inner.lock().await;
-                let pcm = match inner.stt_hold.as_mut() {
+                let mut pcm = match inner.stt_hold.as_mut() {
                     Some(hold) => hold.take_pcm(),
                     None => {
                         return Err(SpeechError::Internal(
@@ -1437,11 +1474,19 @@ impl VoiceAgent {
                         ))
                     }
                 };
+                if seed_skip.is_none() {
+                    seed_skip = Some(Self::pending_original_seed_bytes(&inner));
+                }
+                if let Some(skip) = seed_skip.as_mut().filter(|s| **s > 0) {
+                    Self::drop_seed_prefix(&mut pcm, skip);
+                    seed_left_out = true;
+                }
                 if pcm.is_empty() {
                     let hold = inner.stt_hold.take().expect("hold present");
                     let live_open =
                         inner.live_flag(|r| r.stream_open) || Self::vad_is_speaking(&inner);
                     let replaces = hold.replaces_utterance_id.clone();
+                    live_open_at_release = live_open;
                     if live_open {
                         // Utterance still open: its final comes from the live path, flagged as replay.
                         // Its partial text is kept: `begin_stt_hold` already cleared the old
@@ -1458,8 +1503,14 @@ impl VoiceAgent {
                         // The held audio is already queued in the actor; this record claims the
                         // results that follow it and the finalize that ends it.
                         let mut rec = inner.new_record();
+                        // With the seed left out, the held audio is not the original
+                        // utterance: that one gets its own final from the old STT.
                         rec.kind = UttKind::Replay {
-                            replaces: replaces.clone(),
+                            replaces: if seed_left_out {
+                                None
+                            } else {
+                                replaces.clone()
+                            },
                         };
                         rec.phase = UttPhase::Closing;
                         let (tx, rx) = oneshot::channel();
@@ -1491,7 +1542,7 @@ impl VoiceAgent {
                     return Err(SpeechError::Stt("stt actor stopped".into()));
                 }
             };
-            (replaces, dropped_ms, replay_rx)
+            (replaces, dropped_ms, replay_rx, live_open_at_release)
         };
         let _ = replaces;
 
@@ -1504,12 +1555,53 @@ impl VoiceAgent {
                 eprintln!("[speech] held replay produced no final within the wait bound");
             }
         }
+        // Nothing was fed and no utterance is open: no replay final will follow. The caller must
+        // not treat this as a successful replay (a seed left out for a pending original also
+        // lands here; that original's final still comes from the old STT).
+        let outcome = if fed_bytes == 0 && !live_open_at_release {
+            "released_empty"
+        } else {
+            "released_replay"
+        };
+        let buffered_ms = crate::stt_hold::pcm_bytes_to_ms(fed_bytes);
         self.emit(SpeechEvent::stt_hold_ended(
-            "released_replay",
-            crate::stt_hold::pcm_bytes_to_ms(fed_bytes),
+            outcome,
+            buffered_ms,
             dropped_ms,
         ));
-        Ok(())
+        Ok(SttHoldRelease {
+            outcome,
+            buffered_ms,
+            dropped_ms,
+        })
+    }
+
+    /// Bytes at the front of the held audio to leave out when the hold ends: the seed taken from a
+    /// closed utterance whose original finalize is still outstanding. The old STT still delivers
+    /// that original final (results are not ignored once the hold ends), so feeding the seed
+    /// again would give a second final. 0 when the original is terminal or gone (its final was
+    /// ignored while held) or the seed came from an open utterance.
+    fn pending_original_seed_bytes(inner: &AgentInner) -> usize {
+        let Some(hold) = inner.stt_hold.as_ref() else {
+            return 0;
+        };
+        let pending = hold.seeded_from_closed
+            && hold
+                .replaces_utterance_id
+                .as_ref()
+                .is_some_and(|id| inner.closing.iter().any(|r| &r.id == id && !r.terminal));
+        if pending {
+            hold.seed_bytes
+        } else {
+            0
+        }
+    }
+
+    /// Removes up to `*skip` bytes from the front of `pcm` and reduces `*skip` by that amount.
+    fn drop_seed_prefix(pcm: &mut Vec<u8>, skip: &mut usize) {
+        let n = (*skip).min(pcm.len());
+        pcm.drain(..n);
+        *skip -= n;
     }
 
     /// Abort the hold: resume the old STT; buffered audio is fed to it in order (switch failed).
@@ -1523,19 +1615,49 @@ impl VoiceAgent {
         let mut fed_bytes: usize = 0;
         let dropped_ms = {
             let _step = self.utterance_step.lock().await;
+            // Seed bytes still to leave out of the feed (see below), and whether they were left out.
+            let mut seed_skip: Option<usize> = None;
+            let mut seed_left_out = false;
             loop {
                 let mut inner = self.inner.lock().await;
-                let pcm = match inner.stt_hold.as_mut() {
+                let mut pcm = match inner.stt_hold.as_mut() {
                     Some(hold) => hold.take_pcm(),
                     None => {
                         return Err(SpeechError::Internal("STT hold ended during cancel".into()))
                     }
                 };
+                if seed_skip.is_none() {
+                    seed_skip = Some(Self::pending_original_seed_bytes(&inner));
+                }
+                if let Some(skip) = seed_skip.as_mut().filter(|s| **s > 0) {
+                    Self::drop_seed_prefix(&mut pcm, skip);
+                    seed_left_out = true;
+                }
                 if pcm.is_empty() {
                     let hold = inner.stt_hold.take().expect("hold present");
                     let live_open =
                         inner.live_flag(|r| r.stream_open) || Self::vad_is_speaking(&inner);
                     let finalize_needed = hold.finalize_seen && !live_open && fed_bytes > 0;
+                    if hold.seeded_from_closed
+                        && !seed_left_out
+                        && !finalize_needed
+                        && !live_open
+                        && fed_bytes > 0
+                    {
+                        // The audio of an utterance that closed before the hold was re-fed to the
+                        // old STT; end it so the old STT finalizes it. Its final is emitted as a
+                        // replay of the closed utterance (`replaces_utterance_id`).
+                        let mut rec = inner.new_record();
+                        rec.kind = UttKind::Replay {
+                            replaces: hold.replaces_utterance_id.clone(),
+                        };
+                        rec.phase = UttPhase::Closing;
+                        let key = rec.key;
+                        inner.closing.push_back(rec);
+                        if let Some(actor) = self.actor() {
+                            actor.send(SttCommand::EndUtterance { key });
+                        }
+                    }
                     if finalize_needed {
                         // Utterances that ended while held: close them on the old STT through the
                         // normal path (its endpoint tail is already in the held audio).

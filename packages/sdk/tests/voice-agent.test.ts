@@ -99,7 +99,8 @@ describe('VoiceAgent', () => {
     await agent.cancelSttHold()
 
     await agent.beginSttHold({ mode: 'buffer_replay' })
-    await agent.releaseSttHold({ replay: false })
+    const dropped = await agent.releaseSttHold({ replay: false })
+    expect(dropped.holdOutcome).toBe('released_drop')
     await new Promise((resolve) => setTimeout(resolve, 50))
 
     const started = events.filter((e) => e.type === SPEECH_EVENT_TYPE.sttHoldStarted)
@@ -114,5 +115,18 @@ describe('VoiceAgent', () => {
 
     await agent.stop()
     await cleanup()
+  })
+
+  test('releaseSttHold resolves the native release result', async () => {
+    const agent = new VoiceAgent(mockVoiceConfig)
+    const spy = vi
+      .spyOn(agent.getNativeAgent(), 'releaseSttHold')
+      .mockResolvedValue({ holdOutcome: 'released_empty', bufferedMs: 0, droppedMs: 0 })
+    await expect(agent.releaseSttHold({ replay: true })).resolves.toEqual({
+      holdOutcome: 'released_empty',
+      bufferedMs: 0,
+      droppedMs: 0,
+    })
+    expect(spy).toHaveBeenCalledWith({ replay: true })
   })
 })

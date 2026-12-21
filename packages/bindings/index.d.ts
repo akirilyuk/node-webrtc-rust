@@ -625,6 +625,13 @@ export interface JsBeginSttHoldOptions {
 export interface JsReleaseSttHoldOptions {
   replay: boolean
 }
+/** How `release_stt_hold` ended the hold. */
+export interface JsSttHoldRelease {
+  /** `released_replay` | `released_drop` | `released_empty`. */
+  holdOutcome: string
+  bufferedMs: number
+  droppedMs: number
+}
 export interface JsUpdateTtsOptions {
   cancelInflight?: boolean
 }
@@ -970,8 +977,11 @@ export declare class JsVoiceAgent {
   updateTts(config: JsTtsConfig, options?: JsUpdateTtsOptions | undefined | null): Promise<void>
   /** Start a host STT hold: stop feeding/polling the current STT and buffer user PCM. */
   beginSttHold(options: JsBeginSttHoldOptions): Promise<void>
-  /** End the hold after `update_stt`; `replay` decodes held audio through the new STT. */
-  releaseSttHold(options: JsReleaseSttHoldOptions): Promise<void>
+  /**
+   * End the hold after `update_stt`; `replay` decodes held audio through the new STT.
+   * Resolves with how the hold ended (`released_empty` when nothing was replayed).
+   */
+  releaseSttHold(options: JsReleaseSttHoldOptions): Promise<JsSttHoldRelease>
   /** Abort the hold: the old STT resumes and receives the buffered audio. */
   cancelSttHold(): Promise<void>
   /** Re-transcribe the last utterance PCM on the current STT provider (after `update_stt`). */

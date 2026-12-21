@@ -89,6 +89,7 @@ export type {
   ReplayConfig,
   SttHoldMode,
   SttHoldOutcome,
+  SttHoldRelease,
   SttConfig,
   SttVendor,
   TtsConfig,

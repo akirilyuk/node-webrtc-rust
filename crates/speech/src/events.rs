@@ -121,7 +121,7 @@ pub struct SpeechEvent {
     pub endpoint: Option<String>,
     /// `stt_hold_started`: `buffer_replay` | `first_utterance`.
     pub hold_mode: Option<String>,
-    /// `stt_hold_ended`: `released_replay` | `released_drop` | `cancelled`.
+    /// `stt_hold_ended`: `released_replay` | `released_drop` | `released_empty` | `cancelled` | `failed`.
     pub hold_outcome: Option<String>,
     /// Held PCM duration (ms) on `stt_hold_*`.
     pub buffered_ms: Option<u32>,

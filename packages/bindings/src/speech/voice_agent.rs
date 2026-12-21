@@ -21,8 +21,8 @@ use crate::speech::events::{speech_event_to_js, wire_speech_callback};
 use crate::speech::registry::default_vendor_registry;
 use crate::speech::types::{
     speech_err, JsBeginSttHoldOptions, JsReleaseSttHoldOptions, JsSpeakerGateUpdate, JsSpeechEvent,
-    JsSttConfig, JsSttHoldMode, JsTtsConfig, JsUpdateTtsOptions, JsVoiceAgentConfig,
-    JsVoiceSessionContext,
+    JsSttConfig, JsSttHoldMode, JsSttHoldRelease, JsTtsConfig, JsUpdateTtsOptions,
+    JsVoiceAgentConfig, JsVoiceSessionContext,
 };
 
 /// `VOICE_DEBUG=1|true|yes`, read once per process.
@@ -496,15 +496,25 @@ impl JsVoiceAgent {
     }
 
     /// End the hold after `update_stt`; `replay` decodes held audio through the new STT.
+    /// Resolves with how the hold ended (`released_empty` when nothing was replayed).
     #[napi]
-    pub async fn release_stt_hold(&self, options: JsReleaseSttHoldOptions) -> Result<()> {
+    pub async fn release_stt_hold(
+        &self,
+        options: JsReleaseSttHoldOptions,
+    ) -> Result<JsSttHoldRelease> {
         use node_webrtc_rust_speech::stt_hold::ReleaseSttHoldOptions;
-        self.inner
+        let released = self
+            .inner
             .release_stt_hold(ReleaseSttHoldOptions {
                 replay: options.replay,
             })
             .await
-            .map_err(speech_err)
+            .map_err(speech_err)?;
+        Ok(JsSttHoldRelease {
+            hold_outcome: released.outcome.to_string(),
+            buffered_ms: released.buffered_ms,
+            dropped_ms: released.dropped_ms,
+        })
     }
 
     /// Abort the hold: the old STT resumes and receives the buffered audio.

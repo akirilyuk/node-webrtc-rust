@@ -27,6 +27,7 @@ import type {
   ReleaseSttHoldOptions,
   SttHoldMode,
   SttHoldOutcome,
+  SttHoldRelease,
   EventDeliveryMode,
   SpeechEvent,
   SpeechEventListener,
@@ -727,9 +728,20 @@ export class VoiceAgent {
    * new STT to be ready (its stream open) before replaying. If the wait times out it replays
    * anyway; a final that arrives after the release returned still carries `replay: true`
    * (for up to 15 s).
+   *
+   * Resolves with how the hold ended. `holdOutcome: 'released_empty'` means `replay: true` fed
+   * nothing and no utterance was open, so no replay final will follow (a hold begun after an
+   * utterance closed takes over that utterance's audio, so this means there was no audio to
+   * replay). Read it from the result, not from the `stt_hold_ended` event, which reaches the
+   * host on a separate path.
    */
-  async releaseSttHold(options: ReleaseSttHoldOptions): Promise<void> {
-    await this.native.releaseSttHold({ replay: options.replay })
+  async releaseSttHold(options: ReleaseSttHoldOptions): Promise<SttHoldRelease> {
+    const released = await this.native.releaseSttHold({ replay: options.replay })
+    return {
+      holdOutcome: released.holdOutcome as SttHoldOutcome,
+      bufferedMs: released.bufferedMs,
+      droppedMs: released.droppedMs,
+    }
   }
 
   /**

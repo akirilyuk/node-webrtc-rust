@@ -41,12 +41,17 @@ export class SignalingClient extends EventEmitter {
   private readonly url: string
   private readonly participantKind: SignalingClientOptions['participantKind']
   private readonly resume: boolean
+  private readonly headers: Record<string, string> | undefined
 
   constructor(options: SignalingClientOptions) {
     super()
     this.url = options.url
     this.participantKind = options.participantKind
     this.resume = options.resume === true
+    this.headers =
+      options.headers && Object.keys(options.headers).length > 0
+        ? { ...options.headers }
+        : undefined
     this.room = options.room
     this.peerId = options.peerId ?? randomPeerId()
   }
@@ -117,7 +122,9 @@ export class SignalingClient extends EventEmitter {
     }
 
     return new Promise((resolve, reject) => {
-      const ws = new WebSocket(this.url)
+      const ws = this.headers
+        ? new WebSocket(this.url, { headers: this.headers })
+        : new WebSocket(this.url)
       this.ws = ws
       this.attachWebSocketHandlers(ws, {
         onResolved: resolve,

@@ -65,6 +65,8 @@ export function sessionMixGroupId(prefix: string, sessionId: string): string {
 export interface SessionPodOptions {
   /** WebSocket URL the pod uses to join rooms as the server-side peer. */
   signalingUrl: string
+  /** Extra headers on every session's signaling upgrade, including its reconnects. */
+  signalingHeaders?: Record<string, string>
   /**
    * ICE servers for every session, or a resolver called once per session when its slot is
    * prepared. A resolver that throws or rejects fails only that session's preparation with
@@ -415,6 +417,7 @@ export class SessionPod {
       url: this.options.signalingUrl,
       room: sessionId,
       peerId: serverPeerId,
+      ...(this.options.signalingHeaders ? { headers: this.options.signalingHeaders } : {}),
     })
     // Resolve before any await another session could interleave with; keep the result local.
     const iceServers = await this.resolveIceServers(sessionId)

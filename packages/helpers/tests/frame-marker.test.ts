@@ -475,6 +475,14 @@ describe('frame-marker helper', () => {
       ])
     })
 
+    it('stand-in cap at the tee: a merge pair lends no smear stand-in', () => {
+      const near: DetectedIndex[] = [...all().slice(0, 7), 8, 9, 'ambiguous', ...all().slice(11)]
+      const tee = { capStandIns: true, onsetInsertedFrames: 0, codecSmear: false }
+      expect(
+        attributeMissing(near, 20, 100, [pair('compressed', 107, 108)], tee).lost.length,
+      ).toBeGreaterThan(0)
+    })
+
     it("stand-in cap: one pair's smear is used once", () => {
       // 9 and 10 both ambiguous next to pair 107/108: one smear stand-in, one index left.
       const two: DetectedIndex[] = [

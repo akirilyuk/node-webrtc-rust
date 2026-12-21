@@ -350,7 +350,13 @@ export interface Attribution {
  * - Opus smear: each merge pair of two seqs lends one stand-in, used once, to one missing index
  *   within {@link SMEAR_DISTANCE} seqs of either side, in any gap (the smear can cross a heard
  *   marker).
- * Measured on 396 clean and stalled bursts (plan 2026-12-21, chunk 5c). Whatever is left is lost.
+ *   `opts.codecSmear: false` turns this off: the tee is before the encoder, so no codec smears a
+ *   frame there and the allowance would only hide mixer losses.
+ * Injected losses (the injector over c5f/batch4, each tenth and fifth heard frame removed next to
+ * an unknown frame): at the tee (`codecSmear: false`) every loss is caught (next to a stand-in:
+ * clean 70/70 and 36/36, stalled 881/881 and 399/399) with 0 unchanged recordings flagged. At the
+ * sequence (smear on) next-to-stand-in losses are caught 365/382 and 346/350 (clean), 969/984
+ * (stalled, loss5); the rest hides in the smear allowance (follow-up). Whatever is left is lost.
  */
 /**
  * Frames inserted after the mixer at a burst start (an ambiguous frame before marker 0, never
@@ -369,7 +375,7 @@ export function attributeMissing(
   sent: number,
   base: number,
   log: readonly AccountingEntryLike[],
-  opts: { capStandIns?: boolean; onsetInsertedFrames?: number } = {},
+  opts: { capStandIns?: boolean; onsetInsertedFrames?: number; codecSmear?: boolean } = {},
 ): Attribution {
   const heardSet = new Set<number>()
   for (const d of detected) if (typeof d === 'number' && d < sent) heardSet.add(d)
@@ -484,15 +490,16 @@ export function attributeMissing(
     if (j.needed > j.own && avail(j.g) > j.own)
       for (const i of j.unexplained) smearIdx.push({ k, i })
   }
-  const smeared = opts.capStandIns
-    ? matchSlots(
-        smearIdx.map(({ i }) =>
-          smearPairs.flatMap(([a, b], p) =>
-            Math.abs(i - a) <= SMEAR_DISTANCE || Math.abs(i - b) <= SMEAR_DISTANCE ? [p] : [],
+  const smeared =
+    opts.capStandIns && opts.codecSmear !== false
+      ? matchSlots(
+          smearIdx.map(({ i }) =>
+            smearPairs.flatMap(([a, b], p) =>
+              Math.abs(i - a) <= SMEAR_DISTANCE || Math.abs(i - b) <= SMEAR_DISTANCE ? [p] : [],
+            ),
           ),
-        ),
-      )
-    : []
+        )
+      : []
   for (const [k, j] of judged.entries()) {
     const lent = smearIdx.filter((x, n) => x.k === k && smeared[n]).length
     const usable = Math.min(avail(j.g), j.own + lent)

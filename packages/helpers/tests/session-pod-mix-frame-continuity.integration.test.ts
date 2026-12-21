@@ -624,6 +624,7 @@ function accountBurst(
   totals: MixStats | null,
   log: AccountingEntryLike[] | null,
   onsetInsertedFrames?: number,
+  codecSmear?: boolean,
 ): BurstAccounting {
   const entries = log ?? []
   return {
@@ -634,6 +635,7 @@ function accountBurst(
     attribution: attributeMissing(detected, MARKED_FRAMES, base.pushed, entries, {
       capStandIns: true,
       onsetInsertedFrames,
+      codecSmear,
     }),
   }
 }
@@ -921,7 +923,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       const result = analyseSequence(recorder.detected, counted)
       const mix = {
         seq: analyseSequence(tee.detected, counted),
-        burst: accountBurst(tee.detected, base!, totals, accountingLog(), 0),
+        burst: accountBurst(tee.detected, base!, totals, accountingLog(), 0, false),
       }
       // Machine-readable lines for aggregating repeated runs (and the evidence injector).
       if (process.env.MIX_FC_DUMP) {
@@ -1086,7 +1088,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           const teeSlice = tee.detected.slice(teeFrom)
           const mix = {
             seq: analyseSequence(teeSlice, counted),
-            burst: accountBurst(teeSlice, base!, totals, accountingLog(), 0),
+            burst: accountBurst(teeSlice, base!, totals, accountingLog(), 0, false),
           }
           console.log(
             `MIXSTATS ${JSON.stringify({ pattern: `${caseKey}-burst${burst}`, ...seq, firstFrameMs, attribution: accounting.attribution, totals, resume: burst > 0 ? resume : undefined })}`,

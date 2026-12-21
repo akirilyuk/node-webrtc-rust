@@ -912,6 +912,7 @@ impl RealtimeVoiceAgent {
         *lk(&inner.provider) = Some(provider.clone());
         if inner.stopped.load(Ordering::SeqCst) {
             // `stop` ran while `open` was in flight and found nothing to close.
+            inner.sender.shutdown();
             if tokio::time::timeout(CLOSE_BOUND, provider.close())
                 .await
                 .is_err()
@@ -932,6 +933,7 @@ impl RealtimeVoiceAgent {
             let inner = inner.clone();
             move |e: &SpeechError| {
                 if !inner.closed.load(Ordering::SeqCst)
+                    && !inner.stopped.load(Ordering::SeqCst)
                     && !inner.push_error_reported.swap(true, Ordering::SeqCst)
                 {
                     inner.emit_error("push_audio_failed", &e.to_string(), false);
@@ -954,6 +956,7 @@ impl RealtimeVoiceAgent {
             let mut tasks = lk(&inner.tasks);
             if inner.stopped.load(Ordering::SeqCst) {
                 drop(tasks);
+                inner.sender.shutdown();
                 for t in &spawned {
                     t.abort();
                 }
@@ -1056,6 +1059,7 @@ impl RealtimeVoiceAgent {
         if !inner.started.load(Ordering::SeqCst) || inner.stopped.swap(true, Ordering::SeqCst) {
             return Ok(());
         }
+        inner.sender.shutdown();
         let provider = lk(&inner.provider).clone();
         if let Some(p) = provider {
             match tokio::time::timeout(CLOSE_BOUND, p.close()).await {

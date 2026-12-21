@@ -828,3 +828,27 @@ async fn p_push_failures_emit_one_error() {
         .collect();
     assert_eq!(errors.len(), 1, "{errors:?}");
 }
+
+#[tokio::test(start_paused = true)]
+async fn q_stop_emits_no_push_error() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    for _ in 0..20 {
+        h.agent
+            .process_inbound_pcm(stereo_20ms(), 20)
+            .await
+            .unwrap();
+    }
+    h.mock.set_fail_push(true);
+    h.mock.set_hang_close(true);
+    h.agent.stop().await.unwrap();
+    sleep(Duration::from_millis(50)).await;
+    let events = drain(&mut h.rx);
+    use node_webrtc_rust_speech::realtime_events::RealtimeEventKind as K;
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.kind == K::Error && e.code.as_deref() == Some("push_audio_failed")),
+        "{events:?}"
+    );
+    assert_eq!(events.iter().filter(|e| e.kind == K::Closed).count(), 1);
+}

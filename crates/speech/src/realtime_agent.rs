@@ -519,9 +519,9 @@ impl Inner {
                     let cur_played = std::mem::take(&mut ps.item_played);
                     let now = self.now_ms();
                     let mut log = lk(&self.log);
-                    // The output already got its natural-end done and nothing is open: the
+                    // The output already got its natural-end done and no item is playing: the
                     // vendor expects exactly one done report per output.
-                    skip_report = log.open_agent_id().is_none() && ps.done_reported;
+                    skip_report = ps.done_reported && cur.is_none();
                     items = log.agent_interrupt_all(cur.as_deref(), cur_played, now);
                     ps.done_reported = true;
                 }

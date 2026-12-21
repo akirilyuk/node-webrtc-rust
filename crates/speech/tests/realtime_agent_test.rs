@@ -727,6 +727,24 @@ async fn v_interrupt_after_natural_end_sends_no_extra_done() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn v_interrupt_after_stall_drain_without_response_end_sends_one_done() {
+    let h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio_idx(240, 24_000, 0));
+    // No ResponseEnd: playback drains (natural end done:true), then the vendor interrupts.
+    sleep(Duration::from_secs(1)).await;
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(0),
+    });
+    sleep(Duration::from_millis(50)).await;
+    let reports = h.mock.reports();
+    let done: Vec<_> = reports
+        .iter()
+        .filter(|r| r.done && r.output_index == 0)
+        .collect();
+    assert_eq!(done.len(), 1, "{reports:?}");
+}
+
+#[tokio::test(start_paused = true)]
 async fn v_handler_sourced_submit_is_reported_as_handler() {
     let mut h = harness(MockS2s::new(24_000), |_| {}).await;
     h.mock.send(tool_call("c1"));

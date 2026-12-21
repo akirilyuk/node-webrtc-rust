@@ -173,14 +173,48 @@ async fn end_of_turn_without_finalize_waits_for_the_agent() {
     assert!(seen
         .iter()
         .all(|o| !matches!(o, SttOutput::Transcript(SttTranscript::Final(_)))));
+    assert!(
+        stt.poll_output().await.unwrap().is_none(),
+        "EndOfTurn without a finalize must not emit more than the partial"
+    );
     stt.request_finalize().await.unwrap();
     assert_eq!(read_text(&mut ws).await, r#"{"type":"ForceEndTurn"}"#);
     send(&mut ws, json!({"type": "Warning", "code": "NO_OPEN_TURN"})).await;
     let after = collect(stt.as_mut(), has_done).await;
-    assert!(after.iter().any(|o| matches!(
-        o,
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert!(matches!(
+        &after[0],
         SttOutput::Transcript(SttTranscript::Final(t)) if t == "hello there"
-    )));
+    ));
+    assert!(matches!(&after[1], SttOutput::FinalizeDone));
+    stt.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn error_is_fatal_and_closes_pending_finalize() {
+    let (mut stt, mut ws, _) = start("flux-general-en-v1.5", None).await;
+    stt.request_finalize().await.unwrap();
+    assert_eq!(read_text(&mut ws).await, r#"{"type":"ForceEndTurn"}"#);
+    send(
+        &mut ws,
+        json!({"type": "Error", "code": "X", "description": "d"}),
+    )
+    .await;
+    let first = within(async {
+        loop {
+            match stt.poll_output().await {
+                Ok(None) => tokio::time::sleep(Duration::from_millis(5)).await,
+                other => return other,
+            }
+        }
+    })
+    .await;
+    assert!(first.is_err(), "expected Err first, got {first:?}");
+    assert!(matches!(
+        stt.poll_output().await,
+        Ok(Some(SttOutput::FinalizeDone))
+    ));
+    assert!(!stt.stream_alive());
     stt.stop().await.unwrap();
 }
 

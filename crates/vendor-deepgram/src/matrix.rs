@@ -319,6 +319,11 @@ mod tests {
         let zh = flux_websocket_url_at(None, "flux-general-multi", Some("zh-CN")).unwrap();
         assert!(zh.ends_with("&language_hint=zh-CN"));
         assert!(flux_websocket_url_at(None, "nova-3", None).is_err());
+        assert!(
+            flux_websocket_url_at(None, "flux-general-multi-v1.5", Some("a b&c"))
+                .unwrap()
+                .ends_with("&language_hint=a%20b%26c")
+        );
     }
 
     #[test]

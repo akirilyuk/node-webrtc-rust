@@ -30,6 +30,10 @@ node-webrtc-rust-vendor-azure = { path = "../../crates/vendor-azure", features =
 node-webrtc-rust-vendor-cartesia = { path = "../../crates/vendor-cartesia", features = ["live"] }
 node-webrtc-rust-vendor-fishaudio = { path = "../../crates/vendor-fishaudio", features = ["live"] }
 node-webrtc-rust-vendor-mistral = { path = "../../crates/vendor-mistral", features = ["live"] }
+node-webrtc-rust-vendor-inworld = { path = "../../crates/vendor-inworld", features = ["live"] }
+node-webrtc-rust-vendor-soniox = { path = "../../crates/vendor-soniox", features = ["live"] }
+node-webrtc-rust-vendor-speechify = { path = "../../crates/vendor-speechify", features = ["live"] }
+node-webrtc-rust-vendor-gradium = { path = "../../crates/vendor-gradium", features = ["live"] }
 node-webrtc-rust-vendor-deepgram = { path = "../../crates/vendor-deepgram", features = ["live"] }
 node-webrtc-rust-vendor-elevenlabs = { path = "../../crates/vendor-elevenlabs", features = ["live"] }
 node-webrtc-rust-vendor-google = { path = "../../crates/vendor-google", features = ["live"] }

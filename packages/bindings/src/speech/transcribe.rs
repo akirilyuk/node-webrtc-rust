@@ -371,7 +371,7 @@ pub(crate) async fn transcribe(
 /// `vendor_rate_limited`, `vendor_key_invalid`, `vendor_timeout`, `vendor_error`,
 /// `unsupported_vendor`. Supported vendors: `local-sherpa`, `openai` (file transcription models),
 /// `groq`, `azure` (clips up to 60 s), `mock`. Vendors reached only through a realtime streaming
-/// socket (`deepgram`, `elevenlabs`, `fishaudio`, `mistral`, `google`, `assemblyai`, `aws`, and
+/// socket (`deepgram`, `elevenlabs`, `fishaudio`, `mistral`, `inworld`, `soniox`, `speechify`, `google`, `assemblyai`, `aws`, and
 /// OpenAI realtime models) are `unsupported_vendor`. The clip is at most 10 minutes;
 /// `options.timeoutMs` bounds the whole call (default 60000). Messages never contain the api key.
 #[napi]

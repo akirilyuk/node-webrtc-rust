@@ -14,6 +14,10 @@ export type LiveVendorId =
   | 'fishaudio-stt'
   | 'mistral'
   | 'mistral-stt'
+  | 'inworld'
+  | 'soniox'
+  | 'speechify'
+  | 'gradium'
   | 'assemblyai'
   | 'google'
   | 'groq'
@@ -75,6 +79,30 @@ export const LIVE_VENDOR_METAS: LiveVendorPresetMeta[] = [
     requiredEnv: ['MISTRAL_API_KEY'],
     sttProvider: 'mistral',
     ttsProvider: 'mistral',
+  },
+  {
+    id: 'inworld',
+    requiredEnv: ['INWORLD_API_KEY', 'OPENAI_API_KEY'],
+    sttProvider: 'inworld',
+    ttsProvider: 'openai',
+  },
+  {
+    id: 'soniox',
+    requiredEnv: ['SONIOX_API_KEY', 'OPENAI_API_KEY'],
+    sttProvider: 'soniox',
+    ttsProvider: 'openai',
+  },
+  {
+    id: 'speechify',
+    requiredEnv: ['SPEECHIFY_API_KEY', 'OPENAI_API_KEY'],
+    sttProvider: 'speechify',
+    ttsProvider: 'openai',
+  },
+  {
+    id: 'gradium',
+    requiredEnv: ['GRADIUM_API_KEY', 'OPENAI_API_KEY'],
+    sttProvider: 'openai',
+    ttsProvider: 'gradium',
   },
   {
     id: 'assemblyai',
@@ -171,6 +199,26 @@ export function voiceConfigForVendor(id: LiveVendorId) {
         // Mistral bills realtime STT per streamed minute: gate STT on VAD. It emits partials,
         // so barge-in keeps its default (it waits for a partial).
         vad: VOICE_AGENT_VAD_PRESET,
+      }
+    case 'inworld':
+      return {
+        stt: { provider: 'inworld' as const, language: 'en' },
+        tts: { provider: 'openai' as const, model: 'tts-1', voice: 'alloy' },
+      }
+    case 'soniox':
+      return {
+        stt: { provider: 'soniox' as const, language: 'en' },
+        tts: { provider: 'openai' as const, model: 'tts-1', voice: 'alloy' },
+      }
+    case 'speechify':
+      return {
+        stt: { provider: 'speechify' as const, language: 'en' },
+        tts: { provider: 'openai' as const, model: 'tts-1', voice: 'alloy' },
+      }
+    case 'gradium':
+      return {
+        stt: { provider: 'openai' as const, model: 'whisper-1', language: 'en' },
+        tts: { provider: 'gradium' as const, voice: 'demo' },
       }
     case 'assemblyai':
       return {

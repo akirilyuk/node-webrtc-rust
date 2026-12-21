@@ -16,6 +16,10 @@
     "start:live:fishaudio-stt": "tsx src/live-vendor.ts fishaudio-stt",
     "start:live:mistral": "tsx src/live-vendor.ts mistral",
     "start:live:mistral-stt": "tsx src/live-vendor.ts mistral-stt",
+    "start:live:inworld": "tsx src/live-vendor.ts inworld",
+    "start:live:soniox": "tsx src/live-vendor.ts soniox",
+    "start:live:speechify": "tsx src/live-vendor.ts speechify",
+    "start:live:gradium": "tsx src/live-vendor.ts gradium",
     "start:live:assemblyai": "tsx src/live-vendor.ts assemblyai",
     "start:live:google": "tsx src/live-vendor.ts google",
     "typecheck": "tsc --noEmit"

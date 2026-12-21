@@ -31,6 +31,15 @@ Mistral (also runs the endpoint probe; `MISTRAL_BASE_URL` picks the endpoint):
 MISTRAL_API_KEY=... cargo test -p node-webrtc-rust-vendor-mistral --features live --test live_test --test live_endpoints -- --nocapture --test-threads=1
 ```
 
+The four December 2026 vendors read `INWORLD_API_KEY`, `SONIOX_API_KEY`, `SPEECHIFY_API_KEY` and `GRADIUM_API_KEY`:
+
+```bash
+INWORLD_API_KEY=... cargo test -p node-webrtc-rust-vendor-inworld --features live --test live_test -- --nocapture --test-threads=1
+SONIOX_API_KEY=... cargo test -p node-webrtc-rust-vendor-soniox --features live --test live_test -- --nocapture --test-threads=1
+SPEECHIFY_API_KEY=... cargo test -p node-webrtc-rust-vendor-speechify --features live --test live_test -- --nocapture --test-threads=1
+GRADIUM_API_KEY=... cargo test -p node-webrtc-rust-vendor-gradium --features live --test live_test -- --nocapture --test-threads=1
+```
+
 Without the key the tests print `<id> live test skipped: <VARS> unset` and pass. With
 `<ID>_LIVE_REQUIRED=1` (CI sets it) they panic instead, so a skipped run can never show green.
 Use `--test-threads=1`: vendors cap concurrent requests and the tests print timing lines

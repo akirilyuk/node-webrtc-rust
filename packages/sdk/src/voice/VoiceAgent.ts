@@ -150,6 +150,12 @@ export function sttVendorToJs(vendor: SttConfig['provider']): JsSttVendor {
       return JsSttVendor.Fishaudio
     case 'mistral':
       return JsSttVendor.Mistral
+    case 'inworld':
+      return JsSttVendor.Inworld
+    case 'soniox':
+      return JsSttVendor.Soniox
+    case 'speechify':
+      return JsSttVendor.Speechify
     case 'google':
       return JsSttVendor.Google
     case 'assemblyai':
@@ -186,6 +192,8 @@ export function ttsVendorToJs(vendor: TtsConfig['provider']): JsTtsVendor {
       return JsTtsVendor.Fishaudio
     case 'mistral':
       return JsTtsVendor.Mistral
+    case 'gradium':
+      return JsTtsVendor.Gradium
     case 'groq':
       return JsTtsVendor.Groq
     case 'azure':
@@ -208,6 +216,9 @@ export const STT_VENDOR_VALUES = [
   'elevenlabs',
   'fishaudio',
   'mistral',
+  'inworld',
+  'soniox',
+  'speechify',
   'google',
   'assemblyai',
   'groq',
@@ -227,6 +238,7 @@ export const TTS_VENDOR_VALUES = [
   'cartesia',
   'fishaudio',
   'mistral',
+  'gradium',
   'groq',
   'azure',
   'aws',

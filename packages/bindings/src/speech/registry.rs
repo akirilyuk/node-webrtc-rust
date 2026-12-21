@@ -14,11 +14,15 @@ use node_webrtc_rust_vendor_deepgram::DeepgramFactory;
 use node_webrtc_rust_vendor_elevenlabs::ElevenLabsFactory;
 use node_webrtc_rust_vendor_fishaudio::FishAudioFactory;
 use node_webrtc_rust_vendor_google::GoogleFactory;
+use node_webrtc_rust_vendor_gradium::GradiumFactory;
 use node_webrtc_rust_vendor_groq::GroqFactory;
+use node_webrtc_rust_vendor_inworld::InworldFactory;
 use node_webrtc_rust_vendor_mistral::MistralFactory;
 use node_webrtc_rust_vendor_mock::MockFactory;
 use node_webrtc_rust_vendor_openai::OpenAiFactory;
 use node_webrtc_rust_vendor_sherpa_onnx::SherpaFactory;
+use node_webrtc_rust_vendor_soniox::SonioxFactory;
+use node_webrtc_rust_vendor_speechify::SpeechifyFactory;
 
 fn arc_factory<F: VendorFactory + 'static>(factory: F) -> Arc<dyn VendorFactory> {
     Arc::new(factory)
@@ -46,6 +50,11 @@ pub fn default_vendor_registry() -> Arc<VendorRegistry> {
 
     registry.register_stt(SttVendor::Mistral, arc_factory(MistralFactory));
     registry.register_tts(TtsVendor::Mistral, arc_factory(MistralFactory));
+
+    registry.register_stt(SttVendor::Inworld, arc_factory(InworldFactory));
+    registry.register_stt(SttVendor::Soniox, arc_factory(SonioxFactory));
+    registry.register_stt(SttVendor::Speechify, arc_factory(SpeechifyFactory));
+    registry.register_tts(TtsVendor::Gradium, arc_factory(GradiumFactory));
 
     registry.register_stt(SttVendor::Assemblyai, arc_factory(AssemblyAiFactory));
 

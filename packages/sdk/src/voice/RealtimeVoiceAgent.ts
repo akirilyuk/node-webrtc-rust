@@ -184,7 +184,6 @@ export class RealtimeVoiceAgent {
   private readonly tools = new Map<string, RealtimeTool>()
   private readonly listeners = new Map<RealtimeEventType, Set<(event: never) => void>>()
   private pullLoop?: Promise<void>
-  private running = false
   /** Set once {@link events} is called; events before that are not queued. */
   private iterating = false
   private readonly queue: RealtimeEvent[] = []
@@ -218,7 +217,6 @@ export class RealtimeVoiceAgent {
   async start(options: RealtimeStartOptions): Promise<void> {
     debugFn(MODULE, 'start')
     await this.native.start()
-    this.running = true
     this.ended = false
     this.native.startNativeInbound(
       options.inboundTrack.native,
@@ -277,7 +275,7 @@ export class RealtimeVoiceAgent {
     isError?: boolean,
   ): Promise<void> {
     const text = typeof output === 'string' ? output : JSON.stringify(output)
-    await this.native.submitToolResult(callId, text, isError)
+    await this.native.submitToolResult(callId, text, isError, 'host')
   }
 
   /**
@@ -291,7 +289,6 @@ export class RealtimeVoiceAgent {
   /** Closes the provider session and stops reading audio. */
   async stop(): Promise<void> {
     debugFn(MODULE, 'stop')
-    this.running = false
     try {
       await this.native.stop()
     } finally {
@@ -361,7 +358,7 @@ export class RealtimeVoiceAgent {
         isError = true
       }
       try {
-        await this.native.submitToolResult(event.callId, output, isError)
+        await this.native.submitToolResult(event.callId, output, isError, 'handler')
       } catch (error: unknown) {
         voiceDebugLog(
           MODULE,

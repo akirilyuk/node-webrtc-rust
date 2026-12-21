@@ -488,7 +488,7 @@ Tools are JavaScript functions that you declare in `tools`. Two ways to answer a
 - With a `handler`: the SDK parses `arguments` as JSON, awaits `handler(args, { callId })` and sends the result. A string is sent as it is, anything else as JSON. A throw, or arguments that are not valid JSON, becomes an error result (`isError: true`) with the message. Calls may overlap; a slow handler does not block events.
 - Without a `handler`: listen for `tool_call` and call `submitToolResult(callId, output, isError?)` when you have the answer.
 
-`tool_call` listeners run first, so you can log the call before the handler runs. `tool_result` confirms every answer. A call that nobody answers within `toolTimeoutMs` (default 60 s) gets an error result from the agent, so the vendor never waits forever. Meta and OpenAI Live run tools through delegation: set `delegateModel` or accept the catalog default.
+`tool_call` listeners run first, so you can log the call before the handler runs. `tool_result` confirms every answer; its `source` is `handler` when your tool `handler` answered, `host` when you called `submitToolResult`, and `timeout` when the agent answered with an error after `toolTimeoutMs`. A call that nobody answers within `toolTimeoutMs` (default 60 s) gets an error result from the agent, so the vendor never waits forever. Meta and OpenAI Live run tools through delegation: set `delegateModel` or accept the catalog default.
 
 ### Conversation history
 

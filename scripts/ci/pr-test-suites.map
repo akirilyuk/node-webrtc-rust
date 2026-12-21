@@ -61,6 +61,7 @@ examples/browser-cosine-chat/* node
 examples/conference-room-manual-signaling/* node
 examples/conference-room/* node
 examples/peer-connection/* node
+examples/realtime-voice-agent/* node
 examples/voice-agent-browser/* node
 examples/voice-agent-echo-pod/* node
 examples/voice-agent-local-sherpa-multi-client/* node

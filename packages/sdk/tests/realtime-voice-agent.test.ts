@@ -4,7 +4,7 @@ import type { JsConversationItem, JsRealtimeEvent } from '@node-webrtc-rust/bind
 import type { RemoteAudioTrack } from '../src'
 import { RealtimeVoiceAgent } from '../src/voice'
 import type { RealtimeEvent, RealtimeTool } from '../src/voice'
-import { toJsRealtimeConfig } from '../src/voice/RealtimeVoiceAgent'
+import { toJsRealtimeConfig, toRealtimeEvent } from '../src/voice/RealtimeVoiceAgent'
 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
@@ -129,6 +129,7 @@ describe('RealtimeVoiceAgent', () => {
       'c1',
       JSON.stringify({ args: { tz: 'UTC' }, callId: 'c1' }),
       false,
+      'handler',
     )
   })
 
@@ -136,7 +137,7 @@ describe('RealtimeVoiceAgent', () => {
     const agent = makeAgent({ handler: () => '12:00' })
     const { submit } = fakeNative(agent, [toolCall(), closed])
     await runToEnd(agent, [])
-    await vi.waitFor(() => expect(submit).toHaveBeenCalledWith('c1', '12:00', false))
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledWith('c1', '12:00', false, 'handler'))
   })
 
   test('a throwing handler submits an error result with the message', async () => {
@@ -147,7 +148,9 @@ describe('RealtimeVoiceAgent', () => {
     })
     const { submit } = fakeNative(agent, [toolCall(), closed])
     await runToEnd(agent, [])
-    await vi.waitFor(() => expect(submit).toHaveBeenCalledWith('c1', 'clock broke', true))
+    await vi.waitFor(() =>
+      expect(submit).toHaveBeenCalledWith('c1', 'clock broke', true, 'handler'),
+    )
   })
 
   test('invalid arguments JSON submits an error result and does not call the handler', async () => {
@@ -189,8 +192,8 @@ describe('RealtimeVoiceAgent', () => {
     const { submit } = fakeNative(agent, [])
     await agent.submitToolResult('c1', { time: '12:00' })
     await agent.submitToolResult('c2', 'plain', true)
-    expect(submit).toHaveBeenNthCalledWith(1, 'c1', '{"time":"12:00"}', undefined)
-    expect(submit).toHaveBeenNthCalledWith(2, 'c2', 'plain', true)
+    expect(submit).toHaveBeenNthCalledWith(1, 'c1', '{"time":"12:00"}', undefined, 'host')
+    expect(submit).toHaveBeenNthCalledWith(2, 'c2', 'plain', true, 'host')
   })
 
   test('getConversation passes the native snapshot through', () => {
@@ -270,5 +273,37 @@ describe('RealtimeVoiceAgent', () => {
       return out
     })()
     expect(rest).toEqual([])
+  })
+
+  test('every native event kind maps to an SDK event of the same type', () => {
+    const kinds = [
+      'session_started',
+      'user_transcript_partial',
+      'user_transcript_final',
+      'agent_transcript_partial',
+      'agent_transcript_final',
+      'tool_call',
+      'tool_result',
+      'tool_call_cancelled',
+      'interrupted',
+      'agent_speaking_start',
+      'agent_speaking_end',
+      'response_end',
+      'conversation_item',
+      'vendor_event',
+      'usage',
+      'error',
+      'closed',
+    ]
+    expect(kinds).toHaveLength(17)
+    for (const type of kinds) {
+      const item: JsConversationItem = { kind: 'user', id: 'u', text: 't', startedAtMs: 0 }
+      const mapped = toRealtimeEvent({
+        type,
+        item: type === 'conversation_item' ? item : undefined,
+      })
+      expect(mapped?.type).toBe(type)
+    }
+    expect(toRealtimeEvent({ type: 'bogus' })).toBeNull()
   })
 })

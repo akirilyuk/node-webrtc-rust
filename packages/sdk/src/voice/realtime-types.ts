@@ -123,7 +123,7 @@ export interface ToolCallConversationItem {
   arguments: string
   output?: string
   isError?: boolean
-  /** `handler`, `host` or `timeout`. */
+  /** Who answered: `handler` (the tool's `handler`), `host` (`submitToolResult`) or `timeout` (agent, after `toolTimeoutMs`). */
   source?: string
   /** The vendor cancelled the call. */
   cancelled?: boolean
@@ -153,7 +153,10 @@ export type RealtimeEvent =
       callId: string
       output: string
       isError: boolean
-      /** `handler`, `host` or `timeout`. */
+      /**
+       * Who answered: `handler` (the tool's `handler`), `host` ({@link RealtimeVoiceAgent.submitToolResult})
+       * or `timeout` (the agent answered with an error after `toolTimeoutMs`).
+       */
       source: string
       durationMs?: number
     }

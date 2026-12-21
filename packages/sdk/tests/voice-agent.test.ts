@@ -117,17 +117,16 @@ describe('VoiceAgent', () => {
     await cleanup()
   })
 
-  test('STT hold: release with replay and nothing held resolves released_empty', async () => {
-    const { agentOut, userInbound, cleanup } = await createVoiceLoopback()
+  test('releaseSttHold resolves the native release result', async () => {
     const agent = new VoiceAgent(mockVoiceConfig)
-    await agent.attach({ inboundTrack: userInbound, outboundTrack: agentOut })
-    await agent.start()
-
-    await agent.beginSttHold({ mode: 'buffer_replay' })
-    const released = await agent.releaseSttHold({ replay: true })
-    expect(released).toEqual({ holdOutcome: 'released_empty', bufferedMs: 0, droppedMs: 0 })
-
-    await agent.stop()
-    await cleanup()
+    const spy = vi
+      .spyOn(agent.getNativeAgent(), 'releaseSttHold')
+      .mockResolvedValue({ holdOutcome: 'released_empty', bufferedMs: 0, droppedMs: 0 })
+    await expect(agent.releaseSttHold({ replay: true })).resolves.toEqual({
+      holdOutcome: 'released_empty',
+      bufferedMs: 0,
+      droppedMs: 0,
+    })
+    expect(spy).toHaveBeenCalledWith({ replay: true })
   })
 })

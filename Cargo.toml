@@ -19,6 +19,7 @@ members = [
     "crates/vendor-assemblyai",
     "crates/vendor-inworld",
     "crates/vendor-soniox",
+    "crates/vendor-speechify",
     "crates/vendor-groq",
     "crates/vendor-azure",
     "crates/vendor-aws",

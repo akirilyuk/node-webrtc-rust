@@ -18,6 +18,7 @@ crates/vendor-fishaudio/* rust,node
 crates/vendor-mistral/* rust,node
 crates/vendor-inworld/* rust,node
 crates/vendor-soniox/* rust,node
+crates/vendor-speechify/* rust,node
 crates/vendor-google/* rust,node
 crates/vendor-groq/* rust,node
 crates/vendor-live-support/* rust

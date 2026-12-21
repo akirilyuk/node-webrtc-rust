@@ -106,6 +106,7 @@ if suite_enabled rust; then
     cargo test --no-run -p node-webrtc-rust-vendor-mistral --features live --lib --test live_endpoints --test stt_mock_server_test --test tts_mock_server_test --test batch_stt_mock_server_test
     cargo test --no-run -p node-webrtc-rust-vendor-inworld --features live --lib --test mock_server_test
     cargo test --no-run -p node-webrtc-rust-vendor-soniox --features live --lib --test mock_server_test
+    cargo test --no-run -p node-webrtc-rust-vendor-speechify --features live --lib --test mock_server_test
     cargo test --no-run -p node-webrtc-rust-vendor-azure --features live --lib --test http_pool_test --test mock_server_test --test vendor_test
     cargo test --no-run -p node-webrtc-rust-vendor-groq --features live --lib --test http_pool_test --test mock_server_test --test vendor_test
     cargo test --no-run -p node-webrtc-rust-vendor-openai --features live --lib --test vendor_test --test http_pool_test --test mock_server_test --test stt_request_failure_test
@@ -155,6 +156,8 @@ if suite_enabled rust; then
     cargo test -p node-webrtc-rust-vendor-inworld --features live --lib --test mock_server_test -- --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-soniox" -- \
     cargo test -p node-webrtc-rust-vendor-soniox --features live --lib --test mock_server_test
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-speechify" -- \
+    cargo test -p node-webrtc-rust-vendor-speechify --features live --lib --test mock_server_test -- --test-threads=1
   # Cloud vendors with a pooled HTTP client (HTTP pool reuse, last_transport, timeout bounds) and
   # their mock-server tests (progressive TTS body, loud STT failures). Test
   # targets are listed instead of a bare `cargo test` so a live_test / live_bench target (they need

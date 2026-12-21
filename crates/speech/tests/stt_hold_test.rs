@@ -1379,7 +1379,23 @@ async fn release_without_swap_seed_left_out_later_audio_replaces_nothing() {
             .await
             .unwrap();
     }
-    sleep(Duration::from_millis(400)).await;
+    // The second close must happen while held, before the release: wait for its speaking end.
+    let mut seen = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        seen.extend(drain(&mut rx));
+        if seen.iter().any(|e| {
+            e.kind == SpeechEventKind::UserSpeakingEnd
+                && e.utterance_id.as_deref() != Some(utterance_id.as_str())
+        }) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "second utterance did not end while held: {seen:?}"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
     let releasing = {
         let agent = Arc::clone(&agent);
         tokio::spawn(async move {
@@ -1397,7 +1413,8 @@ async fn release_without_swap_seed_left_out_later_audio_replaces_nothing() {
     releasing.await.unwrap().unwrap();
     idle(&agent).await;
 
-    let events = drain(&mut rx);
+    seen.extend(drain(&mut rx));
+    let events = seen;
     let all = finals(&events);
     assert_eq!(all.len(), 2, "{events:?}");
     let original = all

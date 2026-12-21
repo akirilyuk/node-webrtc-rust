@@ -1449,9 +1449,10 @@ impl VoiceAgent {
         let (replaces, dropped_ms, replay_rx) = {
             let _step = self.utterance_step.lock().await;
             let mut replay_rx = None;
+            let mut seed_skip: Option<usize> = None;
             let (replaces, dropped_ms) = loop {
                 let mut inner = self.inner.lock().await;
-                let pcm = match inner.stt_hold.as_mut() {
+                let mut pcm = match inner.stt_hold.as_mut() {
                     Some(hold) => hold.take_pcm(),
                     None => {
                         return Err(SpeechError::Internal(
@@ -1459,6 +1460,12 @@ impl VoiceAgent {
                         ))
                     }
                 };
+                if seed_skip.is_none() {
+                    seed_skip = Some(Self::pending_original_seed_bytes(&inner));
+                }
+                if let Some(skip) = seed_skip.as_mut().filter(|s| **s > 0) {
+                    Self::drop_seed_prefix(&mut pcm, skip);
+                }
                 if pcm.is_empty() {
                     let hold = inner.stt_hold.take().expect("hold present");
                     let live_open =
@@ -1534,6 +1541,34 @@ impl VoiceAgent {
         Ok(())
     }
 
+    /// Bytes at the front of the held audio to leave out when the hold ends: the seed taken from a
+    /// closed utterance whose original finalize is still outstanding. The old STT still delivers
+    /// that original final (results are not ignored once the hold ends), so feeding the seed
+    /// again would give a second final. 0 when the original is terminal or gone (its final was
+    /// ignored while held) or the seed came from an open utterance.
+    fn pending_original_seed_bytes(inner: &AgentInner) -> usize {
+        let Some(hold) = inner.stt_hold.as_ref() else {
+            return 0;
+        };
+        let pending = hold.seeded_from_closed
+            && hold
+                .replaces_utterance_id
+                .as_ref()
+                .is_some_and(|id| inner.closing.iter().any(|r| &r.id == id && !r.terminal));
+        if pending {
+            hold.seed_bytes
+        } else {
+            0
+        }
+    }
+
+    /// Removes up to `*skip` bytes from the front of `pcm` and reduces `*skip` by that amount.
+    fn drop_seed_prefix(pcm: &mut Vec<u8>, skip: &mut usize) {
+        let n = (*skip).min(pcm.len());
+        pcm.drain(..n);
+        *skip -= n;
+    }
+
     /// Abort the hold: resume the old STT; buffered audio is fed to it in order (switch failed).
     /// Drops a still-queued STT config so the old STT stays in place.
     pub async fn cancel_stt_hold(&self) -> SpeechResult<()> {
@@ -1557,23 +1592,10 @@ impl VoiceAgent {
                     }
                 };
                 if seed_skip.is_none() {
-                    // A seed taken from a closed utterance whose original finalize is still
-                    // outstanding: the old STT can still deliver that final (results are no
-                    // longer ignored after the cancel), so re-feeding the seed would produce a
-                    // second final. Leave the seed out and keep only the audio held after it.
-                    let original_pending = inner.stt_hold.as_ref().is_some_and(|hold| {
-                        hold.seeded_from_closed
-                            && hold.replaces_utterance_id.as_ref().is_some_and(|id| {
-                                inner.closing.iter().any(|r| &r.id == id && !r.terminal)
-                            })
-                    });
-                    let seed_bytes = inner.stt_hold.as_ref().map_or(0, |h| h.seed_bytes);
-                    seed_skip = Some(if original_pending { seed_bytes } else { 0 });
+                    seed_skip = Some(Self::pending_original_seed_bytes(&inner));
                 }
                 if let Some(skip) = seed_skip.as_mut().filter(|s| **s > 0) {
-                    let n = (*skip).min(pcm.len());
-                    pcm.drain(..n);
-                    *skip -= n;
+                    Self::drop_seed_prefix(&mut pcm, skip);
                     seed_left_out = true;
                 }
                 if pcm.is_empty() {

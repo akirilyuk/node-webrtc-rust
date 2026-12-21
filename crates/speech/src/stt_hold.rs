@@ -115,7 +115,8 @@ pub struct SttHold {
     /// The seed is the audio of an utterance that had already closed (its vendor final was still
     /// pending) when the hold began, not of an open one.
     pub seeded_from_closed: bool,
-    /// Length in bytes of the seed taken at `begin` (0 without a seed).
+    /// Seed bytes still at the front of the buffer (0 without a seed; shrinks when the bound
+    /// drops the oldest audio).
     pub seed_bytes: usize,
     ever_had_audio: bool,
 }
@@ -160,6 +161,7 @@ impl SttHold {
             let excess = excess.min(self.pcm.len());
             self.pcm.drain(..excess);
             self.dropped_bytes += excess as u64;
+            self.seed_bytes = self.seed_bytes.saturating_sub(excess);
         }
     }
 
@@ -191,6 +193,20 @@ impl SttHold {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seed_bytes_shrinks_when_the_bound_drops_the_front() {
+        let mut hold = SttHold::new(SttHoldMode::BufferReplay, 10, Some(&[1_u8; 320]));
+        assert_eq!(hold.seed_bytes, 320);
+        hold.push(&[2_u8; 160]);
+        assert_eq!(hold.seed_bytes, 160);
+    }
+
+    #[test]
+    fn seed_longer_than_the_bound_is_trimmed() {
+        let hold = SttHold::new(SttHoldMode::BufferReplay, 10, Some(&[1_u8; 640]));
+        assert_eq!(hold.seed_bytes, 320);
+    }
 
     #[test]
     fn drops_oldest_and_counts() {

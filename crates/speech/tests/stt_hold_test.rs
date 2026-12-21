@@ -1136,6 +1136,13 @@ async fn hold_after_close_before_final_replays_closed_utterance() {
         Some(utterance_id.as_str())
     );
     assert_eq!(all[0].text.as_deref(), Some("final-b"), "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|e| e.kind == SpeechEventKind::UserSttNotFound
+                && e.utterance_id.as_deref() == Some(utterance_id.as_str())),
+        "no user_stt_not_found for the closed utterance: {events:?}"
+    );
     let fed = levels(&factory.pcm("b"));
     let spoken = fed.iter().filter(|l| near(**l, LEVEL_A)).count();
     assert!(spoken >= 20, "new STT receives the spoken frames: {fed:?}");
@@ -1160,7 +1167,6 @@ async fn hold_after_closed_final_seeds_nothing() {
             .await
             .unwrap();
     }
-    sleep(Duration::from_millis(300)).await;
     idle(&agent).await;
     let before = drain(&mut rx);
     assert_eq!(finals(&before).len(), 1, "{before:?}");
@@ -1203,7 +1209,8 @@ async fn cancel_after_close_before_final_finalizes_on_old_stt() {
         .ctl
         .deliver_final
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    sleep(Duration::from_millis(300)).await;
+    // The barrier returns once the old STT answered the original finalize (ignored while held).
+    idle(&agent).await;
     agent.cancel_stt_hold().await.unwrap();
     idle(&agent).await;
 
@@ -1252,7 +1259,6 @@ async fn cancel_with_original_final_still_pending_emits_one_final() {
         .ctl
         .deliver_final
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    sleep(Duration::from_millis(300)).await;
     idle(&agent).await;
 
     let events = drain(&mut rx);
@@ -1282,5 +1288,50 @@ async fn cancel_with_original_final_still_pending_emits_one_final() {
         .find(|e| e.kind == SpeechEventKind::SttHoldEnded)
         .expect("stt_hold_ended");
     assert_eq!(ended.hold_outcome.as_deref(), Some("cancelled"));
+    agent.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn release_without_swap_with_original_final_pending_emits_one_final() {
+    let factory = Arc::new(RecordingFactory::default());
+    let (agent, mut rx, utterance_id) = closed_utterance_awaiting_final(&factory).await;
+    agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    drain(&mut rx);
+    // No swap: the old STT stays in place and still owes the original final.
+    agent
+        .release_stt_hold(ReleaseSttHoldOptions { replay: true })
+        .await
+        .unwrap();
+    factory
+        .ctl
+        .deliver_final
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    idle(&agent).await;
+
+    let events = drain(&mut rx);
+    let all = finals(&events);
+    assert_eq!(all.len(), 1, "{events:?}");
+    assert_eq!(all[0].text.as_deref(), Some("hola"));
+    assert_ne!(
+        all[0].replay,
+        Some(true),
+        "the original's own final: {events:?}"
+    );
+    assert_eq!(
+        all[0].utterance_id.as_deref(),
+        Some(utterance_id.as_str()),
+        "{events:?}"
+    );
+    assert_eq!(
+        factory
+            .ctl
+            .finalize_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no second finalize with the seed audio"
+    );
     agent.stop().await.unwrap();
 }

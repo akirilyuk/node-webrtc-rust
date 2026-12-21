@@ -9,14 +9,12 @@ name: Build & Test
 on:
   pull_request:
     branches: [main]
-  # Dispatched by release.yml `sync-main-package-lock` for the bot PR branch: events from
-  # GITHUB_TOKEN never start pull_request runs, but workflow_dispatch is exempt. The run is
-  # attached to the branch head SHA, so its check names satisfy the main ruleset.
+  # Manual runs only. Checks from a dispatched run do not count for a PR; the release lock PR is
+  # opened with the release-bot App token so pull_request runs normally (scripts/RELEASE.md).
   workflow_dispatch:
 
-# One run per branch: release.yml dispatches this workflow on bot lock-sync PR branches and the
-# same branch can also get pull_request runs; keying on the branch (and head repo, so fork PRs with
-# the same branch name do not cancel each other) makes the newer run cancel the older one.
+# One run per branch/PR: keying on the branch (and head repo, so fork PRs with the same branch
+# name do not cancel each other) makes the newer run cancel the older one.
 concurrency:
   group: build-pr-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true

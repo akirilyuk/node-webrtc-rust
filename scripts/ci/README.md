@@ -18,7 +18,7 @@ Human-readable reference for GitHub Actions workflows, reusable jobs, caches, an
 
 Every PR/main/release workflow starts with **`validate-package-lock`** (no path filter) — fails in seconds if `package-lock.json` has stub optional `@node-webrtc-rust/bindings-*` entries. Local: `npm run ci:validate:package-lock`.
 
-`build.yml` also accepts `workflow_dispatch`: [`release.yml`](../../.github/workflows/release.yml) job `sync-main-package-lock` dispatches it on the post-release lockfile PR branch (GITHUB_TOKEN-created PRs get no `pull_request` runs) and enables squash auto-merge. Under dispatch, `Detect changes` diffs `origin/main` against the branch tip; check names are unchanged so the `main` ruleset is satisfied. See [`RELEASE.md`](../RELEASE.md#post-release-pr-automation).
+`build.yml` also accepts `workflow_dispatch` for manual runs only (checks from a dispatched run do not count for a PR). The post-release lockfile PR (`release.yml` job `sync-main-package-lock`) is opened with the release-bot App token, so `pull_request` CI runs normally, and squash auto-merge is enabled. [`lock-pr-janitor.yml`](../../.github/workflows/lock-pr-janitor.yml) (hourly, GitHub-hosted; logic in [`lock-pr-janitor.cjs`](lock-pr-janitor.cjs)) closes superseded lock PRs. See [`RELEASE.md`](../RELEASE.md#post-release-pr-automation).
 
 Reusable workflows (called via `workflow_call`, not triggered directly):
 

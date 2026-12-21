@@ -17,6 +17,7 @@ members = [
     "crates/vendor-fishaudio",
     "crates/vendor-mistral",
     "crates/vendor-assemblyai",
+    "crates/vendor-inworld",
     "crates/vendor-groq",
     "crates/vendor-azure",
     "crates/vendor-aws",

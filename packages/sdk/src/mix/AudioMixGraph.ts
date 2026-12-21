@@ -245,6 +245,14 @@ export class AudioMixGraph {
     return this.native.__testMixAccountingLog(listenerId, sourceId)
   }
 
+  /**
+   * @internal Test-only, not public API: highest push seq of `sourceId` at or before the last
+   * tick `listenerId` heard of it; `null` before that or with the accounting off.
+   */
+  __testMixHeardHi(listenerId: string, sourceId: string): number | null {
+    return this.native.__testMixHeardHi(listenerId, sourceId) ?? null
+  }
+
   /** Pans a TTS frame for `listenerId` using the graph's TTS pose or placement. */
   panTtsFrame(pcm: Buffer, listenerId: string): Buffer {
     return this.native.panTtsFrame(pcm, listenerId)

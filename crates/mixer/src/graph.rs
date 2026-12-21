@@ -632,6 +632,19 @@ impl MixGraph {
         out
     }
 
+    /// Highest push seq of `source_id` at or before the last tick `listener_id` heard of it
+    /// (alone, merged or as a skip landing); `None` before its first such render or with the
+    /// accounting off. Internal test accounting: the continuity tests wait on it to know the
+    /// listener has rendered past a burst's last frame.
+    #[doc(hidden)]
+    pub fn accounting_heard_hi(&self, listener_id: &str, source_id: &str) -> Option<u64> {
+        self.inputs
+            .get(source_id)?
+            .listeners
+            .get(listener_id)?
+            .heard_hi
+    }
+
     /// Advances the media clock to `now`: pops one frame per elapsed 20 ms tick from every
     /// source into its current snapshot (catching up when late, capped at
     /// `MAX_CATCHUP_TICKS`).
@@ -2757,6 +2770,27 @@ mod tests {
         let slot = graph.inputs.get("talker").unwrap();
         assert_eq!(slot.queue.accounting_capacity(), 0, "queue ring allocated");
         assert!(slot.listeners.is_empty(), "listener accounting allocated");
+    }
+
+    #[test]
+    fn accounting_heard_hi_follows_the_last_tick_the_listener_heard() {
+        let mut graph = MixGraph::new();
+        graph.set_accounting(true);
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        assert_eq!(graph.accounting_heard_hi("listener", "talker"), None);
+        for i in 0..3i16 {
+            graph.push_frame_at("talker", tone_frame(1, 1_000 + 100 * i), t0());
+        }
+        let mut his = Vec::new();
+        for k in 1..=5u64 {
+            graph.render_output("listener", t0() + ms(20 * k));
+            his.push(graph.accounting_heard_hi("listener", "talker"));
+        }
+        // Prefill, then seqs 0, 1, 2 one per tick; a concealment after the last keeps it.
+        assert_eq!(his.last().copied().flatten(), Some(2), "{his:?}");
+        assert!(his.windows(2).all(|w| w[0] <= w[1]), "{his:?}");
+        assert_eq!(graph.accounting_heard_hi("other", "talker"), None);
     }
 
     #[test]

@@ -433,6 +433,18 @@ impl JsMixGraph {
             .collect())
     }
 
+    /// @internal Test-only, not public API: highest push seq of `source_id` at or before the
+    /// last tick `listener_id` heard of it (`null` before that or with the accounting off).
+    #[napi(js_name = "__testMixHeardHi")]
+    pub fn test_mix_heard_hi(&self, listener_id: String, source_id: String) -> Result<Option<f64>> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| Error::from_reason("mix graph lock poisoned"))?
+            .accounting_heard_hi(&listener_id, &source_id)
+            .map(|v| v as f64))
+    }
+
     /// Pans a TTS frame for `listener_id` using the graph's TTS pose or placement.
     #[napi]
     pub fn pan_tts_frame(&self, pcm: Buffer, listener_id: String) -> Result<Buffer> {

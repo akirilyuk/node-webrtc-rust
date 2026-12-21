@@ -844,6 +844,11 @@ export declare class JsMixGraph {
    * bounded rings. Used by the mix continuity tests to attribute every missing frame.
    */
   __testMixAccountingLog(listenerId: string, sourceId: string): Array<JsMixAccountingEntry>
+  /**
+   * @internal Test-only, not public API: highest push seq of `source_id` at or before the
+   * last tick `listener_id` heard of it (`null` before that or with the accounting off).
+   */
+  __testMixHeardHi(listenerId: string, sourceId: string): number | null
   /** Pans a TTS frame for `listener_id` using the graph's TTS pose or placement. */
   panTtsFrame(pcm: Buffer, listenerId: string): Buffer
   /**

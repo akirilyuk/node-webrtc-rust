@@ -123,6 +123,8 @@ export interface ClientMixGraph {
   __testSetMixAccounting?(enabled: boolean): void
   /** @internal Test-only accounting log (native graph only). */
   __testMixAccountingLog?(listenerId: string, sourceId: string): MixAccountingEntry[]
+  /** @internal Test-only: last push seq the listener heard of the source (native graph only). */
+  __testMixHeardHi?(listenerId: string, sourceId: string): number | null
   /** Native mix pump (Rust task per listener); absent on mock graphs. */
   startNativePump?(
     listenerId: string,
@@ -452,6 +454,15 @@ export class ClientAudioMixer {
    */
   mixAccountingLog(listenerId: string, peerId: string): MixAccountingEntry[] | null {
     return this.graph.__testMixAccountingLog?.(listenerId, peerId) ?? null
+  }
+
+  /**
+   * @internal Test-only, not public API: highest push seq of `peerId` at or before the last tick
+   * `listenerId` heard of it (see `AudioMixGraph.__testMixHeardHi`); `null` before that, with
+   * the accounting off, or on graphs without it.
+   */
+  mixHeardHi(listenerId: string, peerId: string): number | null {
+    return this.graph.__testMixHeardHi?.(listenerId, peerId) ?? null
   }
 
   /**

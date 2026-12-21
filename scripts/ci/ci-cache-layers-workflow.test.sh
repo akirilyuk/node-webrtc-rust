@@ -286,8 +286,9 @@ echo "ok: release publish skips packages already on npm"
 grep -q 'rebuilt_targets' scripts/ci/plan-native-builds.sh || fail "plan missing rebuilt_targets"
 echo "ok: plan rebuilt_targets output"
 
-# --- Post-release lockfile PR: CI via workflow_dispatch + auto-merge ---
-# GITHUB_TOKEN-created PRs get no pull_request runs; only workflow_dispatch is exempt.
+# --- Post-release lockfile PR: opened with the release-bot App token + auto-merge ---
+# GITHUB_TOKEN-created PRs get no usable pull_request CI and dispatched checks do not count for a PR,
+# so the job mints an App token (no dispatch, no actions: write).
 python3 - "$pr" "$release" <<'PY' || fail "post-release PR CI/auto-merge contract"
 from pathlib import Path
 import re
@@ -316,25 +317,23 @@ if not m:
     raise SystemExit("release.yml missing sync-main-package-lock")
 job = m.group(1)
 for needle in (
-    "actions: write",
-    "pull-requests: write",
+    "actions/create-github-app-token@",
     "actions/github-script@v7",
-    "createWorkflowDispatch",
-    'workflow_id: "build.yml"',
-    "pull-request-branch",
     "enablePullRequestAutoMerge",
     "mergeMethod: SQUASH",
+    "lock-pr-janitor.cjs",
 ):
     if needle not in job:
         raise SystemExit(f"sync-main-package-lock missing: {needle}")
+for needle in ("createWorkflowDispatch", "actions: write", "pull-requests: write"):
+    if needle in job:
+        raise SystemExit(f"sync-main-package-lock must not contain: {needle}")
 # Self-hosted runner has no gh CLI (release 0.9.20): no step may shell out to gh.
 for line in job.splitlines():
     stripped = line.strip()
     if stripped.startswith("gh ") or " gh " in stripped and ("run:" in stripped):
         raise SystemExit(f"sync-main-package-lock must not call the gh CLI: {stripped}")
-if job.find("createWorkflowDispatch") > job.find("enablePullRequestAutoMerge"):
-    raise SystemExit("dispatch must precede enabling auto-merge")
-print("ok: post-release PR dispatches build.yml and enables auto-merge")
+print("ok: post-release PR is opened with the App token and enables auto-merge")
 PY
 
 echo "ci-cache-layers-workflow.test.sh: all checks passed"

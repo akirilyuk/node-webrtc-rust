@@ -1,4 +1,4 @@
-import type { Server as HttpServer } from 'http'
+import type { IncomingMessage, Server as HttpServer } from 'http'
 
 import type {
   RTCIceCandidateInit,
@@ -36,6 +36,19 @@ export interface SignalingServerOptions {
    * code 1008 (`rate limit`). Default `{ burst: 200, perSecond: 50 }`; `false` disables it.
    */
   rateLimit?: { burst: number; perSecond: number } | false
+  /**
+   * Called for each WebSocket upgrade on the signaling path before the handshake, in both modes
+   * (own server and attached server). Returning `true` accepts the upgrade; `false`, any other
+   * value or a throw answers HTTP 403 and the connection never opens. Default: accept every
+   * upgrade.
+   */
+  verifyUpgrade?: (request: IncomingMessage) => boolean
+  /**
+   * When `true`, `offer`, `answer` and `ice-candidate` messages are forwarded only from a socket
+   * whose `join` for that room is still current, and their `peerId` is set to that joined id;
+   * other messages are dropped. Default `false` (forward as received).
+   */
+  requireJoinedSender?: boolean
 }
 
 /** Options for {@link SignalingClient}. */
@@ -54,6 +67,11 @@ export interface SignalingClientOptions {
    * re-offering. Omit for a join with a new peer connection.
    */
   resume?: boolean
+  /**
+   * Extra HTTP headers sent on the WebSocket upgrade request (Node only). They are not included
+   * in connection error metadata.
+   */
+  headers?: Record<string, string>
 }
 
 /** Second argument of the client `peer-joined` event (fields the server announced for that peer). */

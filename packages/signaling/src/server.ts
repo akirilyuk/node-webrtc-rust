@@ -52,6 +52,7 @@ export class SignalingServer extends EventEmitter {
   private pingTimer: NodeJS.Timeout | null = null
   private readonly rejectLog = new RejectLogLimiter()
   private readonly rateLimit: { burst: number; perSecond: number } | false
+  private readonly requireJoinedSender: boolean
 
   /** @param options - Optional HTTP server attachment or WebSocket path. */
   constructor(options: SignalingServerOptions = {}) {
@@ -64,9 +65,35 @@ export class SignalingServer extends EventEmitter {
         ? false
         : (options.rateLimit ?? { burst: SIGNALING_RATE_BURST, perSecond: SIGNALING_RATE_PER_SEC })
     const maxPayload = options.maxPayloadBytes ?? SIGNALING_MAX_PAYLOAD_BYTES
+    this.requireJoinedSender = options.requireJoinedSender === true
+    const verify = options.verifyUpgrade
+    const verifyClient = verify
+      ? (
+          info: { req: IncomingMessage },
+          done: (ok: boolean, code?: number, message?: string) => void,
+        ): void => {
+          let ok = false
+          try {
+            ok = verify(info.req) === true
+          } catch {
+            ok = false
+          }
+          if (ok) done(true)
+          else done(false, 403, 'Forbidden')
+        }
+      : undefined
     this.wss = options.server
-      ? new WebSocketServer({ server: options.server, path: options.path, maxPayload })
-      : new WebSocketServer({ noServer: true, maxPayload })
+      ? new WebSocketServer({
+          server: options.server,
+          path: options.path,
+          maxPayload,
+          ...(verifyClient ? { verifyClient } : {}),
+        })
+      : new WebSocketServer({
+          noServer: true,
+          maxPayload,
+          ...(verifyClient ? { verifyClient } : {}),
+        })
   }
 
   /**
@@ -213,6 +240,8 @@ export class SignalingServer extends EventEmitter {
     })
     debugEvent('signaling::SignalingServer', 'connection')
     let peer: Peer | null = null
+    // room -> peer id this socket most recently joined as.
+    const joins = new Map<string, string>()
 
     const trackedSocket = socket as WebSocket & { isAlive?: boolean }
     trackedSocket.isAlive = true
@@ -245,9 +274,16 @@ export class SignalingServer extends EventEmitter {
         return
       }
       try {
-        this.handleMessage(socket, sourceIp, raw.toString(), (next) => {
-          peer = next
-        })
+        this.handleMessage(
+          socket,
+          sourceIp,
+          raw.toString(),
+          (next) => {
+            peer = next
+            joins.set(next.room, next.id)
+          },
+          joins,
+        )
       } catch (error) {
         // Never let a handler error escape the ws listener: it would exit the process.
         this.logLimited(
@@ -288,6 +324,7 @@ export class SignalingServer extends EventEmitter {
     sourceIp: string,
     raw: string,
     setPeer: (peer: Peer) => void,
+    joins: ReadonlyMap<string, string>,
   ): void {
     const result = validateSignalingMessage(raw)
     if (!('message' in result)) {
@@ -361,9 +398,28 @@ export class SignalingServer extends EventEmitter {
       }
       case 'offer':
       case 'answer':
-      case 'ice-candidate':
-        this.forward(message.room, message.targetPeerId, message)
+      case 'ice-candidate': {
+        if (!this.requireJoinedSender) {
+          this.forward(message.room, message.targetPeerId, message)
+          break
+        }
+        const joinedId = joins.get(message.room)
+        if (
+          joinedId === undefined ||
+          this.rooms.get(message.room)?.get(joinedId)?.socket !== socket
+        ) {
+          this.logLimited(
+            sourceIp,
+            (suppressed) =>
+              `[signaling] dropped ${message.type} from a socket not joined to that room from ${sourceIp}${suppressedNote(suppressed)}`,
+            undefined,
+            'warn',
+          )
+          break
+        }
+        this.forward(message.room, message.targetPeerId, { ...message, peerId: joinedId })
         break
+      }
       default:
         break
     }

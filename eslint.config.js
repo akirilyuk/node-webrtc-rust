@@ -33,6 +33,22 @@ export default tseslint.config(
     },
   },
   {
+    // CommonJS CI scripts loaded by actions/github-script via require() (scripts/ci/lock-pr-janitor.cjs).
+    files: ['**/*.cjs'],
+    languageOptions: {
+      sourceType: 'commonjs',
+      globals: {
+        require: 'readonly',
+        module: 'writable',
+        process: 'readonly',
+        console: 'readonly',
+      },
+    },
+    rules: {
+      '@typescript-eslint/no-require-imports': 'off',
+    },
+  },
+  {
     files: ['**/*.ts'],
     languageOptions: {
       parserOptions: {

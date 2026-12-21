@@ -37,6 +37,11 @@ pub fn default_listen_model() -> &'static str {
     voice_catalog::default_stt_model("deepgram").expect("deepgram default STT in voice catalog")
 }
 
+/// Flux models run on the v2 listen path (`/v2/listen`), everything else on `/v1/listen`.
+pub fn is_flux_model(model: &str) -> bool {
+    model.starts_with("flux-general-")
+}
+
 pub fn validate_listen_model(model: &str) -> Result<(), String> {
     if DOCUMENTED_LISTEN_MODELS.contains(&model) {
         return Ok(());
@@ -60,18 +65,12 @@ pub fn listen_websocket_url_at(
     language: Option<&str>,
 ) -> Result<String, String> {
     validate_listen_model(model)?;
-    let base = base
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .unwrap_or(crate::tts_matrix::DEFAULT_BASE_URL)
-        .trim_end_matches('/');
-    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
-        format!("wss://{rest}")
-    } else if let Some(rest) = base.strip_prefix("http://") {
-        format!("ws://{rest}")
-    } else {
-        base.to_string()
-    };
+    if is_flux_model(model) {
+        return Err(format!(
+            "Deepgram model `{model}` is a Flux model: it uses /v2/listen, not /v1/listen"
+        ));
+    }
+    let ws_base = ws_base(base);
     let mut url = format!(
         "{ws_base}/v1/listen?model={model}&encoding=linear16&sample_rate=16000&channels=1&interim_results=true&punctuate=true"
     );
@@ -80,6 +79,113 @@ pub fn listen_websocket_url_at(
         url.push_str(lang);
     }
     Ok(url)
+}
+
+fn ws_base(base: Option<&str>) -> String {
+    let base = base
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .unwrap_or(crate::tts_matrix::DEFAULT_BASE_URL)
+        .trim_end_matches('/');
+    if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    }
+}
+
+fn percent_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// Flux listen URL (`/v2/listen`): `model`, `encoding=linear16`, `sample_rate=16000`, and
+/// `language_hint` only for `-multi` models (documented: an `-en` model answers 400).
+/// <https://developers.deepgram.com/reference/speech-to-text/listen-flux>
+pub fn flux_websocket_url_at(
+    base: Option<&str>,
+    model: &str,
+    language: Option<&str>,
+) -> Result<String, String> {
+    validate_listen_model(model)?;
+    if !is_flux_model(model) {
+        return Err(format!(
+            "Deepgram model `{model}` is not a Flux model: it uses /v1/listen"
+        ));
+    }
+    let mut url = format!(
+        "{}/v2/listen?model={model}&encoding=linear16&sample_rate=16000",
+        ws_base(base)
+    );
+    if let Some(lang) = language.map(str::trim).filter(|l| !l.is_empty()) {
+        if model.contains("-multi") {
+            url.push_str("&language_hint=");
+            url.push_str(&percent_encode(lang));
+        }
+    }
+    Ok(url)
+}
+
+/// Documented Flux client message: ends the current turn now (answer: `EndOfTurn`).
+pub const FLUX_FORCE_END_TURN: &str = r#"{"type":"ForceEndTurn"}"#;
+/// Documented Flux client message: closes the stream.
+pub const FLUX_CLOSE_STREAM: &str = r#"{"type":"CloseStream"}"#;
+
+/// A Flux server message reduced to what the provider acts on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FluxMessage {
+    /// `TurnInfo` with event `Update`, `StartOfTurn`, `TurnResumed` or `EagerEndOfTurn`.
+    TurnUpdate { transcript: String },
+    /// `TurnInfo` with event `EndOfTurn`.
+    EndOfTurn { transcript: String },
+    /// Non-fatal `Warning` (`code`, `description`).
+    Warning { code: String },
+    /// Fatal `Error` (`code`, `description`).
+    Error { code: String },
+    /// `Connected`, `ConfigureSuccess`, `ConfigureFailure`, unknown types.
+    Ignored,
+}
+
+/// Parse a documented Flux server message (`type`, `event`, `transcript`, `code`).
+/// Transcript text is trimmed and never logged.
+pub fn parse_flux_message(raw: &str) -> Option<FluxMessage> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let code = || {
+        value
+            .get("code")
+            .and_then(|c| c.as_str())
+            .unwrap_or("unknown")
+            .to_string()
+    };
+    Some(match value.get("type")?.as_str()? {
+        "TurnInfo" => {
+            let transcript = value
+                .get("transcript")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            match value.get("event").and_then(|e| e.as_str())? {
+                "EndOfTurn" => FluxMessage::EndOfTurn { transcript },
+                "Update" | "StartOfTurn" | "TurnResumed" | "EagerEndOfTurn" => {
+                    FluxMessage::TurnUpdate { transcript }
+                }
+                _ => FluxMessage::Ignored,
+            }
+        }
+        "Warning" => FluxMessage::Warning { code: code() },
+        "Error" => FluxMessage::Error { code: code() },
+        _ => FluxMessage::Ignored,
+    })
 }
 
 /// Documented client message that flushes the stream: the server processes all unprocessed audio
@@ -194,6 +300,56 @@ mod tests {
         .unwrap();
         assert!(r.is_final && r.from_finalize && r.text.is_empty());
         assert!(parse_listen_results(r#"{"type":"Metadata"}"#).is_none());
+    }
+
+    #[test]
+    fn flux_url_hints_language_only_for_multi_models() {
+        let url = flux_websocket_url_at(
+            Some("https://api.deepgram.com"),
+            "flux-general-multi-v1.5",
+            Some("de"),
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "wss://api.deepgram.com/v2/listen?model=flux-general-multi-v1.5&encoding=linear16&sample_rate=16000&language_hint=de"
+        );
+        let en = flux_websocket_url_at(None, "flux-general-en", Some("de")).unwrap();
+        assert!(!en.contains("language_hint"));
+        let zh = flux_websocket_url_at(None, "flux-general-multi", Some("zh-CN")).unwrap();
+        assert!(zh.ends_with("&language_hint=zh-CN"));
+        assert!(flux_websocket_url_at(None, "nova-3", None).is_err());
+    }
+
+    #[test]
+    fn v1_url_rejects_flux_models() {
+        assert!(listen_websocket_url_at(None, "flux-general-en", None).is_err());
+        assert!(is_flux_model("flux-general-multi-v1.5") && !is_flux_model("nova-3"));
+    }
+
+    #[test]
+    fn parse_flux_turn_events_and_errors() {
+        assert_eq!(
+            parse_flux_message(r#"{"type":"TurnInfo","event":"Update","transcript":" hel "}"#),
+            Some(FluxMessage::TurnUpdate {
+                transcript: "hel".into()
+            })
+        );
+        assert_eq!(
+            parse_flux_message(r#"{"type":"TurnInfo","event":"EndOfTurn","transcript":"hello"}"#),
+            Some(FluxMessage::EndOfTurn {
+                transcript: "hello".into()
+            })
+        );
+        assert_eq!(
+            parse_flux_message(r#"{"type":"Warning","code":"X","description":"d"}"#),
+            Some(FluxMessage::Warning { code: "X".into() })
+        );
+        assert_eq!(
+            parse_flux_message(r#"{"type":"Connected","request_id":"r"}"#),
+            Some(FluxMessage::Ignored)
+        );
+        assert!(parse_flux_message("not json").is_none());
     }
 
     #[test]

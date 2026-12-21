@@ -203,7 +203,16 @@ describe('crate-aligned allowlist snapshots', () => {
   })
 
   test('deepgram listen models', () => {
-    expect(sttModelAllowlist('deepgram')).toEqual(['nova-2', 'nova-3'])
+    expect(sttModelAllowlist('deepgram')).toEqual([
+      'nova-2',
+      'nova-3',
+      'flux-general-en',
+      'flux-general-en-v1.0',
+      'flux-general-en-v1.5',
+      'flux-general-multi',
+      'flux-general-multi-v1.0',
+      'flux-general-multi-v1.5',
+    ])
   })
 
   test('assemblyai speech models', () => {

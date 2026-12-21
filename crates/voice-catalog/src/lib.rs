@@ -349,6 +349,22 @@ mod tests {
     }
 
     #[test]
+    fn deepgram_lists_flux_stt_models_and_keeps_the_default() {
+        let models = stt_models("deepgram").unwrap();
+        for id in [
+            "flux-general-en",
+            "flux-general-en-v1.0",
+            "flux-general-en-v1.5",
+            "flux-general-multi",
+            "flux-general-multi-v1.0",
+            "flux-general-multi-v1.5",
+        ] {
+            assert!(models.contains(&id), "missing {id}");
+        }
+        assert_eq!(default_stt_model("deepgram"), Some("nova-2"));
+    }
+
+    #[test]
     fn deepgram_lists_two_tts_transports() {
         assert_eq!(tts_transports("deepgram"), &["websocket", "http"]);
         assert_eq!(default_tts_transport("deepgram"), Some("websocket"));

@@ -1,4 +1,5 @@
 mod factory;
+mod flux;
 mod matrix;
 mod stt;
 mod tts;
@@ -7,9 +8,10 @@ mod tts_matrix;
 mod ws_connect;
 
 pub use factory::DeepgramFactory;
+pub use flux::DeepgramFluxStt;
 pub use matrix::{
-    default_listen_model, implemented_stt_transports, listen_websocket_url, validate_listen_model,
-    DOCUMENTED_LISTEN_MODELS, LISTEN_DOC,
+    default_listen_model, flux_websocket_url_at, implemented_stt_transports, is_flux_model,
+    listen_websocket_url, validate_listen_model, DOCUMENTED_LISTEN_MODELS, LISTEN_DOC,
 };
 pub use tts_matrix::{
     default_speak_model, implemented_tts_transports, validate_speak_model, DEFAULT_AURA_MODEL,

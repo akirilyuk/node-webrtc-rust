@@ -7,15 +7,15 @@ never turns the OpenAI run red).
 
 ## Docs
 
-| Topic    | URL                                                              |
-| -------- | ---------------------------------------------------------------- |
+| Topic    | URL                                                                  |
+| -------- | -------------------------------------------------------------------- |
 | Realtime | https://docs.fish.audio/api-reference/endpoint/websocket/realtime.md |
 
 ## Environment
 
-| Variable        | Use                                                           |
-| --------------- | ------------------------------------------------------------- |
-| `FISH_API_KEY`  | `Authorization: Bearer <key>` on the upgrade (never in URL).  |
+| Variable       | Use                                                          |
+| -------------- | ------------------------------------------------------------ |
+| `FISH_API_KEY` | `Authorization: Bearer <key>` on the upgrade (never in URL). |
 
 ## Notes
 

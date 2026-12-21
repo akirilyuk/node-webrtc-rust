@@ -1,0 +1,274 @@
+import { describe, expect, test, vi } from 'vitest'
+import type { JsConversationItem, JsRealtimeEvent } from '@node-webrtc-rust/bindings'
+
+import type { RemoteAudioTrack } from '../src'
+import { RealtimeVoiceAgent } from '../src/voice'
+import type { RealtimeEvent, RealtimeTool } from '../src/voice'
+import { toJsRealtimeConfig } from '../src/voice/RealtimeVoiceAgent'
+
+const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+/** Replaces the native calls of `agent` with fakes; `pullEvent` serves `events` in order. */
+function fakeNative(agent: RealtimeVoiceAgent, events: JsRealtimeEvent[]) {
+  const native = agent.getNativeAgent()
+  const queue = [...events]
+  const submit = vi.fn().mockResolvedValue(undefined)
+  vi.spyOn(native, 'start').mockResolvedValue(undefined)
+  vi.spyOn(native, 'stop').mockResolvedValue(undefined)
+  vi.spyOn(native, 'startNativeInbound').mockReturnValue(undefined)
+  vi.spyOn(native, 'submitToolResult').mockImplementation(submit)
+  vi.spyOn(native, 'pullEvent').mockImplementation(async () => {
+    await flush()
+    return queue.shift() ?? null
+  })
+  return { native, submit, queue }
+}
+
+const inbound = { native: {} } as unknown as RemoteAudioTrack
+
+function toolCall(callId = 'c1', args = '{"tz":"UTC"}'): JsRealtimeEvent {
+  return { type: 'tool_call', callId, name: 'get_time', arguments: args }
+}
+
+const closed: JsRealtimeEvent = { type: 'closed', reason: 'done' }
+
+function makeAgent(tool?: Partial<RealtimeTool>): RealtimeVoiceAgent {
+  return new RealtimeVoiceAgent({
+    provider: 'openai',
+    model: 'gpt-realtime-2.1',
+    apiKey: 'sk-test',
+    tools: [
+      {
+        name: 'get_time',
+        description: 'Current time',
+        parameters: { type: 'object', properties: { tz: { type: 'string' } } },
+        ...tool,
+      },
+    ],
+  })
+}
+
+async function runToEnd(agent: RealtimeVoiceAgent, seen?: RealtimeEvent[]): Promise<void> {
+  if (seen) agent.on('closed', (e) => seen.push(e))
+  await agent.start({ inboundTrack: inbound })
+  await vi.waitFor(() => expect(seen?.length ?? 1).toBeGreaterThan(0), { timeout: 2000 })
+  await agent.stop()
+}
+
+describe('RealtimeVoiceAgent', () => {
+  test('config maps to the native config: tools carry parametersJson, handler is never sent', () => {
+    const handler = vi.fn()
+    const cfg = toJsRealtimeConfig({
+      provider: 'fishaudio',
+      model: 'realtime-1-mini',
+      toolTimeoutMs: 5000,
+      rawVendorEvents: true,
+      tools: [
+        { name: 'a', description: 'd', parameters: { type: 'object', properties: {} }, handler },
+      ],
+    })
+    expect(cfg.vendor).toBe('fishaudio')
+    expect(cfg.model).toBe('realtime-1-mini')
+    expect(cfg.toolTimeoutMs).toBe(5000)
+    expect(cfg.rawVendorEvents).toBe(true)
+    expect(cfg.tools).toEqual([
+      { name: 'a', description: 'd', parametersJson: '{"type":"object","properties":{}}' },
+    ])
+    expect(JSON.stringify(cfg)).not.toContain('handler')
+  })
+
+  test('an unknown provider throws', () => {
+    expect(() => new RealtimeVoiceAgent({ provider: 'nope' as unknown as 'openai' })).toThrow(
+      /unknown realtime provider 'nope'/,
+    )
+  })
+
+  test('events reach listeners in order and the loop ends on closed', async () => {
+    const agent = makeAgent()
+    const { native } = fakeNative(agent, [
+      { type: 'session_started' },
+      { type: 'user_transcript_final', text: 'hi', isFinal: true },
+      { type: 'agent_transcript_final', text: 'hello', isFinal: true },
+      closed,
+      { type: 'usage', json: '{}' },
+    ])
+    const types: string[] = []
+    for (const t of [
+      'session_started',
+      'user_transcript_final',
+      'agent_transcript_final',
+      'closed',
+      'usage',
+    ] as const) {
+      agent.on(t, (e) => types.push(e.type))
+    }
+    await runToEnd(agent, [])
+    expect(types).toEqual([
+      'session_started',
+      'user_transcript_final',
+      'agent_transcript_final',
+      'closed',
+    ])
+    // Nothing is pulled after `closed`.
+    expect(native.pullEvent).toHaveBeenCalledTimes(4)
+  })
+
+  test('a tool with a handler: listeners see tool_call first, then the stringified result is submitted', async () => {
+    const order: string[] = []
+    const handler = vi.fn(async (args: unknown, ctx: { callId: string }) => {
+      order.push('handler')
+      return { args, callId: ctx.callId }
+    })
+    const agent = makeAgent({ handler })
+    const { submit } = fakeNative(agent, [toolCall(), closed])
+    agent.on('tool_call', () => order.push('listener'))
+    await runToEnd(agent, [])
+    await vi.waitFor(() => expect(submit).toHaveBeenCalled())
+    expect(order).toEqual(['listener', 'handler'])
+    expect(submit).toHaveBeenCalledWith(
+      'c1',
+      JSON.stringify({ args: { tz: 'UTC' }, callId: 'c1' }),
+      false,
+    )
+  })
+
+  test('a string handler result is submitted as is', async () => {
+    const agent = makeAgent({ handler: () => '12:00' })
+    const { submit } = fakeNative(agent, [toolCall(), closed])
+    await runToEnd(agent, [])
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledWith('c1', '12:00', false))
+  })
+
+  test('a throwing handler submits an error result with the message', async () => {
+    const agent = makeAgent({
+      handler: () => {
+        throw new Error('clock broke')
+      },
+    })
+    const { submit } = fakeNative(agent, [toolCall(), closed])
+    await runToEnd(agent, [])
+    await vi.waitFor(() => expect(submit).toHaveBeenCalledWith('c1', 'clock broke', true))
+  })
+
+  test('invalid arguments JSON submits an error result and does not call the handler', async () => {
+    const handler = vi.fn()
+    const agent = makeAgent({ handler })
+    const { submit } = fakeNative(agent, [toolCall('c9', '{oops'), closed])
+    await runToEnd(agent, [])
+    await vi.waitFor(() => expect(submit).toHaveBeenCalled())
+    expect(handler).not.toHaveBeenCalled()
+    expect(submit.mock.calls[0]?.[0]).toBe('c9')
+    expect(submit.mock.calls[0]?.[2]).toBe(true)
+  })
+
+  test('a tool without a handler is not auto-answered', async () => {
+    const agent = makeAgent()
+    const { submit } = fakeNative(agent, [toolCall(), closed])
+    const calls: RealtimeEvent[] = []
+    agent.on('tool_call', (e) => calls.push(e))
+    await runToEnd(agent, [])
+    await flush()
+    expect(calls).toHaveLength(1)
+    expect(submit).not.toHaveBeenCalled()
+  })
+
+  test('a throwing listener does not stop the loop', async () => {
+    const agent = makeAgent()
+    fakeNative(agent, [{ type: 'session_started' }, { type: 'agent_speaking_start' }, closed])
+    const seen: string[] = []
+    agent.on('session_started', () => {
+      throw new Error('listener bug')
+    })
+    agent.on('agent_speaking_start', (e) => seen.push(e.type))
+    await runToEnd(agent, [])
+    expect(seen).toEqual(['agent_speaking_start'])
+  })
+
+  test('submitToolResult stringifies objects and passes strings through', async () => {
+    const agent = makeAgent()
+    const { submit } = fakeNative(agent, [])
+    await agent.submitToolResult('c1', { time: '12:00' })
+    await agent.submitToolResult('c2', 'plain', true)
+    expect(submit).toHaveBeenNthCalledWith(1, 'c1', '{"time":"12:00"}', undefined)
+    expect(submit).toHaveBeenNthCalledWith(2, 'c2', 'plain', true)
+  })
+
+  test('getConversation passes the native snapshot through', () => {
+    const agent = makeAgent()
+    const items: JsConversationItem[] = [
+      {
+        kind: 'user',
+        id: 'u1',
+        text: 'hi',
+        textSource: 'vendor_final',
+        startedAtMs: 1,
+        endedAtMs: 5,
+      },
+      {
+        kind: 'agent',
+        id: 'a1',
+        text: 'hello there',
+        heardText: 'hello',
+        interrupted: true,
+        playedMs: 400,
+        textSource: 'assembled_deltas',
+        startedAtMs: 6,
+        endedAtMs: 20,
+      },
+      {
+        kind: 'tool_call',
+        id: 't1',
+        callId: 'c1',
+        name: 'get_time',
+        arguments: '{}',
+        output: '12:00',
+        isError: false,
+        source: 'handler',
+        cancelled: false,
+        startedAtMs: 10,
+        endedAtMs: 12,
+      },
+    ]
+    vi.spyOn(agent.getNativeAgent(), 'conversation').mockReturnValue(items)
+    expect(agent.getConversation()).toEqual(items)
+  })
+
+  test('conversation_item events carry the mapped item', async () => {
+    const agent = makeAgent()
+    fakeNative(agent, [
+      {
+        type: 'conversation_item',
+        item: { kind: 'agent', id: 'a1', text: 'x', playedMs: 0, startedAtMs: 1 },
+      },
+      closed,
+    ])
+    const items: unknown[] = []
+    agent.on('conversation_item', (e) => items.push(e.item))
+    await runToEnd(agent, [])
+    expect(items).toEqual([{ kind: 'agent', id: 'a1', text: 'x', playedMs: 0, startedAtMs: 1 }])
+  })
+
+  test('events() yields every event, including closed, then ends', async () => {
+    const agent = makeAgent()
+    fakeNative(agent, [{ type: 'session_started' }, { type: 'agent_speaking_end' }, closed])
+    const iterator = agent.events()
+    await agent.start({ inboundTrack: inbound })
+    const types: string[] = []
+    for await (const event of iterator) types.push(event.type)
+    expect(types).toEqual(['session_started', 'agent_speaking_end', 'closed'])
+    await agent.stop()
+  })
+
+  test('stop ends the pull loop when no closed event arrives', async () => {
+    const agent = makeAgent()
+    fakeNative(agent, [])
+    await agent.start({ inboundTrack: inbound })
+    await agent.stop()
+    const rest = await (async () => {
+      const out: string[] = []
+      for await (const e of agent.events()) out.push(e.type)
+      return out
+    })()
+    expect(rest).toEqual([])
+  })
+})

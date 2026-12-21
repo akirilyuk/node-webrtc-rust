@@ -377,6 +377,152 @@ Both include semantic barge-in defaults (`requireSttPartial: true`).
 | `VOICE_DEBUG` (Rust)          | stderr `[voice-debug]` from native pipeline                                                                                  |
 | `VOICE_FINALIZE_TRACE` (Rust) | only the `[voice-debug] finalize path=…` timing line per finalize decision (no transcript text), without the per-frame noise |
 
+## `RealtimeVoiceAgent` (speech-to-speech)
+
+One model listens to the caller and answers in audio. There is no separate STT, VAD or TTS step: the provider hears the audio, decides when the caller is done, and speaks. Use it for assistants where the model's own turn-taking and voice are what you want. [`VoiceAgent`](#voiceagent) is unchanged and stays the choice when you pick STT and TTS vendors yourself.
+
+```typescript
+import { RealtimeVoiceAgent } from '@node-webrtc-rust/sdk/voice'
+
+const agent = new RealtimeVoiceAgent({
+  provider: 'openai',
+  instructions: 'You are a short, friendly voice assistant.',
+  tools: [
+    {
+      name: 'get_time',
+      description: 'Current time for an IANA time zone.',
+      parameters: { type: 'object', properties: { timeZone: { type: 'string' } } },
+      handler: (args) => ({ time: new Date().toISOString(), args }),
+    },
+  ],
+})
+agent.on('user_transcript_final', (e) => console.log('user:', e.text))
+agent.attach({ outboundTrack }) // before start(); a later attach throws
+await agent.start({ inboundTrack }) // reads the caller natively, no JS loop
+// ...
+await agent.stop()
+```
+
+Audio runs natively in both directions. The SDK moves events and tool calls only. A runnable version is in [`examples/realtime-voice-agent`](../../examples/realtime-voice-agent/README.md).
+
+### Lifecycle
+
+| Method                                               | What it does                                                                                                                                        |
+| ---------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `new RealtimeVoiceAgent(config)`                     | Throws on an unknown `provider`.                                                                                                                    |
+| `attach({ outboundTrack })`                          | Binds the track the agent speaks into. Call it before `start()`; once `start()` has been called, `attach` throws.                                   |
+| `start({ inboundTrack, mixGraph?, participantId? })` | Connects to the provider and starts reading `inboundTrack` natively. Rejects when the provider refuses the session, for example without an API key. |
+| `on(type, listener)` / `off(type, listener)`         | Per-type listeners. A listener that throws never stops the event loop; the error goes to `voiceDebugLog`.                                           |
+| `events()`                                           | Async iterator over all events, ending after `closed`. Call it before `start()`: earlier events are not replayed.                                   |
+| `submitToolResult(callId, output, isError?)`         | Answers a tool call. Objects are sent as JSON.                                                                                                      |
+| `getConversation()`                                  | Snapshot of the history (see below).                                                                                                                |
+| `stop()`                                             | Closes the provider session.                                                                                                                        |
+
+### Config
+
+| Field                  | Meaning                                                                                                                                   |
+| ---------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `provider`             | `openai`, `fishaudio`, `gemini`, `meta` or `soniox`.                                                                                      |
+| `model`                | Model id from the table below. Omit for the provider default.                                                                             |
+| `voice`                | Voice id. Omit for the default (see [Voices](#voices)).                                                                                   |
+| `instructions`         | System instructions.                                                                                                                      |
+| `language`             | Language hint, for the vendors that have a language setting.                                                                              |
+| `tools`                | Function tools: `{ name, description, parameters, handler? }`. `parameters` is a JSON Schema object. `handler` never leaves your process. |
+| `apiKey`               | Overrides the provider's environment variable.                                                                                            |
+| `endpoint`             | Overrides the vendor WebSocket URL (tests, proxies).                                                                                      |
+| `delegateModel`        | Model that runs tool steps, for providers that delegate tools (OpenAI Live, Meta). The catalog default is used when omitted.              |
+| `userTranscripts`      | Emit user transcript events. Default `true`.                                                                                              |
+| `toolTimeoutMs`        | Time a tool call may stay unanswered before the agent answers with an error itself. Default 60000.                                        |
+| `postSpeechSilenceMs`  | Silence written to the outbound track after the last agent frame, before `agent_speaking_end`. Default 250.                               |
+| `debug`                | Native debug output on stderr. `VOICE_DEBUG=1` turns on the SDK-side log.                                                                 |
+| `rawVendorEvents`      | Emit a `vendor_event` for every raw vendor message. Audio payloads are replaced by `"<N bytes>"`.                                         |
+| `conversationMaxItems` | Items kept in `getConversation()`. Default 2000.                                                                                          |
+
+### Providers, models and voices
+
+The catalog (`@node-webrtc-rust/voice-catalog`, `s2sVendorIds()`, `s2sModels(id)`, `defaultS2sModel(id)`, `defaultS2sVoice(id)`) is the source of these values.
+
+| Provider    | Models (first is the default)                                               | Key variable         | Default voice                                           |
+| ----------- | --------------------------------------------------------------------------- | -------------------- | ------------------------------------------------------- |
+| `openai`    | `gpt-live-1.2`, `gpt-live-1.1`, `gpt-realtime-2.1`, `gpt-realtime-2.1-mini` | `OPENAI_API_KEY`     | `marin` for `gpt-live-*`; none set for `gpt-realtime-*` |
+| `fishaudio` | `realtime-1-mini`                                                           | `FISH_API_KEY`       | `2321552f1b0d4120b89e59a108bfa9d7` (Reese)              |
+| `gemini`    | `gemini-live-1`, `gemini-live-duplex-1`                                     | `GEMINI_API_KEY`     | none: the vendor default applies                        |
+| `meta`      | `muse-realtime-voice-1.0`                                                   | `META_MODEL_API_KEY` | `jade`                                                  |
+| `soniox`    | `omnio-v1`                                                                  | `SONIOX_API_KEY`     | none: Soniox requires a `voice`, so always pass one     |
+
+`gpt-live-*` models use the Live protocol, `gpt-realtime-*` models the Realtime protocol. Fish Audio uses the Realtime protocol with its own key.
+
+#### Voices
+
+- OpenAI `gpt-live-*`: `marin` unless you set `voice`. The catalog lists the accepted ids per model (`s2sVoicesByModel`).
+- OpenAI `gpt-realtime-*`: when `voice` is unset the agent sends none, so the server default (`alloy`) applies. The `marin` catalog default belongs to Live and is not applied here.
+- Fish Audio and Gemini: any voice id the vendor accepts (`s2sVoiceIds: 'open'`).
+- Meta: an unknown voice id silently falls back to `jade`.
+- Soniox: list the ids with `GET https://api.soniox.com/v1/interaction-models` (`voices[].id`).
+
+### Events
+
+Every event has a `type`. Fields not listed for a type are absent.
+
+| `type`                                                | Fields                                                 | Fires when                                                                  |
+| ----------------------------------------------------- | ------------------------------------------------------ | --------------------------------------------------------------------------- |
+| `session_started`                                     |                                                        | The provider accepted the session.                                          |
+| `user_transcript_partial` / `user_transcript_final`   | `text`                                                 | Caller speech was transcribed. Not every vendor sends partials.             |
+| `agent_transcript_partial` / `agent_transcript_final` | `text`                                                 | The model's speech as text.                                                 |
+| `tool_call`                                           | `callId`, `name`, `arguments`                          | The model calls a tool. Always emitted, also when a `handler` answers.      |
+| `tool_result`                                         | `callId`, `output`, `isError`, `source`, `durationMs?` | A call was answered. `source` is `handler`, `host` or `timeout`.            |
+| `tool_call_cancelled`                                 | `callIds`                                              | The vendor cancelled pending calls (Gemini `toolCallCancellation`).         |
+| `interrupted`                                         | `playedMs?`                                            | The caller cut the agent off. Queued agent audio is dropped.                |
+| `agent_speaking_start` / `agent_speaking_end`         |                                                        | The agent started or finished writing audio to the outbound track.          |
+| `response_end`                                        | `reason?`                                              | The vendor finished a response. `reason` is the vendor status.              |
+| `conversation_item`                                   | `item`                                                 | A history item was finished or updated.                                     |
+| `vendor_event`                                        | `json`                                                 | A raw vendor message. Only with `rawVendorEvents`.                          |
+| `usage`                                               | `json`                                                 | Usage report from the vendor.                                               |
+| `error`                                               | `code?`, `error?`, `fatal`                             | A vendor or session error. `fatal: true` means the session cannot continue. |
+| `closed`                                              | `reason?`                                              | The session ended. It is always the last event.                             |
+
+### Tools
+
+Tools are JavaScript functions that you declare in `tools`. Two ways to answer a call:
+
+- With a `handler`: the SDK parses `arguments` as JSON, awaits `handler(args, { callId })` and sends the result. A string is sent as it is, anything else as JSON. A throw, or arguments that are not valid JSON, becomes an error result (`isError: true`) with the message. Calls may overlap; a slow handler does not block events.
+- Without a `handler`: listen for `tool_call` and call `submitToolResult(callId, output, isError?)` when you have the answer.
+
+`tool_call` listeners run first, so you can log the call before the handler runs. `tool_result` confirms every answer. A call that nobody answers within `toolTimeoutMs` (default 60 s) gets an error result from the agent, so the vendor never waits forever. Meta and OpenAI Live run tools through delegation: set `delegateModel` or accept the catalog default.
+
+### Conversation history
+
+`conversation_item` events and `getConversation()` carry the same items. An item with the same `id` can be emitted again when later data arrives (for example `heardText` after the item ended), so upsert by `id`.
+
+| Item        | Fields                                                                                                                                                                  |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `user`      | `id`, `text`, `textSource`, `startedAtMs`, `endedAtMs`                                                                                                                  |
+| `agent`     | `id`, `text` (what the model produced), `heardText?` (what the caller heard), `interrupted`, `playedMs`, `textSource`, `startedAtMs`, `endedAtMs`                       |
+| `tool_call` | `id`, `callId`, `name`, `arguments`, `output?`, `isError`, `source?` (`handler`, `host`, `timeout`), `cancelled`, `startedAtMs` (call time), `endedAtMs?` (answer time) |
+
+Times are milliseconds since `start()`. `textSource` is `vendor_final` when the vendor sent the final text and `assembled_deltas` when the agent joined the partials.
+
+- An agent item with text but no audio has `playedMs: 0`.
+- On barge-in every open agent item is marked `interrupted`, and the ones that were never played get `playedMs: 0`.
+- `heardText` is set only by vendors that report it. Today that is Soniox (`agent_output_heard`). For the others, use `playedMs` to see how much of the item was played.
+
+### Interruption
+
+| Provider                | What happens when the caller talks over the agent                                                                                                                                          |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| OpenAI `gpt-realtime-*` | The server cancels the response on `speech_started`. The agent stops playback and sends `conversation.item.truncate` with the played milliseconds.                                         |
+| OpenAI `gpt-live-*`     | The server handles barge-in and sends no interruption event, so there is no `interrupted` or `response_end`. The agent ends an item when its playback drains.                              |
+| Fish Audio              | The server cancels on `speech_started`. The agent drops buffered playback. Fish ignores truncate, so none is sent.                                                                         |
+| Gemini                  | `serverContent.interrupted` stops playback. `gemini-live-duplex-1` has no interrupted event; barge-in is the model's own.                                                                  |
+| Meta                    | The server cancels and trims. The agent also drops audio that arrives before the next response starts.                                                                                     |
+| Soniox                  | `agent_output_cancel` stops playback. The agent reports playback to Soniox (`position`) about every 250 ms and once more when an output ends; without it Soniox assumes nothing was heard. |
+
+### Debugging
+
+- `debug: true` prints native debug lines on stderr.
+- `VOICE_DEBUG=1` turns on `[voice-debug]` logging in the SDK and the native layer, including listener errors.
+- `rawVendorEvents: true` emits a `vendor_event` for each vendor message, with audio replaced by `"<N bytes>"`. API keys are never part of events or errors.
+
 ## Rust crate (`node-webrtc-rust-speech`)
 
 Public Rust API mirrors the NAPI config types:

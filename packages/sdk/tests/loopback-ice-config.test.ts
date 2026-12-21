@@ -50,6 +50,7 @@ const EXAMPLES_ICE_SERVER_ALLOWLIST: Record<string, string> = {
   'examples/conference-room-manual-signaling/src/index.ts': 'browser demo, not run by CI',
   'examples/conference-room/src/index.ts': 'browser demo, not run by CI',
   'examples/peer-connection/src/parity-features.ts': 'setConfiguration demo, not run by CI',
+  'examples/realtime-voice-agent/src/index.ts': 'browser demo, not run by CI',
   'examples/voice-agent-browser/src/index.ts': 'browser demo, not run by CI',
   'examples/voice-agent-local-sherpa-multi-client/src/index.ts': 'browser demo, not run by CI',
   'examples/voice-agent-local-sherpa-multi-client/src/mix-groups.ts': 'browser demo, not run by CI',

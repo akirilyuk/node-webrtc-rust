@@ -458,28 +458,29 @@ The catalog (`@node-webrtc-rust/voice-catalog`, `s2sVendorIds()`, `s2sModels(id)
 - OpenAI `gpt-realtime-*`: when `voice` is unset the agent sends none, so the server default (`alloy`) applies. The `marin` catalog default belongs to Live and is not applied here.
 - Fish Audio and Gemini: any voice id the vendor accepts (`s2sVoiceIds: 'open'`).
 - Meta: an unknown voice id silently falls back to `jade`.
-- Soniox: list the ids with `GET https://api.soniox.com/v1/interaction-models` (`voices[].id`).
+- Soniox: list the ids with `GET https://api.soniox.com/v1/interaction-models` (`voices[].id`). `voice` and `instructions` are both required: the session is refused without them, and `instructions` is limited to 32000 characters.
+- Gemini: both models need continuous inbound audio, because the vendor closes an idle session (Bidi after 120 s). `stop()` on `gemini-live-duplex-1` sends `interaction.cancel`, which ends the server-side interaction and its per-minute billing; Bidi closes the socket.
 
 ### Events
 
 Every event has a `type`. Fields not listed for a type are absent.
 
-| `type`                                                | Fields                                                 | Fires when                                                                  |
-| ----------------------------------------------------- | ------------------------------------------------------ | --------------------------------------------------------------------------- |
-| `session_started`                                     |                                                        | The provider accepted the session.                                          |
-| `user_transcript_partial` / `user_transcript_final`   | `text`                                                 | Caller speech was transcribed. Not every vendor sends partials.             |
-| `agent_transcript_partial` / `agent_transcript_final` | `text`                                                 | The model's speech as text.                                                 |
-| `tool_call`                                           | `callId`, `name`, `arguments`                          | The model calls a tool. Always emitted, also when a `handler` answers.      |
-| `tool_result`                                         | `callId`, `output`, `isError`, `source`, `durationMs?` | A call was answered. `source` is `handler`, `host` or `timeout`.            |
-| `tool_call_cancelled`                                 | `callIds`                                              | The vendor cancelled pending calls (Gemini `toolCallCancellation`).         |
-| `interrupted`                                         | `playedMs?`                                            | The caller cut the agent off. Queued agent audio is dropped.                |
-| `agent_speaking_start` / `agent_speaking_end`         |                                                        | The agent started or finished writing audio to the outbound track.          |
-| `response_end`                                        | `reason?`                                              | The vendor finished a response. `reason` is the vendor status.              |
-| `conversation_item`                                   | `item`                                                 | A history item was finished or updated.                                     |
-| `vendor_event`                                        | `json`                                                 | A raw vendor message. Only with `rawVendorEvents`.                          |
-| `usage`                                               | `json`                                                 | Usage report from the vendor.                                               |
-| `error`                                               | `code?`, `error?`, `fatal`                             | A vendor or session error. `fatal: true` means the session cannot continue. |
-| `closed`                                              | `reason?`                                              | The session ended. It is always the last event.                             |
+| `type`                                                | Fields                                                 | Fires when                                                                                                                                                             |
+| ----------------------------------------------------- | ------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `session_started`                                     |                                                        | The provider accepted the session.                                                                                                                                     |
+| `user_transcript_partial` / `user_transcript_final`   | `text`                                                 | Caller speech was transcribed. Not every vendor sends partials.                                                                                                        |
+| `agent_transcript_partial` / `agent_transcript_final` | `text`                                                 | The model's speech as text.                                                                                                                                            |
+| `tool_call`                                           | `callId`, `name`, `arguments`                          | The model calls a tool. Always emitted, also when a `handler` answers.                                                                                                 |
+| `tool_result`                                         | `callId`, `output`, `isError`, `source`, `durationMs?` | A call was answered. `source` is `handler`, `host` or `timeout`.                                                                                                       |
+| `tool_call_cancelled`                                 | `callIds`                                              | The vendor cancelled pending calls (Gemini `toolCallCancellation`, Soniox `tool_cancel`, or a Meta delegation that ended `cancelled`, `superseded` or `failed`).       |
+| `interrupted`                                         | `playedMs?`                                            | The caller cut the agent off. Queued agent audio is dropped.                                                                                                           |
+| `agent_speaking_start` / `agent_speaking_end`         |                                                        | The agent started or finished writing audio to the outbound track.                                                                                                     |
+| `response_end`                                        | `reason?`                                              | The vendor finished a response. `reason` is the vendor status.                                                                                                         |
+| `conversation_item`                                   | `item`                                                 | A history item was finished or updated.                                                                                                                                |
+| `vendor_event`                                        | `json`                                                 | A raw vendor message. Only with `rawVendorEvents`.                                                                                                                     |
+| `usage`                                               | `json`                                                 | Usage report from the vendor.                                                                                                                                          |
+| `error`                                               | `code?`, `error?`, `fatal`                             | A vendor or session error. `fatal: true` means the session cannot continue. Codes set by the agent: `push_audio_failed` (see below), `tool_result_too_large` (Soniox). |
+| `closed`                                              | `reason?`                                              | The session ended. It is always the last event.                                                                                                                        |
 
 ### Tools
 
@@ -488,7 +489,11 @@ Tools are JavaScript functions that you declare in `tools`. Two ways to answer a
 - With a `handler`: the SDK parses `arguments` as JSON, awaits `handler(args, { callId })` and sends the result. A string is sent as it is, anything else as JSON. A throw, or arguments that are not valid JSON, becomes an error result (`isError: true`) with the message. Calls may overlap; a slow handler does not block events.
 - Without a `handler`: listen for `tool_call` and call `submitToolResult(callId, output, isError?)` when you have the answer.
 
-`tool_call` listeners run first, so you can log the call before the handler runs. `tool_result` confirms every answer; its `source` is `handler` when your tool `handler` answered, `host` when you called `submitToolResult`, and `timeout` when the agent answered with an error after `toolTimeoutMs`. A call that nobody answers within `toolTimeoutMs` (default 60 s) gets an error result from the agent, so the vendor never waits forever. Meta and OpenAI Live run tools through delegation: set `delegateModel` or accept the catalog default.
+`tool_call` listeners run first, so you can log the call before the handler runs. `tool_result` confirms every answer; its `source` is `handler` when your tool `handler` answered, `host` when you called `submitToolResult`, and `timeout` when the agent answered with an error after `toolTimeoutMs`. A call that nobody answers within `toolTimeoutMs` (default 60 s) gets an error result from the agent, so the vendor never waits forever. Soniox is told the timeout plus 1 s (`timeout_seconds`), so the agent's own error result arrives first. A Soniox tool result over 65,536 bytes is not sent: the vendor gets an error result saying it was too large, and the host gets a non-fatal `error` event with code `tool_result_too_large`. Meta and OpenAI Live run tools through delegation: set `delegateModel` or accept the catalog default.
+
+### Inbound audio errors
+
+Caller audio is pushed to the vendor on a background task, so `start()` and the other calls never reject because of it. When a push fails, the agent emits one non-fatal `error` event with `code: 'push_audio_failed'` and the vendor message, once per session. Treat the event as the signal; there is no rejected promise to catch.
 
 ### Conversation history
 
@@ -508,14 +513,14 @@ Times are milliseconds since `start()`. `textSource` is `vendor_final` when the 
 
 ### Interruption
 
-| Provider                | What happens when the caller talks over the agent                                                                                                                                          |
-| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| OpenAI `gpt-realtime-*` | The server cancels the response on `speech_started`. The agent stops playback and sends `conversation.item.truncate` with the played milliseconds.                                         |
-| OpenAI `gpt-live-*`     | The server handles barge-in and sends no interruption event, so there is no `interrupted` or `response_end`. The agent ends an item when its playback drains.                              |
-| Fish Audio              | The server cancels on `speech_started`. The agent drops buffered playback. Fish ignores truncate, so none is sent.                                                                         |
-| Gemini                  | `serverContent.interrupted` stops playback. `gemini-live-duplex-1` has no interrupted event; barge-in is the model's own.                                                                  |
-| Meta                    | The server cancels and trims. The agent also drops audio that arrives before the next response starts.                                                                                     |
-| Soniox                  | `agent_output_cancel` stops playback. The agent reports playback to Soniox (`position`) about every 250 ms and once more when an output ends; without it Soniox assumes nothing was heard. |
+| Provider                | What happens when the caller talks over the agent                                                                                                                                                                                                                                                                                                            |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| OpenAI `gpt-realtime-*` | The server cancels the response on `speech_started`. The agent stops playback and sends `conversation.item.truncate` with the played milliseconds.                                                                                                                                                                                                           |
+| OpenAI `gpt-live-*`     | The server handles barge-in and sends no interruption event, so there is no `interrupted` or `response_end`. The agent ends an item when its playback drains.                                                                                                                                                                                                |
+| Fish Audio              | The server cancels on `speech_started`. The agent drops buffered playback. Fish ignores truncate, so none is sent.                                                                                                                                                                                                                                           |
+| Gemini                  | `gemini-live-1` (Bidi): `serverContent.interrupted` stops playback. `gemini-live-duplex-1`: the `output.interrupted` event stops playback. Duplex sends no turn boundary, so it emits no `response_end`.                                                                                                                                                     |
+| Meta                    | The server cancels and trims. The agent drops audio that arrives before the next response starts. A barge-in during the tail of the last response, after `response.done` while the agent still plays queued audio, also emits `interrupted`. A delegation that ends `cancelled`, `superseded` or `failed` emits `tool_call_cancelled` for the pending calls. |
+| Soniox                  | `agent_output_cancel` stops playback; `tool_cancel` emits `tool_call_cancelled`. The agent reports playback to Soniox (`position`) about every 250 ms and once more when an output ends; without it Soniox assumes nothing was heard.                                                                                                                        |
 
 ### Debugging
 

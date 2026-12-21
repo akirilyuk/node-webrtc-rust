@@ -168,6 +168,7 @@ export type RealtimeEvent =
   | { type: 'conversation_item'; item: ConversationItem }
   | { type: 'vendor_event'; json: string }
   | { type: 'usage'; json: string }
+  /** `push_audio_failed` is one non-fatal error when pushing caller audio to the vendor fails; it is never a rejected call. */
   | { type: 'error'; code?: string; error?: string; fatal: boolean }
   | { type: 'closed'; reason?: string }
 

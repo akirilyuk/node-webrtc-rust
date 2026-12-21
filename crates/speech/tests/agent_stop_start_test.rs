@@ -504,10 +504,12 @@ async fn dropped_start_leaves_the_agent_stopped() {
     rig.agent.stop().await.unwrap();
 }
 
-/// Blocks every PCM write while set, like a NAPI writer whose outbound track nobody reads.
+/// Blocks every PCM write while `held`, like a NAPI writer whose outbound track nobody reads.
+/// With `hold_after`, a write that was held stays in the writer after `held` is cleared, until
+/// `hold_after` is cleared too.
 #[derive(Default)]
 struct WriterGate {
-    held: Mutex<bool>,
+    state: Mutex<(bool, bool)>,
     released: std::sync::Condvar,
     /// Notified when a write blocks.
     blocked: Notify,
@@ -515,9 +517,61 @@ struct WriterGate {
 
 impl WriterGate {
     fn set(&self, held: bool) {
-        *self.held.lock().unwrap() = held;
+        self.state.lock().unwrap().0 = held;
         self.released.notify_all();
     }
+
+    fn set_hold_after(&self, hold: bool) {
+        self.state.lock().unwrap().1 = hold;
+        self.released.notify_all();
+    }
+
+    fn writer(self: &Arc<Self>) -> PcmWriter {
+        let gate = Arc::clone(self);
+        Arc::new(move |_pcm, _ms| {
+            tokio::task::block_in_place(|| {
+                let mut state = gate.state.lock().unwrap();
+                if !state.0 {
+                    return;
+                }
+                gate.blocked.notify_one();
+                while state.0 || state.1 {
+                    state = gate.released.wait(state).unwrap();
+                }
+            });
+            Ok(())
+        })
+    }
+}
+
+/// Like the test below, in a forced order: the aborted drain worker leaves the writer only
+/// after `start()` has returned, so whatever it does next runs inside the new session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drain_worker_of_an_unhealthy_stop_does_not_act_in_the_new_session() {
+    let gate = Arc::new(WriterGate::default());
+    let mut rig = attached_rig_with_writer(gate.writer()).await;
+    rig.agent.start(None).await.unwrap();
+    rig.start_speaking_for(800).await;
+    gate.set_hold_after(true);
+    gate.set(true);
+    gate.blocked.notified().await;
+
+    let stopped = rig.agent.stop().await;
+    assert!(
+        matches!(stopped, Err(SpeechError::TtsShutdownUnhealthy)),
+        "the drain worker did not end within its bound: {stopped:?}"
+    );
+    gate.set(false);
+    rig.agent.start(None).await.unwrap();
+    let speaking_before_release = rig.agent.agent_speaking_state().await;
+    // The old worker leaves the writer now, inside the new session.
+    gate.set_hold_after(false);
+    assert!(
+        !speaking_before_release,
+        "the new session starts with the agent speaking (state of the ended session)"
+    );
+    rig.turn_with_final("words after an unhealthy stop").await;
+    rig.agent.stop().await.unwrap();
 }
 
 /// The TTS drain worker is stuck in the PCM writer past the join bound, so `stop()` aborts it
@@ -526,20 +580,7 @@ impl WriterGate {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unhealthy_stop_does_not_leave_the_agent_speaking() {
     let gate = Arc::new(WriterGate::default());
-    let writer_gate = Arc::clone(&gate);
-    let writer: PcmWriter = Arc::new(move |_pcm, _ms| {
-        tokio::task::block_in_place(|| {
-            let mut held = writer_gate.held.lock().unwrap();
-            if *held {
-                writer_gate.blocked.notify_one();
-            }
-            while *held {
-                held = writer_gate.released.wait(held).unwrap();
-            }
-        });
-        Ok(())
-    });
-    let mut rig = attached_rig_with_writer(writer).await;
+    let mut rig = attached_rig_with_writer(gate.writer()).await;
     rig.agent.start(None).await.unwrap();
     rig.start_speaking_for(800).await;
     gate.set(true);

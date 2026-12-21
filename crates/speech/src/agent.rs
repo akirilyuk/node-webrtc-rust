@@ -2639,7 +2639,11 @@ impl VoiceAgent {
             Self::join_tts_worker_bounded(synth, "synthesis", &self.tts_shutdown_unhealthy),
             Self::join_tts_worker_bounded(drain, "drain", &self.tts_shutdown_unhealthy),
         );
-        let _ = (synth_join, drain_join);
+        if !synth_join || !drain_join {
+            // An aborted worker cannot end the playback it was in: clear the speaking state
+            // here, so the next session does not start with the agent speaking.
+            Self::end_agent_speaking_inner(&self.inner, false).await;
+        }
 
         {
             let deferred_keys = self.inner.lock().await.deferred_lid_keys();
@@ -2809,13 +2813,14 @@ impl VoiceAgent {
         }
     }
 
+    /// False when the worker did not end within `JOIN_BOUND` (aborted, marked unhealthy).
     async fn join_tts_worker_bounded(
         handle: Option<tokio::task::JoinHandle<()>>,
         name: &str,
         unhealthy: &AtomicBool,
-    ) {
+    ) -> bool {
         let Some(mut handle) = handle else {
-            return;
+            return true;
         };
         const JOIN_BOUND: std::time::Duration = std::time::Duration::from_millis(2_000);
         const ABORT_BOUND: std::time::Duration = std::time::Duration::from_millis(500);
@@ -2824,6 +2829,7 @@ impl VoiceAgent {
                 if let Err(err) = result {
                     voice_debug(format!("TTS {name} worker join error: {err}"));
                 }
+                true
             }
             _ = tokio::time::sleep(JOIN_BOUND) => {
                 handle.abort();
@@ -2837,6 +2843,7 @@ impl VoiceAgent {
                     "TTS {name} worker join timed out after {}ms — marked shutdown unhealthy (recycle)",
                     JOIN_BOUND.as_millis()
                 ));
+                false
             }
         }
     }
@@ -3036,6 +3043,12 @@ impl VoiceAgent {
             .stop_stt_actor_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// True while the agent counts as speaking (`agent_speaking`; tests only).
+    #[doc(hidden)]
+    pub async fn agent_speaking_state(&self) -> bool {
+        self.inner.lock().await.agent_speaking
     }
 
     /// Installs (or clears) the [`LifecycleWaitHook`] (tests only).

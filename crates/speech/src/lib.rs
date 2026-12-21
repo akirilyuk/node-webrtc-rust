@@ -65,6 +65,7 @@ pub mod realtime_conversation;
 pub mod realtime_events;
 pub mod registry;
 pub mod s2s;
+mod s2s_sender;
 pub mod session_recorder;
 #[doc(hidden)]
 pub mod speaker_gate;

@@ -130,6 +130,8 @@ async fn b_inbound_stereo_20ms_pushes_480_samples_at_24k() {
         .process_inbound_pcm(stereo_20ms(), 20)
         .await
         .unwrap();
+    // The sender task pushes after the enqueue.
+    sleep(Duration::from_millis(1)).await;
     let pushes = h.mock.pushes();
     assert_eq!(pushes.len(), 1);
     assert_eq!(pushes[0].len(), 480 * 2);
@@ -774,4 +776,25 @@ async fn w_stop_during_start_closes_provider_and_emits_closed_once() {
     assert_eq!(evs.iter().filter(|e| e.kind == K::Closed).count(), 1);
     assert!(!evs.iter().any(|e| e.kind == K::SessionStarted));
     assert!(!agent.is_running());
+}
+
+#[tokio::test(start_paused = true)]
+async fn n_stalled_provider_push_does_not_block_the_inbound_path() {
+    let mock = MockS2s::new(24_000);
+    mock.set_hang_push(true);
+    let h = harness(mock, |_| {}).await;
+    let t = std::time::Instant::now();
+    // More frames than the sender queue holds: the oldest are dropped, none of the calls waits.
+    for _ in 0..400 {
+        h.agent
+            .process_inbound_pcm(stereo_20ms(), 20)
+            .await
+            .unwrap();
+    }
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "inbound path blocked for {:?}",
+        t.elapsed()
+    );
+    assert!(h.mock.pushes().is_empty());
 }

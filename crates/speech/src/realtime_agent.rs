@@ -25,6 +25,7 @@ use crate::realtime_conversation::{ConversationItem, ConversationLog};
 use crate::realtime_events::{RealtimeEvent, RealtimeEventBus, RealtimeEventKind};
 use crate::registry::VendorRegistry;
 use crate::s2s::{PlaybackReport, S2sOutput, S2sProvider, S2sSessionConfig};
+use crate::s2s_sender::{AudioSender, QUEUE_FRAMES};
 
 /// 20 ms of 48 kHz stereo s16le.
 const FRAME_BYTES: usize = 3840;
@@ -164,6 +165,7 @@ struct Inner {
     last_inbound: Mutex<Instant>,
     inbound: Mutex<Option<Stereo48kToMono>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    sender: Arc<AudioSender>,
 }
 
 /// Output-task local state.
@@ -799,7 +801,16 @@ impl Inner {
 
     // ---- gap filler ----
 
-    async fn run_gap_filler(self: Arc<Self>, provider: Arc<dyn S2sProvider>, rate: u32) {
+    /// Queues inbound audio for the sender task; never awaits the vendor.
+    fn enqueue_audio(&self, pcm: Bytes) {
+        if let Some(n) = self.sender.enqueue(pcm) {
+            let msg = format!("s2s inbound queue full: dropped {n} oldest frame(s)");
+            crate::s2s::s2s_debug("agent", "drop", "inbound_audio", &msg);
+            self.debug_line(&msg);
+        }
+    }
+
+    async fn run_gap_filler(self: Arc<Self>, rate: u32) {
         let silence = Bytes::from(vec![0u8; (rate as usize * FRAME_MS as usize / 1000) * 2]);
         let mut iv = tokio::time::interval(Duration::from_millis(FRAME_MS));
         iv.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -810,7 +821,7 @@ impl Inner {
             }
             let age = lk(&self.last_inbound).elapsed();
             if age > GAP_FILL_AFTER {
-                let _ = provider.push_audio(silence.clone()).await;
+                self.enqueue_audio(silence.clone());
             }
         }
     }
@@ -853,6 +864,7 @@ impl RealtimeVoiceAgent {
                 last_inbound: Mutex::new(Instant::now()),
                 inbound: Mutex::new(None),
                 tasks: Mutex::new(Vec::new()),
+                sender: Arc::new(AudioSender::new(QUEUE_FRAMES)),
             }),
         }
     }
@@ -913,15 +925,22 @@ impl RealtimeVoiceAgent {
         *lk(&inner.t0) = now;
         *lk(&inner.last_inbound) = now;
 
+        let on_push_error = {
+            let inner = inner.clone();
+            move |e: &SpeechError| {
+                if !inner.closed.load(Ordering::SeqCst) {
+                    inner.emit_error("push_audio_failed", &e.to_string(), false);
+                }
+            }
+        };
         let mut spawned = vec![
+            tokio::spawn(inner.sender.clone().run(provider.clone(), on_push_error)),
             tokio::spawn(inner.clone().run_output(provider.clone())),
             tokio::spawn(inner.clone().run_writer(provider.clone(), writer)),
         ];
         if provider.needs_continuous_input() {
             spawned.push(tokio::spawn(
-                inner
-                    .clone()
-                    .run_gap_filler(provider.clone(), format.sample_rate),
+                inner.clone().run_gap_filler(format.sample_rate),
             ));
         }
         {
@@ -966,13 +985,7 @@ impl RealtimeVoiceAgent {
         if mono.is_empty() {
             return Ok(());
         }
-        let provider = inner.provider()?;
-        if let Err(e) = provider.push_audio(Bytes::from(mono)).await {
-            if !inner.closed.load(Ordering::SeqCst) {
-                inner.emit_error("push_audio_failed", &e.to_string(), false);
-            }
-            return Err(e);
-        }
+        inner.enqueue_audio(Bytes::from(mono));
         Ok(())
     }
 

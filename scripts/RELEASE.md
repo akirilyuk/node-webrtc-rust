@@ -124,12 +124,12 @@ flowchart TD
 | 2. Tag `release/X.Y.Z`   | Human                         | Triggers [`.github/workflows/release.yml`](../.github/workflows/release.yml)       |
 | 3. Publish job           | CI                            | npm packages @ `X.Y.Z` (does not commit to `main`)                                 |
 | 4. **Post-release PR**   | CI (`sync-main-package-lock`) | `package-lock.json` + any version alignment from registry                          |
-| 5. Merge post-release PR | CI (auto-merge)               | `main` valid for `npm ci` (human only if checks fail or the branch falls behind)   |
+| 5. Merge post-release PR | CI (auto-merge, App token)    | `main` valid for `npm ci` (human only if checks fail or the branch falls behind)   |
 
 **Checklist after each tag:**
 
 - [ ] Release workflow finished green (including **Publish**).
-- [ ] PR **`chore(ci): sync package-lock after release X.Y.Z`** was created, ran CI, and auto-merged (see Actions run for the tag). Intervene only if checks failed or the branch fell behind `main`.
+- [ ] PR **`chore(ci): sync package-lock after release X.Y.Z`** was created, ran CI, and auto-merged (see Actions run for the tag). Intervene only if checks failed.
 - [ ] Confirm **`Package-lock optional bindings`** job is green on `main` afterward.
 
 Until step 5, `main` may fail the always-on **`validate-package-lock`** CI job — expected.
@@ -185,17 +185,11 @@ Job **`Sync main package-lock (PR)`** in [`release.yml`](../.github/workflows/re
 1. Runs only when **`publish`** succeeded.
 2. Checks out **`main`** (not the tag ref).
 3. Runs [`post-release-sync-main-package-lock.sh`](ci/post-release-sync-main-package-lock.sh) with the tag version.
-4. Opens a PR via [`peter-evans/create-pull-request`](https://github.com/peter-evans/create-pull-request) — branch `chore/post-release-package-lock-X.Y.Z`, labels `dependencies`, `automation`.
+4. Mints a token from the release-bot GitHub App ([`actions/create-github-app-token`](https://github.com/actions/create-github-app-token)) and opens a PR with it via [`peter-evans/create-pull-request`](https://github.com/peter-evans/create-pull-request) — branch `chore/post-release-package-lock-X.Y.Z`, labels `dependencies`, `automation`. Secrets: **`RELEASE_BOT_APP_ID`**, **`RELEASE_BOT_APP_PRIVATE_KEY`**. App permissions: Contents (read and write), Pull requests (read and write), Workflows (read and write); installed only on this repo. If a secret is missing the job fails with a named error (there is no `GITHUB_TOKEN` fallback: that PR cannot merge).
 5. Skips opening a PR if there is no diff.
-6. **Runs CI itself:** `GITHUB_TOKEN` events never start `pull_request` workflows, so the job dispatches `build.yml` on `chore/post-release-package-lock-X.Y.Z` through `actions/github-script` (`createWorkflowDispatch`; `workflow_dispatch` is exempt; the self-hosted runner has no `gh` CLI). The run attaches to the branch head SHA with the same check names the `main` ruleset requires (`Build TypeScript`, `Typecheck & lint`, `Test`), so no close/reopen is needed. Skipped when `REPO_SYNC_PAT` is set (the PAT triggers normal PR CI).
-7. **Auto-merges:** GraphQL `enablePullRequestAutoMerge` with `SQUASH` via `actions/github-script` (repo has `allow_auto_merge` and `delete_branch_on_merge`). The ruleset uses strict up-to-date checks: if `main` moves before checks finish, the PR waits until the branch is updated (`gh pr update-branch <n>` or the UI button, then re-dispatch `build.yml` on the branch).
-
-**Trade-off:** a merge made by `GITHUB_TOKEN` auto-merge does not trigger `push` workflows, so [`build-main.yml`](../.github/workflows/build-main.yml) does not run for that merge commit. `build-main.yml` has no `workflow_dispatch`; the next real push to `main` runs it. The lockfile-only change is covered by `validate-package-lock` on the PR run.
-
-Requires workflow permission **`pull-requests: write`**. If the org disables **“Allow GitHub Actions to create and approve pull requests”**, `GITHUB_TOKEN` cannot open the PR (the branch may still be pushed). Fix one of:
-
-1. **Repo Settings → Actions → General** — enable **Allow GitHub Actions to create and approve pull requests**, or
-2. Add repo secret **`REPO_SYNC_PAT`** (classic PAT with `repo` scope) — `release.yml` uses it for `create-pull-request`.
+6. **Normal PR CI:** a push by the App starts the regular `pull_request` run of `build.yml` (no `action_required` wait, no dispatch; checks from a dispatched run do not count for a PR). The `main` ruleset requires the `Test` check.
+7. **Auto-merges:** GraphQL `enablePullRequestAutoMerge` with `SQUASH` via `actions/github-script` (repo has `allow_auto_merge` and `delete_branch_on_merge`). A merge made by the App's auto-merge is an App event, so [`build-main.yml`](../.github/workflows/build-main.yml) runs on it.
+8. **Janitor:** [`scripts/ci/lock-pr-janitor.cjs`](ci/lock-pr-janitor.cjs) runs in the release job right after the PR is opened and hourly from [`lock-pr-janitor.yml`](../.github/workflows/lock-pr-janitor.yml) (GitHub-hosted runner). It keeps the newest open lock PR (highest version), closes older ones with "superseded by #N" and deletes their branches, enables auto-merge on the kept PR if it is off, and calls `update-branch` (with the App token, which starts PR CI) when the kept PR is BEHIND, which can only happen if the ruleset turns strict again.
 
 If automation fails, open the PR manually from branch `chore/post-release-package-lock-X.Y.Z` (compare link is printed in the failed workflow log).
 
@@ -288,9 +282,9 @@ The segment after `release/` must match committed `package.json` versions. CI us
 2. **Test** — format, lint, typecheck, `cargo test`, `npm test` (with coturn)
 3. **Publish** — stage artifacts, bump versions in workspace, build TS, publish to npm (including `@node-webrtc-rust/helpers`)
 4. **GitHub Release** — creates a release with the matching section from `CHANGELOG.md`
-5. **Sync main package-lock** — checks out `main`, runs [`post-release-sync-main-package-lock.sh`](ci/post-release-sync-main-package-lock.sh), opens PR `chore/post-release-package-lock-X.Y.Z` → `main`, dispatches `build.yml` on it, and enables auto-merge
+5. **Sync main package-lock** — checks out `main`, runs [`post-release-sync-main-package-lock.sh`](ci/post-release-sync-main-package-lock.sh), opens PR `chore/post-release-package-lock-X.Y.Z` → `main` with the release-bot App token (normal `pull_request` CI), enables auto-merge, and closes superseded lock PRs
 
-Required secrets: **`NPM_TOKEN`**, **`GITHUB_TOKEN`** (publish, release, and automated PR).
+Required secrets: **`NPM_TOKEN`**, **`GITHUB_TOKEN`** (publish, release), **`RELEASE_BOT_APP_ID`** and **`RELEASE_BOT_APP_PRIVATE_KEY`** (automated lock PR).
 
 Release prep PR bumps git `package.json` versions; the **post-release PR** updates `package-lock.json` from npm so `main` stays valid for `npm ci`. Merge that PR promptly after each tag.
 
@@ -415,7 +409,7 @@ Dry-run publish packaging on a PR: the **Publish (dry-run)** job in [Build & Tes
 | `main` red after release prep, before post-release PR    | Expected until **`chore/post-release-package-lock-X.Y.Z`** merges. Do not “fix” by hand-editing stubs.                                                                                                                    |
 | `bump-workspace-versions.sh` fails on refresh            | Use `SKIP_LOCK_REFRESH=1` before publish; run `post-release-sync-main-package-lock.sh` after publish.                                                                                                                     |
 | Release **Typecheck & lint** fails after a green prep PR | PR quality skipped `eslint .`. Run `bash scripts/ci/run-pr-quality.sh` on latest `main`; fix and merge **before** tagging. Do not retag the failed SHA.                                                                   |
-| No post-release PR after tag                             | Check Release workflow job **Sync main package-lock**; verify `publish` succeeded and `pull-requests: write` permission. Re-run locally: `bash scripts/ci/post-release-sync-main-package-lock.sh X.Y.Z` on `main`.        |
+| No post-release PR after tag                             | Check Release workflow job **Sync main package-lock**; verify `publish` succeeded and the release-bot App secrets/installation. Re-run locally: `bash scripts/ci/post-release-sync-main-package-lock.sh X.Y.Z` on `main`.        |
 | Post-release PR conflicts                                | Rebase branch on `main`, or close bot PR and run sync script locally.                                                                                                                                                     |
 | `shopt: not found` in CI                                 | Linux container steps use `shell: bash`                                                                                                                                                                                   |
 | `EOTP` / 2FA on npm                                      | Re-run local script with `--otp=123456`                                                                                                                                                                                   |

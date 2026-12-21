@@ -8,11 +8,6 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Added
-
-- **speech:** four new vendors. STT: `inworld` (Realtime STT-1.5 WebSocket, `INWORLD_API_KEY`), `soniox` (real-time `stt-rt-v6` WebSocket, `SONIOX_API_KEY`) and `speechify` (Homer dictation WebSocket, English only, private beta, `SPEECHIFY_API_KEY`). TTS: `gradium` (streaming WebSocket, `GRADIUM_API_KEY`, a `voice` id is required). New crates `vendor-inworld`, `vendor-soniox`, `vendor-speechify` and `vendor-gradium`, `SttVendor` / `TtsVendor` variants, NAPI enums, SDK provider unions, `voice-catalog` entries, and the `inworld`, `soniox`, `speechify` and `gradium` example presets (`start:live:<id>`). Default models come from the catalog.
-- **speech:** new models on existing vendors. Deepgram Flux STT (`flux-general-*` over `/v2/listen`); ElevenLabs `eleven_v4` and `eleven_v4_turbo` (Text to Dialogue socket, websocket transport only) and `scribe_v3_live`; Mistral Voxtral 3.1 (`voxtral-mini-transcribe-realtime-3-1`, `voxtral-mini-tts-3-1`) plus batch STT (`voxtral-mini-transcribe-3-1`, `voxtral-small-transcribe-3-1`, `POST /v1/audio/transcriptions`); Fish Audio `s3-pro` and `s3-pro-free`. For Mistral STT, `transport` `auto` or unset follows the model: batch ids use `http`, realtime ids use `websocket`.
-
 ## [0.31.0] - 2026-12-21
 
 ### Added

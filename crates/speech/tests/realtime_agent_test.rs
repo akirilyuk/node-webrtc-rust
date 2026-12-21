@@ -7,7 +7,8 @@ use bytes::Bytes;
 use node_webrtc_rust_speech::s2s::{S2sOutput, S2sSessionConfig, S2sVendor};
 use node_webrtc_rust_speech::{
     ConversationItem, RealtimeEvent, RealtimeEventKind as K, RealtimeVoiceAgent,
-    RealtimeVoiceAgentConfig, TextSource, ToolCallAnswer, ToolHandler, VendorRegistry,
+    RealtimeVoiceAgentConfig, TextSource, ToolCallAnswer, ToolHandler, ToolResultSource,
+    VendorRegistry,
 };
 use node_webrtc_rust_vendor_mock::{MockS2s, MockS2sFactory};
 use tokio::sync::broadcast;
@@ -721,4 +722,56 @@ async fn v_interrupt_after_natural_end_sends_no_extra_done() {
         .collect();
     assert_eq!(done.len(), 1, "{reports:?}");
     assert_eq!(done[0].played_ms, 240);
+}
+
+#[tokio::test(start_paused = true)]
+async fn v_handler_sourced_submit_is_reported_as_handler() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(tool_call("c1"));
+    sleep(Duration::from_millis(10)).await;
+    h.agent
+        .submit_tool_result_from("c1", "ok", false, ToolResultSource::Handler)
+        .await
+        .unwrap();
+    let evs = drain(&mut h.rx);
+    let res = evs.iter().find(|e| e.kind == K::ToolResult).unwrap();
+    assert_eq!(res.source.as_deref(), Some("handler"));
+    let item = h
+        .agent
+        .conversation()
+        .into_iter()
+        .find_map(|i| match i {
+            ConversationItem::ToolCall { source, .. } => Some(source),
+            _ => None,
+        })
+        .expect("tool_call item");
+    assert_eq!(item.as_deref(), Some("handler"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn w_stop_during_start_closes_provider_and_emits_closed_once() {
+    let mock = MockS2s::new(24_000);
+    mock.set_open_delay(Duration::from_millis(500));
+    let mut reg = VendorRegistry::new();
+    reg.register_s2s(
+        S2sVendor::Openai,
+        Arc::new(MockS2sFactory::new(mock.clone())),
+    );
+    let cfg = RealtimeVoiceAgentConfig::new(S2sSessionConfig::new(S2sVendor::Openai));
+    let agent = Arc::new(RealtimeVoiceAgent::new(cfg, Arc::new(reg)));
+    agent.attach(Arc::new(|_, _| Ok(())));
+    let mut rx = agent.subscribe_events();
+    let starter = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.start().await })
+    };
+    sleep(Duration::from_millis(100)).await;
+    agent.stop().await.unwrap();
+    let err = starter.await.unwrap().expect_err("start must fail");
+    assert!(err.to_string().contains("stopped during start"), "{err}");
+    assert!(mock.is_closed());
+    let evs = drain(&mut rx);
+    assert_eq!(evs.iter().filter(|e| e.kind == K::Closed).count(), 1);
+    assert!(!evs.iter().any(|e| e.kind == K::SessionStarted));
+    assert!(!agent.is_running());
 }

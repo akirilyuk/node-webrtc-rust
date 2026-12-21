@@ -1034,7 +1034,7 @@ export declare class JsRealtimeVoiceAgent {
    * queue is drained. Use from one consumer only.
    */
   pullEvent(): Promise<JsRealtimeEvent | null>
-  submitToolResult(callId: string, output: string, isError?: boolean | undefined | null): Promise<void>
+  submitToolResult(callId: string, output: string, isError?: boolean | undefined | null, source?: string | undefined | null): Promise<void>
   /** Snapshot of the conversation log (open items included), in start order. */
   conversation(): Array<JsConversationItem>
   stop(): Promise<void>

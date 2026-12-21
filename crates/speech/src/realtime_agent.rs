@@ -56,6 +56,25 @@ pub struct ToolCallAnswer {
 /// Native hook for Rust hosts and Rust live tests; the bindings do not use it.
 pub type ToolHandler = Arc<dyn Fn(ToolCallRequest) -> BoxFuture<ToolCallAnswer> + Send + Sync>;
 
+/// Who answered a tool call, as reported in `tool_result.source`. `timeout` is only ever set by
+/// the agent itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolResultSource {
+    /// The host called `submit_tool_result`.
+    Host,
+    /// A tool handler (the SDK's per-tool `handler`) produced the answer.
+    Handler,
+}
+
+impl ToolResultSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Host => "host",
+            Self::Handler => "handler",
+        }
+    }
+}
+
 /// [`RealtimeVoiceAgent`] settings.
 #[derive(Debug, Clone)]
 pub struct RealtimeVoiceAgentConfig {
@@ -874,12 +893,25 @@ impl RealtimeVoiceAgent {
         let factory = inner.registry.s2s(session.vendor)?;
         let provider = factory.create(&session)?;
         provider.open(&session).await?;
+        // Set before the stop check, so a concurrent `stop` finds it too.
+        *lk(&inner.provider) = Some(provider.clone());
+        if inner.stopped.load(Ordering::SeqCst) {
+            // `stop` ran while `open` was in flight and found nothing to close.
+            if tokio::time::timeout(CLOSE_BOUND, provider.close())
+                .await
+                .is_err()
+            {
+                inner.debug_line("s2s close timed out after 2s");
+            }
+            inner.end_session();
+            inner.emit_closed("stopped");
+            return Err(SpeechError::Config("stopped during start".into()));
+        }
         let format = provider.input_format();
         *lk(&inner.inbound) = Some(Stereo48kToMono::new(format.sample_rate)?);
         let now = Instant::now();
         *lk(&inner.t0) = now;
         *lk(&inner.last_inbound) = now;
-        *lk(&inner.provider) = Some(provider.clone());
 
         let mut tasks = lk(&inner.tasks);
         tasks.push(tokio::spawn(inner.clone().run_output(provider.clone())));
@@ -932,8 +964,21 @@ impl RealtimeVoiceAgent {
         output: &str,
         is_error: bool,
     ) -> SpeechResult<()> {
+        self.submit_tool_result_from(call_id, output, is_error, ToolResultSource::Host)
+            .await
+    }
+
+    /// Like [`Self::submit_tool_result`], with the `source` reported in `tool_result` and the
+    /// conversation item.
+    pub async fn submit_tool_result_from(
+        &self,
+        call_id: &str,
+        output: &str,
+        is_error: bool,
+        source: ToolResultSource,
+    ) -> SpeechResult<()> {
         self.inner
-            .answer(call_id, output, is_error, "host", true)
+            .answer(call_id, output, is_error, source.as_str(), true)
             .await
     }
 

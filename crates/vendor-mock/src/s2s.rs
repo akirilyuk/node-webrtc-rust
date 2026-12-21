@@ -25,6 +25,7 @@ struct State {
     opened: Mutex<Option<S2sSessionConfig>>,
     closed: AtomicBool,
     hang_close: AtomicBool,
+    open_delay_ms: std::sync::atomic::AtomicU64,
     input_rate: u32,
     continuous: AtomicBool,
     emits_response_end: AtomicBool,
@@ -51,6 +52,7 @@ impl MockS2s {
                 opened: Mutex::new(None),
                 closed: AtomicBool::new(false),
                 hang_close: AtomicBool::new(false),
+                open_delay_ms: std::sync::atomic::AtomicU64::new(0),
                 input_rate,
                 continuous: AtomicBool::new(false),
                 emits_response_end: AtomicBool::new(true),
@@ -97,6 +99,13 @@ impl MockS2s {
         self.state.closed.load(Ordering::SeqCst)
     }
 
+    /// Makes `open` wait this long before it resolves.
+    pub fn set_open_delay(&self, delay: Duration) {
+        self.state
+            .open_delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+
     pub fn set_hang_close(&self, hang: bool) {
         self.state.hang_close.store(hang, Ordering::SeqCst);
     }
@@ -124,6 +133,10 @@ impl S2sProvider for MockS2s {
     }
 
     async fn open(&self, cfg: &S2sSessionConfig) -> SpeechResult<()> {
+        let delay = self.state.open_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
         *self.state.opened.lock().unwrap() = Some(cfg.clone());
         Ok(())
     }

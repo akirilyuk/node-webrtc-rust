@@ -110,7 +110,7 @@ pub use pipeline::{
 };
 pub use realtime_agent::{
     BoxFuture, RealtimeVoiceAgent, RealtimeVoiceAgentConfig, ToolCallAnswer, ToolCallRequest,
-    ToolHandler,
+    ToolHandler, ToolResultSource,
 };
 pub use realtime_conversation::{ConversationItem, TextSource};
 pub use realtime_events::{RealtimeEvent, RealtimeEventBus, RealtimeEventKind};

@@ -10,8 +10,8 @@ use napi_derive::napi;
 use node_webrtc_rust_mixer::{Frame, FRAME_BYTES};
 use node_webrtc_rust_speech::inbound_pump::{spawn_inbound_pump, InboundPumpHandles, InboundRead};
 use node_webrtc_rust_speech::{
-    ConversationItem, PcmWriter, RealtimeEvent, RealtimeVoiceAgent, RealtimeVoiceAgentConfig,
-    S2sSessionConfig, S2sTool, S2sVendor,
+    ConversationItem, PcmWriter, RealtimeEvent, RealtimeEventKind, RealtimeVoiceAgent,
+    RealtimeVoiceAgentConfig, S2sSessionConfig, S2sTool, S2sVendor, ToolResultSource,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -291,12 +291,18 @@ pub(crate) async fn forward_realtime_events(
     mut rx: broadcast::Receiver<RealtimeEvent>,
     tx: mpsc::UnboundedSender<RealtimeEvent>,
     lagged: Arc<AtomicU64>,
+    closed_forwarded: Arc<AtomicBool>,
 ) {
     loop {
         match rx.recv().await {
             Ok(event) => {
+                let is_closed = event.kind == RealtimeEventKind::Closed;
                 if tx.send(event).is_err() {
                     break;
+                }
+                // Only after the event is queued: `pull_event` may end once it sees this.
+                if is_closed {
+                    closed_forwarded.store(true, Ordering::SeqCst);
                 }
             }
             Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -305,6 +311,17 @@ pub(crate) async fn forward_realtime_events(
             }
             Err(broadcast::error::RecvError::Closed) => break,
         }
+    }
+}
+
+/// `host` (default) or `handler`. `timeout` is set by the agent only.
+fn parse_tool_result_source(source: Option<&str>) -> Result<ToolResultSource> {
+    match source {
+        None | Some("host") => Ok(ToolResultSource::Host),
+        Some("handler") => Ok(ToolResultSource::Handler),
+        Some(other) => Err(Error::from_reason(format!(
+            "invalid tool result source '{other}' (expected 'host' or 'handler')"
+        ))),
     }
 }
 
@@ -353,6 +370,8 @@ pub struct JsRealtimeVoiceAgent {
     >,
     /// Broadcast events lost before the forwarder (never expected: the forwarder is native).
     events_lagged: Arc<AtomicU64>,
+    /// Set once a `closed` event is in `events_rx`. Ends `pull_event` after the queue drains.
+    closed_forwarded: Arc<AtomicBool>,
     native_inbound: std::sync::Mutex<Option<InboundPumpHandles>>,
 }
 
@@ -382,6 +401,7 @@ impl JsRealtimeVoiceAgent {
             events_rx: Arc::new(tokio::sync::Mutex::new(events_rx)),
             forwarder_init: std::sync::Mutex::new(Some((bus_rx, events_tx))),
             events_lagged: Arc::new(AtomicU64::new(0)),
+            closed_forwarded: Arc::new(AtomicBool::new(false)),
             native_inbound: std::sync::Mutex::new(None),
         })
     }
@@ -435,9 +455,14 @@ impl JsRealtimeVoiceAgent {
                 rx,
                 tx,
                 Arc::clone(&self.events_lagged),
+                Arc::clone(&self.closed_forwarded),
             ));
         }
-        self.inner.start().await.map_err(speech_err)?;
+        if let Err(e) = self.inner.start().await {
+            // A failed start leaves the agent unstarted, so `attach` is allowed again.
+            self.starting.store(false, Ordering::SeqCst);
+            return Err(speech_err(e));
+        }
         self.started.store(true, Ordering::SeqCst);
         Ok(())
     }
@@ -518,9 +543,10 @@ impl JsRealtimeVoiceAgent {
     #[napi]
     pub async fn pull_event(&self) -> Result<Option<JsRealtimeEvent>> {
         let mut rx = self.events_rx.lock().await;
+        // Not `is_running()`: that turns false when `stop` begins, up to 2 s before `closed`.
         let ended = || {
-            let started = self.started.load(Ordering::SeqCst);
-            self.stopped.load(Ordering::SeqCst) || (started && !self.inner.is_running())
+            self.closed_forwarded.load(Ordering::SeqCst)
+                || (self.stopped.load(Ordering::SeqCst) && !self.started.load(Ordering::SeqCst))
         };
         Ok(next_event(&mut rx, PULL_SLICE, ended)
             .await
@@ -533,9 +559,11 @@ impl JsRealtimeVoiceAgent {
         call_id: String,
         output: String,
         is_error: Option<bool>,
+        source: Option<String>,
     ) -> Result<()> {
+        let source = parse_tool_result_source(source.as_deref())?;
         self.inner
-            .submit_tool_result(&call_id, &output, is_error.unwrap_or(false))
+            .submit_tool_result_from(&call_id, &output, is_error.unwrap_or(false), source)
             .await
             .map_err(speech_err)
     }
@@ -643,7 +671,7 @@ mod tests {
             btx.send(ev(i)).unwrap();
         }
         drop(btx);
-        forward_realtime_events(brx, tx, Arc::clone(&lagged)).await;
+        forward_realtime_events(brx, tx, Arc::clone(&lagged), Arc::default()).await;
         for i in 0..3 {
             assert_eq!(rx.recv().await.unwrap().text, Some(i.to_string()));
         }
@@ -657,7 +685,7 @@ mod tests {
             btx.send(ev(i)).unwrap();
         }
         drop(btx);
-        forward_realtime_events(brx, tx, Arc::clone(&lagged)).await;
+        forward_realtime_events(brx, tx, Arc::clone(&lagged), Arc::default()).await;
         assert_eq!(lagged.load(Ordering::Relaxed), 2);
         for i in 2..6 {
             assert_eq!(rx.recv().await.unwrap().text, Some(i.to_string()));
@@ -715,5 +743,49 @@ mod tests {
         assert_eq!(js.event_type, "tool_call");
         assert_eq!(js.call_id.as_deref(), Some("c1"));
         assert!(js.fatal.is_none() && js.call_ids.is_none());
+    }
+
+    #[tokio::test]
+    async fn forwarder_marks_closed_only_after_it_is_queued() {
+        let (btx, brx) = broadcast::channel(4);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let flag = Arc::new(AtomicBool::new(false));
+        btx.send(ev(1)).unwrap();
+        btx.send(RealtimeEvent::new(RealtimeEventKind::Closed))
+            .unwrap();
+        drop(btx);
+        forward_realtime_events(brx, tx, Arc::default(), Arc::clone(&flag)).await;
+        assert!(flag.load(Ordering::SeqCst));
+        assert_eq!(rx.try_recv().unwrap().kind, RealtimeEventKind::Usage);
+        assert_eq!(rx.try_recv().unwrap().kind, RealtimeEventKind::Closed);
+    }
+
+    #[tokio::test]
+    async fn pull_does_not_end_while_stop_is_still_closing() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            tx.send(RealtimeEvent::new(RealtimeEventKind::Closed))
+                .unwrap();
+        });
+        // `closed_forwarded` is still false, so the end check never fires.
+        let got = next_event(&mut rx, Duration::from_millis(10), || false).await;
+        assert_eq!(got.map(|e| e.kind), Some(RealtimeEventKind::Closed));
+    }
+
+    #[test]
+    fn tool_result_source_accepts_host_and_handler_only() {
+        assert_eq!(
+            parse_tool_result_source(None).unwrap(),
+            ToolResultSource::Host
+        );
+        assert_eq!(
+            parse_tool_result_source(Some("handler")).unwrap(),
+            ToolResultSource::Handler
+        );
+        let Err(err) = parse_tool_result_source(Some("timeout")) else {
+            panic!("timeout must be rejected");
+        };
+        assert!(err.reason.contains("timeout"));
     }
 }

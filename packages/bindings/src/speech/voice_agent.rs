@@ -61,13 +61,21 @@ pub struct JsVoiceAgent {
     stop_notify: Arc<Notify>,
     /// Set by `stop()`, cleared by `start()`: a late `next_speech_event` must not wait forever.
     stopped: AtomicBool,
-    /// Raised on entry of every `start()` and `stop()`. `start()` clears `stopped` on entry;
-    /// `stop()` (and a failed `start()`) sets it after the native call returned, and only while
-    /// no later call entered: the agent runs `start()` and `stop()` one after the other, so the
-    /// flag ends as the last call left the agent.
-    lifecycle_generation: AtomicU64,
+    /// Held around each native `start()`/`stop()` call and the `stopped` update after it, so the
+    /// flag is written in the order the native calls ran.
+    lifecycle: Mutex<()>,
+    /// `start()` calls that entered and did not return yet. `start()` clears `stopped` on entry;
+    /// after each native call `stopped` becomes `!is_running() && starts_pending == 0`, so it ends
+    /// as the last native call left the agent and a start still to run keeps it clear.
+    starts_pending: AtomicU64,
     /// Native inbound PCM loop task (see `start_native_inbound`).
     native_inbound: std::sync::Mutex<Option<InboundPumpHandles>>,
+    /// Test hook: notified when a `stop()` has entered, before its native call.
+    #[cfg(test)]
+    stop_entered_hook: Notify,
+    /// Test hook: notified when a `start()` must wait for `lifecycle`.
+    #[cfg(test)]
+    start_waiting_hook: Notify,
 }
 
 /// Moves every bus event into `tx` in order. The bus holds 256 events, so this must keep
@@ -133,8 +141,13 @@ impl JsVoiceAgent {
             events_lagged: Arc::new(AtomicU64::new(0)),
             stop_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
-            lifecycle_generation: AtomicU64::new(0),
+            lifecycle: Mutex::new(()),
+            starts_pending: AtomicU64::new(0),
             native_inbound: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            stop_entered_hook: Notify::new(),
+            #[cfg(test)]
+            start_waiting_hook: Notify::new(),
         })
     }
 
@@ -179,7 +192,7 @@ impl JsVoiceAgent {
 
     #[napi]
     pub async fn start(&self, session_context: Option<JsVoiceSessionContext>) -> Result<()> {
-        let generation = self.lifecycle_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.starts_pending.fetch_add(1, Ordering::SeqCst);
         // Cleared on entry: a consumer that awaits `next_speech_event` while the start runs keeps
         // waiting for the new session's events.
         self.stopped.store(false, Ordering::SeqCst);
@@ -188,33 +201,50 @@ impl JsVoiceAgent {
         if let Some((rx, tx)) = init {
             napi::bindgen_prelude::spawn(forward_events(rx, tx, Arc::clone(&self.events_lagged)));
         }
+        let lifecycle = match self.lifecycle.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                #[cfg(test)]
+                self.start_waiting_hook.notify_one();
+                self.lifecycle.lock().await
+            }
+        };
         let result = self
             .inner
             .start(session_context.map(Into::into))
             .await
             .map_err(speech_err);
-        // A failed start leaves the agent stopped: a waiting consumer ends, unless a later
-        // `start()`/`stop()` entered meanwhile.
-        if result.is_err() && self.lifecycle_generation.load(Ordering::SeqCst) == generation {
-            self.stopped.store(true, Ordering::SeqCst);
+        self.starts_pending.fetch_sub(1, Ordering::SeqCst);
+        // A failed start leaves the agent stopped: a waiting consumer ends, unless another
+        // `start()` entered meanwhile.
+        self.update_stopped();
+        drop(lifecycle);
+        result
+    }
+
+    /// Under `lifecycle`, after a native call: `stopped` follows the agent unless a `start()` is
+    /// still to run; wakes a waiting `next_speech_event` when it became true.
+    fn update_stopped(&self) {
+        let stopped = !self.inner.is_running() && self.starts_pending.load(Ordering::SeqCst) == 0;
+        let was = self.stopped.swap(stopped, Ordering::SeqCst);
+        if stopped && !was {
             self.stop_notify.notify_waiters();
         }
-        result
     }
 
     #[napi]
     pub async fn stop(&self) -> Result<()> {
-        let generation = self.lifecycle_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        #[cfg(test)]
+        self.stop_entered_hook.notify_one();
         if let Ok(mut slot) = self.native_inbound.lock() {
             if let Some(handles) = slot.take() {
                 handles.abort();
             }
         }
+        let lifecycle = self.lifecycle.lock().await;
         let result = self.inner.stop().await.map_err(speech_err);
-        if self.lifecycle_generation.load(Ordering::SeqCst) == generation {
-            self.stopped.store(true, Ordering::SeqCst);
-            self.stop_notify.notify_waiters();
-        }
+        self.update_stopped();
+        drop(lifecycle);
         result
     }
 
@@ -821,8 +851,11 @@ mod tests {
             events_lagged: Arc::new(AtomicU64::new(0)),
             stop_notify: Arc::new(tokio::sync::Notify::new()),
             stopped: std::sync::atomic::AtomicBool::new(false),
-            lifecycle_generation: AtomicU64::new(0),
+            lifecycle: tokio::sync::Mutex::new(()),
+            starts_pending: AtomicU64::new(0),
             native_inbound: std::sync::Mutex::new(None),
+            stop_entered_hook: Notify::new(),
+            start_waiting_hook: Notify::new(),
         }
     }
 
@@ -842,11 +875,7 @@ mod tests {
             .unwrap();
         js.start(None).await.unwrap();
 
-        let (entered, go, waiting) = (
-            Arc::new(Notify::new()),
-            Arc::new(Notify::new()),
-            Arc::new(Notify::new()),
-        );
+        let (entered, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         let (hook_entered, hook_go) = (Arc::clone(&entered), Arc::clone(&go));
         js.inner.set_stop_stt_actor_hook(Some(Arc::new(move || {
             let (entered, go) = (Arc::clone(&hook_entered), Arc::clone(&hook_go));
@@ -855,21 +884,17 @@ mod tests {
                 go.notified().await;
             })
         })));
-        let hook_waiting = Arc::clone(&waiting);
-        js.inner
-            .set_lifecycle_wait_hook(Some(Arc::new(move || hook_waiting.notify_one())));
-
         let stopping = Arc::clone(&js);
         let stop = tokio::spawn(async move { stopping.stop().await });
         entered.notified().await;
         js.inner.set_stop_stt_actor_hook(None);
         let starting = Arc::clone(&js);
         let start = tokio::spawn(async move { starting.start(None).await });
-        waiting.notified().await;
+        // The start waits for the stop (wrapper lock, held around the native stop).
+        js.start_waiting_hook.notified().await;
         go.notify_one();
         stop.await.unwrap().unwrap();
         start.await.unwrap().unwrap();
-        js.inner.set_lifecycle_wait_hook(None);
         assert!(js.inner.is_running());
 
         let feeding = Arc::clone(&js);
@@ -904,6 +929,31 @@ mod tests {
             "next_speech_event resolved null while the new session runs"
         );
         js.stop().await.unwrap();
+    }
+
+    /// `stop()` enters first, `start()` second, but the native agent runs the start first and
+    /// the stop second (the test holds the stop between its entry and its native call). The
+    /// agent ends stopped, so `stopped` must say so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // The held `native_inbound` guard is the barrier that holds the stop.
+    #[allow(clippy::await_holding_lock)]
+    async fn stop_entered_before_start_but_run_after_it_leaves_the_flag_set() {
+        let (js, _hold) = held_agent().await;
+        // The stop waits right after its entry, before its native call.
+        let slot = js.native_inbound.lock().unwrap();
+        let stopping = Arc::clone(&js);
+        let stop = tokio::spawn(async move { stopping.stop().await });
+        // Forced order: the stop has entered before the start enters.
+        js.stop_entered_hook.notified().await;
+        js.start(None).await.unwrap();
+        assert!(js.inner.is_running());
+        drop(slot);
+        stop.await.unwrap().unwrap();
+        assert!(!js.inner.is_running(), "the stop ran last");
+        assert!(
+            js.stopped.load(Ordering::SeqCst),
+            "the agent is stopped but `stopped` is false"
+        );
     }
 
     #[test]

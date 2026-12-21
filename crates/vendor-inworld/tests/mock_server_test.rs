@@ -107,7 +107,12 @@ async fn next_transcript(provider: &mut dyn SttProvider) -> SttTranscript {
 
 /// Interim "he" on the first audio frame of a turn; with `answer_end_turn` a final "hello" on
 /// `endTurn`.
-async fn turn_server(mut ws: Ws, seen: Arc<Mutex<Seen>>, answer_end_turn: bool) {
+async fn turn_server(
+    mut ws: Ws,
+    seen: Arc<Mutex<Seen>>,
+    answer_end_turn: bool,
+    between_turns: bool,
+) {
     let mut audio_in_turn = false;
     while let Some(Ok(msg)) = ws.next().await {
         match msg {
@@ -124,6 +129,12 @@ async fn turn_server(mut ws: Ws, seen: Arc<Mutex<Seen>>, answer_end_turn: bool) 
                     audio_in_turn = false;
                     if answer_end_turn {
                         ws.send(transcription("hello", true)).await.unwrap();
+                        if between_turns {
+                            ws.send(Message::Ping(Bytes::new())).await.unwrap();
+                            ws.send(Message::Text(r#"{"result":{"speechStopped":{}}}"#.into()))
+                                .await
+                                .unwrap();
+                        }
                     }
                 }
             }
@@ -135,7 +146,7 @@ async fn turn_server(mut ws: Ws, seen: Arc<Mutex<Seen>>, answer_end_turn: bool) 
 
 #[tokio::test]
 async fn handshake_header_and_first_frame_with_language() {
-    let mock = start(|ws, seen| turn_server(ws, seen, true)).await;
+    let mock = start(|ws, seen| turn_server(ws, seen, true, false)).await;
     let mut provider = stt(&mock.endpoint, Some("de"));
     provider.start().await.unwrap();
     provider
@@ -175,7 +186,7 @@ async fn handshake_header_and_first_frame_with_language() {
 
 #[tokio::test]
 async fn first_frame_has_no_language_when_unset() {
-    let mock = start(|ws, seen| turn_server(ws, seen, true)).await;
+    let mock = start(|ws, seen| turn_server(ws, seen, true, false)).await;
     let mut provider = stt(&mock.endpoint, None);
     provider.start().await.unwrap();
     provider
@@ -193,7 +204,7 @@ async fn first_frame_has_no_language_when_unset() {
 
 #[tokio::test]
 async fn interim_then_final_on_end_turn() {
-    let mock = start(|ws, seen| turn_server(ws, seen, true)).await;
+    let mock = start(|ws, seen| turn_server(ws, seen, true, false)).await;
     let mut provider = stt(&mock.endpoint, None);
     provider.start().await.unwrap();
     assert_eq!(provider.last_transport().as_deref(), Some("ws"));
@@ -235,8 +246,43 @@ async fn interim_then_final_on_end_turn() {
 }
 
 #[tokio::test]
+async fn two_turns_survive_a_ping_and_an_ignored_frame_between_them() {
+    let mock = start(|ws, seen| turn_server(ws, seen, true, true)).await;
+    let mut provider = stt(&mock.endpoint, None);
+    provider.start().await.unwrap();
+    for _ in 0..2 {
+        provider
+            .push_audio(Bytes::from_static(&[1u8; 640]))
+            .await
+            .unwrap();
+        assert_eq!(
+            next_transcript(provider.as_mut()).await,
+            SttTranscript::Partial("he".into())
+        );
+        tokio::time::timeout(BOUND, provider.finalize_utterance())
+            .await
+            .expect("finalize hung")
+            .unwrap();
+        assert_eq!(
+            next_transcript(provider.as_mut()).await,
+            SttTranscript::Final("hello".into())
+        );
+    }
+    assert!(provider.stream_alive());
+    {
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.binary, 2);
+        assert_eq!(
+            seen.texts.iter().filter(|t| t.contains("endTurn")).count(),
+            2
+        );
+    }
+    provider.stop().await.unwrap();
+}
+
+#[tokio::test]
 async fn unanswered_end_turn_returns_within_five_seconds() {
-    let mock = start(|ws, seen| turn_server(ws, seen, false)).await;
+    let mock = start(|ws, seen| turn_server(ws, seen, false, false)).await;
     let mut provider = stt(&mock.endpoint, None);
     provider.start().await.unwrap();
     provider
@@ -315,6 +361,7 @@ async fn stop_returns_even_when_the_server_never_answers_the_close() {
         .await
         .expect("stop hung")
         .unwrap();
+    assert!(!provider.stream_alive());
 }
 
 #[test]

@@ -307,6 +307,7 @@ impl SttProvider for InworldStt {
                 task.abort();
             }
         }
+        self.alive.store(false, Ordering::SeqCst);
         Ok(())
     }
 

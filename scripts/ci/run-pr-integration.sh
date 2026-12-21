@@ -152,7 +152,7 @@ if suite_enabled rust; then
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-mistral" -- \
     cargo test -p node-webrtc-rust-vendor-mistral --features live --lib --test live_endpoints --test stt_mock_server_test --test tts_mock_server_test --test batch_stt_mock_server_test -- --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-inworld" -- \
-    cargo test -p node-webrtc-rust-vendor-inworld --features live --lib --test mock_server_test
+    cargo test -p node-webrtc-rust-vendor-inworld --features live --lib --test mock_server_test -- --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-soniox" -- \
     cargo test -p node-webrtc-rust-vendor-soniox --features live --lib --test mock_server_test
   # Cloud vendors with a pooled HTTP client (HTTP pool reuse, last_transport, timeout bounds) and

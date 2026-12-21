@@ -192,6 +192,26 @@ struct ReaderCtx {
     st: MapState,
 }
 
+/// Queues `delegation.response.create` without blocking. A full or closed queue is reported as a
+/// non-fatal `send_stalled` error instead of being dropped silently.
+fn queue_response_create(tx: &mpsc::Sender<Command>) -> Option<S2sOutput> {
+    match tx.try_send(Command::Text(protocol::response_create_frame().to_string())) {
+        Ok(()) => None,
+        Err(e) => Some(S2sOutput::Error {
+            code: Some("send_stalled".into()),
+            message: match e {
+                mpsc::error::TrySendError::Full(_) => {
+                    "meta s2s send stalled: delegation.response.create not queued".into()
+                }
+                mpsc::error::TrySendError::Closed(_) => {
+                    "meta s2s websocket closed: delegation.response.create not queued".into()
+                }
+            },
+            fatal: false,
+        }),
+    }
+}
+
 fn handle_frame(shared: &Shared, ctx: &mut ReaderCtx, v: &Value) -> Vec<S2sOutput> {
     let mut out = Vec::new();
     if ctx.raw {
@@ -235,9 +255,9 @@ fn handle_frame(shared: &Shared, ctx: &mut ReaderCtx, v: &Value) -> Vec<S2sOutpu
                 t.paused = false;
                 t.sent = false;
                 // Never await in the reader: the create frame is queued without blocking.
-                let _ = ctx
-                    .cmd_tx
-                    .try_send(Command::Text(protocol::response_create_frame().to_string()));
+                if let Some(e) = queue_response_create(&ctx.cmd_tx) {
+                    out.push(e);
+                }
             }
         }
     }
@@ -558,5 +578,35 @@ impl S2sProvider for MetaSession {
         }
         inner.shared.alive.store(false, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_create_on_a_full_queue_reports_send_stalled() {
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(queue_response_create(&tx).is_none());
+        match queue_response_create(&tx) {
+            Some(S2sOutput::Error { code, fatal, .. }) => {
+                assert_eq!(code.as_deref(), Some("send_stalled"));
+                assert!(!fatal);
+            }
+            other => panic!("expected send_stalled, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn response_create_on_a_closed_queue_reports_send_stalled() {
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        match queue_response_create(&tx) {
+            Some(S2sOutput::Error { code, .. }) => {
+                assert_eq!(code.as_deref(), Some("send_stalled"))
+            }
+            other => panic!("expected send_stalled, got {other:?}"),
+        }
     }
 }

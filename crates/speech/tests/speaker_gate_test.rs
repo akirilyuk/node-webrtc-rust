@@ -4892,10 +4892,18 @@ async fn final_waiting_for_verdict_is_emitted_before_stop_returns() {
         "the waiting final is emitted before stop() returns"
     );
     assert_eq!(rig.agent.speaker_gate_finals_pending(), 0);
+    let old_id = rig.log[base..stopped_at]
+        .iter()
+        .find(|e| e.kind == SpeechEventKind::UserSpeechFinal)
+        .and_then(|e| e.utterance_id.clone())
+        .expect("the old final carries its utterance id");
     // The held check may finish now; its verdict belongs to the stopped session.
+    let applied = rig.agent.speaker_gate_verdicts_applied();
     release.notify_one();
 
     rig.agent.start(None).await.unwrap();
+    // The released check's verdict has gone through the verdict handler.
+    wait_verdicts_applied(&rig, applied + 1).await;
     rig.utterance("next words", 20).await;
     rig.drain();
     let later: Vec<_> = rig.log[stopped_at..]
@@ -4907,6 +4915,15 @@ async fn final_waiting_for_verdict_is_emitted_before_stop_returns() {
         later,
         vec![Some("next words".to_string())],
         "only the new turn's final comes after stop() returned"
+    );
+    let of_old: Vec<_> = rig.log[stopped_at..]
+        .iter()
+        .filter(|e| e.utterance_id.as_deref() == Some(old_id.as_str()))
+        .map(|e| e.kind)
+        .collect();
+    assert!(
+        of_old.is_empty(),
+        "events of the old utterance after stop() returned: {of_old:?}"
     );
     rig.agent.stop().await.unwrap();
 }

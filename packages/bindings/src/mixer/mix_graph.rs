@@ -574,32 +574,48 @@ impl JsMixGraph {
     }
 
     /// Writes `frames` mixed frames (queued TTS or silence), optionally paced at 20 ms.
-    #[napi]
-    pub async fn burst_native_pump(
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn burst_native_pump(
         &self,
+        env: Env,
         listener_id: String,
         frames: u32,
         paced: bool,
-    ) -> Result<()> {
-        let Some(tx) = self.pump_sender(&listener_id)? else {
-            return Ok(());
+    ) -> Result<JsObject> {
+        let done_rx = self.request_burst(&listener_id, frames, paced)?;
+        env.execute_tokio_future(
+            async move {
+                if let Some(done_rx) = done_rx {
+                    let bound = PUMP_FRAME * frames + Duration::from_secs(2);
+                    if tokio::time::timeout(bound, done_rx).await.is_err() {
+                        log::warn!("native mix pump burst timed out listener={listener_id}");
+                    }
+                }
+                Ok(())
+            },
+            |env, ()| env.get_undefined(),
+        )
+    }
+
+    /// Queues `PumpCmd::Burst` on the calling thread (ordering as for `request_pause`).
+    fn request_burst(
+        &self,
+        listener_id: &str,
+        frames: u32,
+        paced: bool,
+    ) -> Result<Option<tokio::sync::oneshot::Receiver<()>>> {
+        let Some(tx) = self.pump_sender(listener_id)? else {
+            return Ok(None);
         };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        if tx
+        Ok(tx
             .send(PumpCmd::Burst {
                 frames,
                 paced,
                 done: done_tx,
             })
-            .is_err()
-        {
-            return Ok(());
-        }
-        let bound = PUMP_FRAME * frames + Duration::from_secs(2);
-        if tokio::time::timeout(bound, done_rx).await.is_err() {
-            log::warn!("native mix pump burst timed out listener={listener_id}");
-        }
-        Ok(())
+            .ok()
+            .map(|()| done_rx))
     }
 
     /// Discards queued native TTS (barge-in); returns the discarded frame count.
@@ -740,5 +756,32 @@ mod tests {
             });
         }
         assert_eq!(order, ["pause", "resume"]);
+    }
+
+    /// A burst requested and not yet awaited must reach the pump before a later resume
+    /// (`burst_native_pump` needs a JS `Env`; it queues through `request_burst`).
+    #[test]
+    fn burst_requested_before_resume_reaches_the_pump_first() {
+        let graph = JsMixGraph::new();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        graph.pumps.lock().unwrap().insert(
+            "l".to_string(),
+            NativeMixPump {
+                cmd_tx,
+                queue: Arc::new(NativeTtsQueue::new()),
+                stats: Arc::new(Default::default()),
+            },
+        );
+        let _done = graph.request_burst("l", 1, false).unwrap();
+        graph.resume_native_pump("l".to_string()).unwrap();
+        let mut order = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            order.push(match cmd {
+                PumpCmd::Burst { .. } => "burst",
+                PumpCmd::Resume => "resume",
+                _ => "other",
+            });
+        }
+        assert_eq!(order, ["burst", "resume"]);
     }
 }

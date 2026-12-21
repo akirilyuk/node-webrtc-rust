@@ -3801,6 +3801,7 @@ dependencies = [
  "node-webrtc-rust-vendor-s2s-gemini",
  "node-webrtc-rust-vendor-s2s-meta",
  "node-webrtc-rust-vendor-s2s-openai",
+ "node-webrtc-rust-vendor-s2s-soniox",
  "node-webrtc-rust-vendor-sherpa-onnx",
  "node-webrtc-rust-vendor-soniox",
  "node-webrtc-rust-vendor-speechify",
@@ -4264,6 +4265,24 @@ dependencies = [
  "node-webrtc-rust-speech",
  "node-webrtc-rust-vendor-live-support",
  "node-webrtc-rust-voice-catalog",
+ "rustls 0.23.40",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "node-webrtc-rust-vendor-s2s-soniox"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "node-webrtc-rust-speech",
+ "node-webrtc-rust-vendor-live-support",
+ "node-webrtc-rust-voice-catalog",
+ "reqwest 0.12.28",
  "rustls 0.23.40",
  "serde_json",
  "tokio",

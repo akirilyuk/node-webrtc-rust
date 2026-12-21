@@ -22,6 +22,7 @@ crates/vendor-s2s-openai/* rust,node
 crates/vendor-s2s-fishaudio/* rust,node
 crates/vendor-s2s-gemini/* rust,node
 crates/vendor-s2s-meta/* rust,node
+crates/vendor-s2s-soniox/* rust,node
 crates/vendor-speechify/* rust,node
 crates/vendor-gradium/* rust,node
 crates/vendor-google/* rust,node

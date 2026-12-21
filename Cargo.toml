@@ -23,6 +23,7 @@ members = [
     "crates/vendor-s2s-fishaudio",
     "crates/vendor-s2s-gemini",
     "crates/vendor-s2s-meta",
+    "crates/vendor-s2s-soniox",
     "crates/vendor-speechify",
     "crates/vendor-gradium",
     "crates/vendor-groq",

@@ -3797,6 +3797,8 @@ dependencies = [
  "node-webrtc-rust-vendor-mistral",
  "node-webrtc-rust-vendor-mock",
  "node-webrtc-rust-vendor-openai",
+ "node-webrtc-rust-vendor-s2s-fishaudio",
+ "node-webrtc-rust-vendor-s2s-openai",
  "node-webrtc-rust-vendor-sherpa-onnx",
  "node-webrtc-rust-vendor-soniox",
  "node-webrtc-rust-vendor-speechify",

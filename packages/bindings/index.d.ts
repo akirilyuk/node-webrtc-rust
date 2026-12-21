@@ -274,6 +274,83 @@ export declare function decodeOggOpus(ogg: Buffer, sampleRate?: number | undefin
  * the load. Rejects when `modelPath` is missing or not a Whisper bundle directory.
  */
 export declare function preloadLanguageId(config: JsLanguageIdConfig): Promise<void>
+export const enum JsS2sVendor {
+  Openai = 'openai',
+  Fishaudio = 'fishaudio',
+  Gemini = 'gemini',
+  Meta = 'meta',
+  Soniox = 'soniox'
+}
+/** A function tool declared to the vendor; the host executes it. */
+export interface JsS2STool {
+  name: string
+  description: string
+  /** JSON Schema of the arguments, as a JSON string. */
+  parametersJson: string
+}
+/** No `Debug`: carries `apiKey`. */
+export interface JsRealtimeVoiceAgentConfig {
+  vendor: JsS2sVendor
+  model?: string
+  voice?: string
+  instructions?: string
+  language?: string
+  tools?: Array<JsS2STool>
+  apiKey?: string
+  endpoint?: string
+  delegateModel?: string
+  userTranscripts?: boolean
+  toolTimeoutMs?: number
+  postSpeechSilenceMs?: number
+  debug?: boolean
+  rawVendorEvents?: boolean
+  conversationMaxItems?: number
+}
+/**
+ * One history item. `kind` is `user`, `agent` or `tool_call`. For `tool_call`,
+ * `startedAtMs` is the call time and `endedAtMs` the answer time.
+ */
+export interface JsConversationItem {
+  kind: string
+  id: string
+  text?: string
+  heardText?: string
+  interrupted?: boolean
+  playedMs?: number
+  textSource?: string
+  callId?: string
+  name?: string
+  arguments?: string
+  output?: string
+  isError?: boolean
+  source?: string
+  cancelled?: boolean
+  startedAtMs: number
+  endedAtMs?: number
+}
+/** One event. `type` is the snake_case event kind; only the fields that belong to it are set. */
+export interface JsRealtimeEvent {
+  type: string
+  text?: string
+  isFinal?: boolean
+  callId?: string
+  name?: string
+  arguments?: string
+  output?: string
+  isError?: boolean
+  durationMs?: number
+  source?: string
+  callIds?: Array<string>
+  playedMs?: number
+  interrupted?: boolean
+  item?: JsConversationItem
+  json?: string
+  code?: string
+  error?: string
+  /** `error` only: the session cannot continue. */
+  fatal?: boolean
+  reason?: string
+}
 /** Export format for {@link JsSessionRecorder.finalize}. */
 export const enum JsSessionAudioFormat {
   Wav = 'Wav',
@@ -939,6 +1016,29 @@ export declare class JsRtpTransceiver {
   get receiver(): JsRtpReceiver
   setDirection(direction: string): Promise<void>
   stop(): Promise<void>
+}
+/** Speech-to-speech session for one peer connection. */
+export declare class JsRealtimeVoiceAgent {
+  constructor(config: JsRealtimeVoiceAgentConfig)
+  /** Attaches the outbound local audio track the agent speaks into. */
+  attach(outboundTrack: JsLocalAudioTrack): void
+  start(): Promise<void>
+  /**
+   * Runs the inbound PCM loop natively: reads `track`, pushes frames into `mix_graph` for
+   * `participant_id` (unless globally muted), notifies the track's read tee and feeds the
+   * agent. Call after `start`.
+   */
+  startNativeInbound(track: JsMediaStreamTrack, mixGraph?: JsMixGraph | undefined | null, participantId?: string | undefined | null): void
+  /**
+   * Next event, in order. Resolves `null` once the session is stopped or closed and the
+   * queue is drained. Use from one consumer only.
+   */
+  pullEvent(): Promise<JsRealtimeEvent | null>
+  submitToolResult(callId: string, output: string, isError?: boolean | undefined | null): Promise<void>
+  /** Snapshot of the conversation log (open items included), in start order. */
+  conversation(): Array<JsConversationItem>
+  stop(): Promise<void>
+  isRunning(): boolean
 }
 /** Vendor-agnostic stereo session recorder (L=outbound, R=inbound @ 48 kHz). */
 export declare class JsSessionRecorder {

@@ -477,9 +477,12 @@ impl MixGraph {
     /// source into its current snapshot (catching up when late, capped at
     /// `MAX_CATCHUP_TICKS`).
     ///
-    /// A longer gap (an idle period) resyncs the clock to `now` and processes exactly one
-    /// tick: frames queued meanwhile play in order on the following ticks, and any backlog
-    /// is slimmed by the queue's shrink rule (counted as compressed, never skipped).
+    /// A longer gap (an idle period or a stall) resyncs the clock to the newest grid point at
+    /// or before `now` and processes exactly one tick: frames queued meanwhile play in order
+    /// on the following ticks, and any backlog is slimmed by the queue's shrink rule (counted
+    /// as compressed, never skipped). Keeping the 20 ms grid keeps every listener's render
+    /// phase: a clock set to `now` would take the phase of whichever listener rendered first,
+    /// and another listener's next slot would map onto the tick it just heard.
     pub fn advance_to(&mut self, now: Instant) {
         let Some(clock) = self.clock else {
             self.clock = Some(now);
@@ -490,13 +493,8 @@ impl MixGraph {
         if ticks == 0 {
             return;
         }
-        let run = if ticks > MAX_CATCHUP_TICKS {
-            self.clock = Some(now);
-            1
-        } else {
-            self.clock = Some(clock + tick * ticks as u32);
-            ticks
-        };
+        self.clock = Some(clock + tick * ticks as u32);
+        let run = if ticks > MAX_CATCHUP_TICKS { 1 } else { ticks };
         for slot in self.inputs.values_mut() {
             for _ in 0..run {
                 let frame = slot.queue.pop();
@@ -1968,8 +1966,8 @@ mod tests {
     #[test]
     fn listeners_with_different_render_phases_never_repeat_a_frame() {
         // Two listeners render 14 ms apart on their own timers. After an idle gap the
-        // later-phase one ("s") resyncs the clock first; the earlier-phase one ("l") then
-        // renders a slot that lies before the clock and must not play ahead of its time.
+        // later-phase one ("s") resyncs the clock first; the clock keeps its 20 ms grid, so
+        // the earlier-phase one ("l") is on time at its next slot and hears the newest tick.
         let mut graph = MixGraph::new();
         graph.add_input("talker");
         for l in ["s", "l"] {
@@ -1988,8 +1986,8 @@ mod tests {
             // "s" is due 14 ms after each "l" slot, but "l" fires first in the next slot.
             graph.render_output("s", t1 + ms(14 + 20 * k));
         }
-        let expected: Vec<i16> = std::iter::once(0)
-            .chain((0..5).map(|i| first_sample(&graph_pan(1_000 + 100 * i))))
+        let expected: Vec<i16> = (0..6)
+            .map(|i| first_sample(&graph_pan(1_000 + 100 * i)))
             .collect();
         assert_eq!(heard, expected, "one frame per slot, none repeated");
     }

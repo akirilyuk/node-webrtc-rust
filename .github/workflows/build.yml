@@ -13,9 +13,8 @@ on:
   # opened with the release-bot App token so pull_request runs normally (scripts/RELEASE.md).
   workflow_dispatch:
 
-# One run per branch: release.yml dispatches this workflow on bot lock-sync PR branches and the
-# same branch can also get pull_request runs; keying on the branch (and head repo, so fork PRs with
-# the same branch name do not cancel each other) makes the newer run cancel the older one.
+# One run per branch/PR: keying on the branch (and head repo, so fork PRs with the same branch
+# name do not cancel each other) makes the newer run cancel the older one.
 concurrency:
   group: build-pr-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.head_ref || github.ref_name }}
   cancel-in-progress: true

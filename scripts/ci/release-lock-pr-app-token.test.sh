@@ -26,18 +26,18 @@ check_files() {
   fi
   fail() { echo "FAIL: $1" >&2; rc=1; }
 
-  printf '%s\n' "$block" | grep -q 'actions/create-github-app-token@' || fail "job does not use actions/create-github-app-token"
-  printf '%s\n' "$block" | grep -q 'secrets.RELEASE_BOT_APP_ID' || fail "job does not use secrets.RELEASE_BOT_APP_ID"
+  grep -q 'actions/create-github-app-token@' <<<"$block" || fail "job does not use actions/create-github-app-token"
+  grep -q 'secrets.RELEASE_BOT_APP_ID' <<<"$block" || fail "job does not use secrets.RELEASE_BOT_APP_ID"
   tok="$(printf '%s\n' "$block" | awk '
     /uses: peter-evans\/create-pull-request@/ { on = 1; next }
     on && /^      - / { exit }
     on && /^          token:/ { sub(/^          token:[ ]*/, ""); print; exit }
   ')"
   [ "$tok" = '${{ steps.app-token.outputs.token }}' ] || fail "create-pull-request token is not the App token (got: ${tok:-none})"
-  if printf '%s\n' "$block" | grep -q 'createWorkflowDispatch'; then fail "job still uses createWorkflowDispatch"; fi
-  if printf '%s\n' "$block" | grep -q 'github\.token'; then fail "job still uses github.token"; fi
-  if printf '%s\n' "$block" | grep -q 'REPO_SYNC_PAT'; then fail "job still uses REPO_SYNC_PAT"; fi
-  printf '%s\n' "$block" | grep -q 'lock-pr-janitor\.cjs' || fail "job does not run lock-pr-janitor.cjs"
+  if grep -q 'createWorkflowDispatch' <<<"$block"; then fail "job still uses createWorkflowDispatch"; fi
+  if grep -q 'github\.token' <<<"$block"; then fail "job still uses github.token"; fi
+  if grep -q 'REPO_SYNC_PAT' <<<"$block"; then fail "job still uses REPO_SYNC_PAT"; fi
+  grep -q 'lock-pr-janitor\.cjs' <<<"$block" || fail "job does not run lock-pr-janitor.cjs"
 
   if [ ! -f "$janitor" ]; then
     fail "janitor workflow missing: $janitor"

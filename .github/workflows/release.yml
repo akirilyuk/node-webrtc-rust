@@ -685,10 +685,9 @@ jobs:
       # run do not count for a PR, so the PR is opened with the release-bot App token.
       # The self-hosted runner has no gh CLI, so API calls go through actions/github-script.
 
-      # Squash-merge automatically once required checks pass (and the branch is up to
-      # date: the ruleset has strict_required_status_checks_policy). Needs repo
+      # Auto-merge squash-merges once the required checks pass. Needs repo
       # allow_auto_merge=true; the head branch is deleted by repo delete_branch_on_merge.
-      # If main moves first, auto-merge waits until the branch is updated.
+      # If the PR falls BEHIND, the lock-pr-janitor updates the branch.
       - name: Enable auto-merge
         if: steps.open_pr.outputs.pull-request-number != '' && steps.open_pr.outputs.pull-request-operation != 'closed'
         uses: actions/github-script@v7

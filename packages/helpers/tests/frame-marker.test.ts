@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 
 import {
   analyseSequence,
+  attributeMissing,
   detectIndex,
   FrameMarkerGenerator,
   MARKER_FRAME_BYTES,
@@ -314,6 +315,74 @@ describe('frame-marker helper', () => {
       }
       expect(detectIndex(f)).toBe(i)
     }
+  })
+
+  describe('attributeMissing', () => {
+    const all = (except: number[] = []) =>
+      Array.from({ length: 20 }, (_, i) => i).filter((i) => !except.includes(i))
+    const pair = (reason: string, a: number, b: number) => ({ reason, kind: 'pair', a, b })
+    const range = (a: number, b: number) => ({ reason: 'skipped', kind: 'range', a, b })
+
+    it('a complete burst has nothing to attribute', () => {
+      const r = attributeMissing(all(), 20, 100, [])
+      expect(r.lost).toEqual([])
+      expect(r.accounted).toEqual([])
+    })
+
+    it('a frame missing with no log entry and no stand-in is lost', () => {
+      const r = attributeMissing(all([7]), 20, 100, [])
+      expect(r.lost).toEqual([{ indices: [7], standIns: 0 }])
+    })
+
+    it('a skip range covers its seqs (offset by base) and a heard seq in it is reported', () => {
+      expect(attributeMissing(all([5, 6, 7]), 20, 100, [range(105, 107)]).lost).toEqual([])
+      expect(attributeMissing(all([5, 6]), 20, 100, [range(105, 107)]).heardInSkipped).toEqual([7])
+    })
+
+    it('a pair covers the missing side when the other side was heard, either side', () => {
+      expect(attributeMissing(all([8]), 20, 100, [pair('merged', 107, 108)]).lost).toEqual([])
+      expect(attributeMissing(all([7]), 20, 100, [pair('compressed', 107, 108)]).lost).toEqual([])
+    })
+
+    it('a pair with both sides missing is lost unless a stand-in explains one side', () => {
+      const log = [pair('overflow', 107, 108)]
+      expect(attributeMissing(all([7, 8]), 20, 100, log).lost).toEqual([
+        { indices: [7, 8], standIns: 0 },
+      ])
+      const withStandIn: DetectedIndex[] = [...all().slice(0, 7), 'ambiguous', ...all().slice(9)]
+      expect(attributeMissing(withStandIn, 20, 100, log).lost).toEqual([])
+    })
+
+    it('stacked merges: three pairs over four seqs in one ambiguous frame account for all four', () => {
+      // A listener catch-up of two queue-slimmed ticks (stalled run, seed 1, bunched-3x20).
+      const log = [
+        pair('compressed', 107, 108),
+        pair('compressed', 109, 110),
+        pair('merged', 108, 109),
+      ]
+      const stacked: DetectedIndex[] = [...all().slice(0, 7), 'ambiguous', ...all().slice(11)]
+      expect(attributeMissing(stacked, 20, 100, log).lost).toEqual([])
+      // One pair fewer leaves one index no merge explains.
+      expect(attributeMissing(stacked, 20, 100, log.slice(0, 2)).lost).toEqual([
+        { indices: [7, 8, 9, 10], standIns: 1 },
+      ])
+    })
+
+    it('an ambiguous frame stands in for one missing index of its gap, not for five', () => {
+      const one: DetectedIndex[] = [...all().slice(0, 7), 'ambiguous', ...all().slice(8)]
+      expect(attributeMissing(one, 20, 100, []).lost).toEqual([])
+      const five: DetectedIndex[] = [...all().slice(0, 7), 'ambiguous', ...all().slice(12)]
+      expect(attributeMissing(five, 20, 100, []).lost).toEqual([
+        { indices: [7, 8, 9, 10, 11], standIns: 1 },
+      ])
+    })
+
+    it('missing markers at the stream end need a log entry or an ambiguous frame', () => {
+      expect(attributeMissing(all([18, 19]), 20, 100, []).lost).toEqual([
+        { indices: [18, 19], standIns: 0 },
+      ])
+      expect(attributeMissing(all([18, 19]), 20, 100, [range(118, 119)]).lost).toEqual([])
+    })
   })
 
   // Opus encode/decode survival is exercised by session-pod-mix-frame-continuity.integration.test.ts

@@ -331,7 +331,7 @@ async fn paced_input_has_no_gaps_or_duplicates() {
         r.span
     );
     assert!(
-        r.played + merged >= FRAMES - CODEC_SLACK,
+        heard_enough(r.played, merged),
         "heard too few markers: {r:?} {s:?}"
     );
     assert_accounting(&o);
@@ -427,6 +427,55 @@ fn merged_frames(s: &SourceStats) -> u64 {
     s.compressed + s.overflow_compressed + s.listener_catchup_compressed + s.listener_skipped
 }
 
+/// Whether `played` advancing markers are enough for a stream of `FRAMES` source frames with
+/// `merged` counted merges.
+///
+/// Each source frame is heard as its own marker unless a merge or the codec edges hide it. One
+/// merge (`merged_frames`: a queue compression, a listener catch-up merge or a skipped tick)
+/// cross-fades the frame it absorbs into its neighbour, and the output frame is ambiguous: the
+/// absorbed index and the neighbour's index are both not heard. So a merge costs up to two
+/// markers, and `played >= FRAMES - 2 * merged - CODEC_SLACK`. The old bound
+/// `played + merged + CODEC_SLACK >= FRAMES` charged one marker per merge and failed a stream
+/// of separate merges that lost nothing (`eight_separate_merges_lose_no_frame`).
+fn heard_enough(played: u64, merged: u64) -> bool {
+    played + 2 * merged + CODEC_SLACK >= FRAMES
+}
+
+/// A stream of `FRAMES` markers with eight separate merges, each of two adjacent frames into
+/// one ambiguous frame: nothing is lost, the analyser reports one gap per merge, and 16
+/// markers are not heard. The old bound (one marker per merge) failed it wrongly: 134 + 8 + 6 =
+/// 148 < 150.
+#[test]
+fn eight_separate_merges_lose_no_frame() {
+    let mut seq = Vec::new();
+    let mut i = 0;
+    while i < FRAMES {
+        if i % 15 == 5 && i < 8 * 15 {
+            seq.push(Detected::Ambiguous);
+            i += 2;
+        } else {
+            seq.push(Detected::Index(i as usize));
+            i += 1;
+        }
+    }
+    let merged = 8;
+    let r = analyze_with(
+        &seq,
+        AnalyzeOptions {
+            merged_frames: merged,
+            ..AnalyzeOptions::default()
+        },
+    );
+    assert_eq!(r.gaps, merged, "{r:?}");
+    assert_eq!(r.ambiguous, merged, "{r:?}");
+    assert_eq!(r.played, FRAMES - 2 * merged, "{r:?}");
+    assert!(
+        r.played + merged + CODEC_SLACK < FRAMES,
+        "the old bound should reject it: {r:?}"
+    );
+    assert!(heard_enough(r.played, merged), "{r:?}");
+}
+
 /// Gaps are allowed only as counted compression or listener catch-up, duplicates only as
 /// counted concealment, ambiguous (merged) frames only where a merge happened, the marker
 /// never walks further than the source did, and no marker may vanish.
@@ -455,7 +504,7 @@ fn assert_continuity(o: &Outcome) {
         "unexplained ambiguous frames: {r:?} {s:?}"
     );
     assert!(
-        r.played + merged + CODEC_SLACK >= FRAMES,
+        heard_enough(r.played, merged),
         "frames vanished: heard {} of {FRAMES}, {s:?}",
         r.played
     );

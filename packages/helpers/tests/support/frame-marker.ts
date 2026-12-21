@@ -186,6 +186,7 @@ export interface AnalyseOptions {
   listenerSkippedFrames?: number
 }
 
+/** Cumulative per-source mix counters (the numeric fields of `MixStats` the bounds use). */
 /**
  * Indices one output frame can absorb when listener catch-up merges two compressed ticks
  * (pop compression; overflow can stack more).
@@ -278,4 +279,135 @@ export function analyseSequence(
   })
   out.trailingDuplicates = pendingDups
   return out
+}
+
+/** One entry of the native mix accounting log (`AudioMixGraph.__testMixAccountingLog`). */
+export interface AccountingEntryLike {
+  reason: string
+  /** `pair`: `a` and `b` merged into one frame; `range`: every seq in `a..=b` was not heard. */
+  kind: string
+  a: number
+  b: number
+}
+
+/** Result of {@link attributeMissing}: every marker index of the burst that is not explained. */
+export interface Attribution {
+  /** Marker indices heard (0-based within the burst). */
+  heard: number[]
+  /** Marker indices not heard and inside a skip range. */
+  accounted: number[]
+  /** Not heard, not in the log and not stood in for: lost, one entry per gap `{indices, standIns}`. */
+  lost: Array<{ indices: number[]; standIns: number }>
+  /** Heard markers that the log names as skipped (a test bug or a wrong log). */
+  heardInSkipped: number[]
+}
+
+/**
+ * Attributes every marker index `0..sent-1` of one burst that the listener did not hear.
+ *
+ * Marker `i` was the source's push seq `base + i` (`base` = `mixStats.pushed` read before the
+ * burst's first write). An index is accounted when its seq lies in a `range` entry (a listener
+ * skip). A `pair` entry (a merge: queue slimming, overflow, or listener catch-up) put two frames
+ * into one, so it accounts for exactly one missing side, either one (the analyser may decode
+ * either side of a cross-fade through Opus). Merges stack: a listener catch-up of two
+ * queue-slimmed ticks is three pairs over four seqs in one output frame, so pairs are matched to
+ * missing indices (each pair to at most one index of its own) rather than judged one by one.
+ * Per gap between two heard markers the analyser's tolerance applies unchanged: each ambiguous
+ * or interior-silent frame stands in for one missing index. Whatever is left is lost.
+ */
+export function attributeMissing(
+  detected: readonly DetectedIndex[],
+  sent: number,
+  base: number,
+  log: readonly AccountingEntryLike[],
+): Attribution {
+  const heardSet = new Set<number>()
+  for (const d of detected) if (typeof d === 'number' && d < sent) heardSet.add(d)
+  const skipped = new Set<number>()
+  const pairs: Array<[number, number]> = []
+  for (const e of log) {
+    const a = e.a - base
+    const b = e.b - base
+    if (e.kind === 'range') {
+      for (let i = Math.max(0, a); i <= Math.min(sent - 1, b); i++) skipped.add(i)
+    } else if (e.kind === 'pair' && (a >= 0 || b >= 0) && (a < sent || b < sent)) {
+      pairs.push([a, b])
+    }
+  }
+  // Gaps between heard markers, with the unknown frames inside each (stand-ins). Unknown frames
+  // before the first marker count only when ambiguous (silence there is the stream not started).
+  const gaps: Array<{ missing: number[]; unknown: number }> = []
+  let prev = -1
+  let unknown = 0
+  let lastMarkerPos = -1
+  detected.forEach((d, pos) => {
+    if (typeof d === 'number' && d < sent) lastMarkerPos = pos
+  })
+  detected.forEach((d, pos) => {
+    if (pos > lastMarkerPos) {
+      if (d === 'ambiguous') unknown++
+      return
+    }
+    if (d === 'ambiguous' || (d === 'silence' && prev >= 0)) {
+      unknown++
+      return
+    }
+    if (typeof d !== 'number' || d >= sent) return
+    if (d > prev) {
+      const missing: number[] = []
+      for (let i = prev + 1; i < d; i++) if (!heardSet.has(i)) missing.push(i)
+      gaps.push({ missing, unknown })
+      prev = d
+    }
+    unknown = 0
+  })
+  const tail: number[] = []
+  for (let i = prev + 1; i < sent; i++) if (!heardSet.has(i)) tail.push(i)
+  gaps.push({ missing: tail, unknown })
+
+  const accounted: number[] = []
+  const lost: Attribution['lost'] = []
+  for (const g of gaps) {
+    const rest: number[] = []
+    for (const i of g.missing) {
+      if (skipped.has(i)) accounted.push(i)
+      else rest.push(i)
+    }
+    if (rest.length === 0) continue
+    const matched = matchPairs(rest, pairs)
+    if (rest.length - matched > g.unknown) lost.push({ indices: rest, standIns: g.unknown })
+  }
+  const heardInSkipped = [...heardSet].filter((i) => skipped.has(i)).sort((x, y) => x - y)
+  return {
+    heard: [...heardSet].sort((x, y) => x - y),
+    accounted: accounted.sort((x, y) => x - y),
+    lost,
+    heardInSkipped,
+  }
+}
+
+/**
+ * Maximum matching of missing indices to pair entries that contain them (each pair hides one
+ * frame, so it explains at most one index). Augmenting paths (Kuhn); sizes are a few hundred.
+ */
+function matchPairs(missing: readonly number[], pairs: ReadonlyArray<[number, number]>): number {
+  const candidates = missing.map((i) =>
+    pairs.flatMap(([a, b], k) => (a === i || b === i ? [k] : [])),
+  )
+  const owner = new Map<number, number>()
+  const tryAssign = (m: number, seen: Set<number>): boolean => {
+    for (const k of candidates[m]!) {
+      if (seen.has(k)) continue
+      seen.add(k)
+      const prev = owner.get(k)
+      if (prev === undefined || tryAssign(prev, seen)) {
+        owner.set(k, m)
+        return true
+      }
+    }
+    return false
+  }
+  let matched = 0
+  for (let m = 0; m < missing.length; m++) if (tryAssign(m, new Set())) matched++
+  return matched
 }

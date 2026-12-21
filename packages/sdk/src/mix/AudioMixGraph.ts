@@ -225,6 +225,18 @@ export class AudioMixGraph {
     return this.native.mixStats(participantId) ?? null
   }
 
+  /**
+   * @internal Test-only, not public API: pushed frames of `sourceId` that `listenerId` did not
+   * hear on its own (queue merges plus that listener's merges and skips), from bounded rings.
+   * Used by the mix continuity tests to attribute every missing frame.
+   */
+  __testMixAccountingLog(
+    listenerId: string,
+    sourceId: string,
+  ): Array<{ reason: string; kind: string; a: number; b: number }> {
+    return this.native.__testMixAccountingLog(listenerId, sourceId)
+  }
+
   /** Pans a TTS frame for `listenerId` using the graph's TTS pose or placement. */
   panTtsFrame(pcm: Buffer, listenerId: string): Buffer {
     return this.native.panTtsFrame(pcm, listenerId)

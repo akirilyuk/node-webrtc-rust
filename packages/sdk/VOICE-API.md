@@ -459,7 +459,7 @@ The catalog (`@node-webrtc-rust/voice-catalog`, `s2sVendorIds()`, `s2sModels(id)
 - Fish Audio and Gemini: any voice id the vendor accepts (`s2sVoiceIds: 'open'`).
 - Meta: an unknown voice id silently falls back to `jade`.
 - Soniox: list the ids with `GET https://api.soniox.com/v1/interaction-models` (`voices[].id`). `voice` and `instructions` are both required: the session is refused without them, and `instructions` is limited to 32000 characters.
-- Gemini: both models need continuous inbound audio, because the vendor closes an idle session (Bidi after 120 s). `stop()` on `gemini-live-duplex-1` sends `interaction.cancel`, which ends the server-side interaction and its per-minute billing; Bidi closes the socket.
+- Gemini: both models close an idle session (Bidi after 120 s), so the agent sends silence whenever the inbound track has had no audio for 100 ms; the host does not need to send it. `stop()` on `gemini-live-duplex-1` sends `interaction.cancel`, which ends the server-side interaction and its per-minute billing; Bidi closes the socket.
 
 ### Events
 

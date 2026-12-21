@@ -705,6 +705,12 @@ impl Drop for StartRollback<'_> {
             self.agent.weak_self.upgrade(),
             tokio::runtime::Handle::try_current(),
         ) else {
+            // No runtime to run the rollback on: clear `running` here, so a later `start()` is
+            // not refused. Nothing else holds `inner` while this start holds the lifecycle lock,
+            // except a frame step; then `running` stays set and the next `stop()` resets it.
+            if let Ok(mut inner) = self.agent.inner.try_lock() {
+                inner.running = false;
+            }
             return;
         };
         runtime.spawn(async move {

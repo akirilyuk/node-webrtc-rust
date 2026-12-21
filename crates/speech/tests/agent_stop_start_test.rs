@@ -558,3 +558,45 @@ async fn unhealthy_stop_does_not_leave_the_agent_speaking() {
     rig.turn_with_final("words after an unhealthy stop").await;
     rig.agent.stop().await.unwrap();
 }
+
+/// A `start()` future dropped where no runtime runs (the runtime that polled it is gone) while
+/// the STT provider starts. The agent is left stopped and a `start()` on a new runtime succeeds.
+#[test]
+fn start_dropped_without_a_runtime_leaves_the_agent_stopped() {
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let first = runtime();
+    let rig = first.block_on(attached_rig());
+    let (entered, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    rig.script.lock().unwrap().hold_start = Some((Arc::clone(&entered), Arc::clone(&go)));
+    let agent = Arc::clone(&rig.agent);
+    let mut start = Box::pin(async move { agent.start(None).await });
+    first.block_on(async {
+        tokio::select! {
+            result = &mut start => panic!("the held start returned: {result:?}"),
+            _ = entered.notified() => {}
+        }
+    });
+    drop(first);
+    drop(start);
+    assert!(
+        !rig.agent.is_running(),
+        "a dropped start leaves the agent stopped"
+    );
+
+    let second = runtime();
+    second.block_on(async move {
+        rig.agent
+            .start(None)
+            .await
+            .expect("a start after a start dropped without a runtime");
+        assert!(rig.agent.is_running());
+        rig.agent.stop().await.unwrap();
+        drop(rig);
+    });
+}

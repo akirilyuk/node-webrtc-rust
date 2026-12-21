@@ -2361,6 +2361,87 @@ mod tests {
         assert_eq!(graph.source_stats("talker").unwrap().listener_repeated, 0);
     }
 
+    /// Join semantics at a talkspurt start, as in the session-pod continuity run (two pumps on
+    /// one graph, mix-minus): "s" talks and also renders its own mix just before each 20 ms
+    /// grid boundary; "l" renders 0.3 ms after the boundary. Three frames arrive in one push.
+    /// `l_rendered_before` says whether "l" rendered once before the push. Returns the first
+    /// samples "l" heard (from its first render on), its accounting log of "s", and whether
+    /// its cursor sat on the newest tick after its first render.
+    fn run_join_at_onset(l_rendered_before: bool) -> (Vec<i16>, Vec<AccountingEntry>, bool) {
+        let mut graph = MixGraph::new();
+        graph.set_accounting(true);
+        graph.add_input("s");
+        graph.add_input("l");
+        graph.set_listener_sources("s", &["l".to_string()]);
+        graph.set_listener_sources("l", &["s".to_string()]);
+        // The listener's warm-up frame sets the media clock grid at t0.
+        graph.push_frame_at("l", tone_frame(1, 7), t0());
+        let s_at = |k: u64| t0() + ms(20 * k) - Duration::from_micros(200);
+        let l_at = |k: u64| t0() + ms(20 * k) + Duration::from_micros(300);
+        let mut heard = Vec::new();
+        for k in 1..=5u64 {
+            graph.render_output("s", s_at(k));
+            if l_rendered_before && k == 5 {
+                heard.push(first_sample(&graph.render_output("l", l_at(k))));
+            }
+        }
+        // Onset: markers 0, 1, 2 (amplitudes 1000, 1100, 1200) in one 60 ms packet.
+        let push = t0() + ms(101);
+        for i in 0..3i16 {
+            graph.push_frame_at("s", tone_frame(1, 1_000 + 100 * i), push);
+        }
+        let mut cursor_on_newest = false;
+        for k in 6..=9u64 {
+            graph.render_output("s", s_at(k));
+            heard.push(first_sample(&graph.render_output("l", l_at(k))));
+            if k == 6 {
+                cursor_on_newest = graph.listener_ticks.get("l") == Some(&graph.tick_count);
+            }
+        }
+        (heard, graph.accounting_log("l", "s"), cursor_on_newest)
+    }
+
+    /// Documentation test, green on current code: it pins join semantics rather than a bug.
+    /// A listener's first render hears the newest tick only (cursor = newest, logged as
+    /// nothing). Ticks another listener's render popped before it are not part of its stream:
+    /// they are neither heard nor named by the accounting. The session-pod continuity test lost
+    /// markers 0-1 this way when its burst started before the listener's pump first rendered
+    /// (a test-setup race, fixed there by waiting for that first render). A change to these
+    /// semantics must fail here.
+    #[test]
+    fn a_listener_joining_after_the_onset_tick_hears_from_the_newest_tick() {
+        let marker = |i: i16| first_sample(&graph_pan(1_000 + 100 * i));
+        // The queue runs dry after the 3 frames (a concealment, logged); nothing else.
+        let lost = |log: &[AccountingEntry]| -> Vec<AccountingEntry> {
+            log.iter()
+                .filter(|e| e.reason != AccountingReason::Concealed)
+                .cloned()
+                .collect()
+        };
+        let (heard, log, cursor_on_newest) = run_join_at_onset(false);
+        assert!(
+            cursor_on_newest,
+            "a first render puts the cursor on the newest tick"
+        );
+        assert_eq!(
+            heard[0],
+            marker(1),
+            "first render hears the newest tick (marker 1)"
+        );
+        assert_eq!(heard[1], marker(2));
+        assert!(
+            !heard.contains(&marker(0)),
+            "marker 0 was popped before the join"
+        );
+        assert!(lost(&log).is_empty(), "the join names nothing: {log:?}");
+
+        // The same onset after one earlier render of "l": every marker is heard alone.
+        let (heard, log, _) = run_join_at_onset(true);
+        // heard[0] is the render before the push; the next three renders hear the markers.
+        assert_eq!(heard[1..4], [marker(0), marker(1), marker(2)]);
+        assert!(lost(&log).is_empty(), "{log:?}");
+    }
+
     /// Two pumps 14 ms apart in phase ("l" at 0, "s" at 14 ms) through 20 stalls of
     /// 200-400 ms (fixed seed). After each stall every pump writes the newest four due slots
     /// at their own slot times (`PumpScheduler::plan_tick`), in a random order unless

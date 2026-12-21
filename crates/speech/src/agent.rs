@@ -1545,20 +1545,48 @@ impl VoiceAgent {
         let mut fed_bytes: usize = 0;
         let dropped_ms = {
             let _step = self.utterance_step.lock().await;
+            // Seed bytes still to leave out of the feed (see below), and whether they were left out.
+            let mut seed_skip: Option<usize> = None;
+            let mut seed_left_out = false;
             loop {
                 let mut inner = self.inner.lock().await;
-                let pcm = match inner.stt_hold.as_mut() {
+                let mut pcm = match inner.stt_hold.as_mut() {
                     Some(hold) => hold.take_pcm(),
                     None => {
                         return Err(SpeechError::Internal("STT hold ended during cancel".into()))
                     }
                 };
+                if seed_skip.is_none() {
+                    // A seed taken from a closed utterance whose original finalize is still
+                    // outstanding: the old STT can still deliver that final (results are no
+                    // longer ignored after the cancel), so re-feeding the seed would produce a
+                    // second final. Leave the seed out and keep only the audio held after it.
+                    let original_pending = inner.stt_hold.as_ref().is_some_and(|hold| {
+                        hold.seeded_from_closed
+                            && hold.replaces_utterance_id.as_ref().is_some_and(|id| {
+                                inner.closing.iter().any(|r| &r.id == id && !r.terminal)
+                            })
+                    });
+                    let seed_bytes = inner.stt_hold.as_ref().map_or(0, |h| h.seed_bytes);
+                    seed_skip = Some(if original_pending { seed_bytes } else { 0 });
+                }
+                if let Some(skip) = seed_skip.as_mut().filter(|s| **s > 0) {
+                    let n = (*skip).min(pcm.len());
+                    pcm.drain(..n);
+                    *skip -= n;
+                    seed_left_out = true;
+                }
                 if pcm.is_empty() {
                     let hold = inner.stt_hold.take().expect("hold present");
                     let live_open =
                         inner.live_flag(|r| r.stream_open) || Self::vad_is_speaking(&inner);
                     let finalize_needed = hold.finalize_seen && !live_open && fed_bytes > 0;
-                    if hold.seeded_from_closed && !finalize_needed && !live_open && fed_bytes > 0 {
+                    if hold.seeded_from_closed
+                        && !seed_left_out
+                        && !finalize_needed
+                        && !live_open
+                        && fed_bytes > 0
+                    {
                         // The audio of an utterance that closed before the hold was re-fed to the
                         // old STT; end it so the old STT finalizes it. Its final is emitted as a
                         // replay of the closed utterance (`replaces_utterance_id`).

@@ -123,6 +123,8 @@ struct Ctl {
     ready: tokio::sync::watch::Sender<bool>,
     log: Mutex<Vec<String>>,
     deliver_final: std::sync::atomic::AtomicBool,
+    /// `DeferredStt::request_finalize` calls reached the backend.
+    finalize_requests: std::sync::atomic::AtomicU32,
 }
 
 impl Default for Ctl {
@@ -131,6 +133,7 @@ impl Default for Ctl {
             ready: tokio::sync::watch::channel(false).0,
             log: Mutex::new(Vec::new()),
             deliver_final: std::sync::atomic::AtomicBool::new(false),
+            finalize_requests: std::sync::atomic::AtomicU32::new(0),
         }
     }
 }
@@ -264,6 +267,9 @@ impl SttProvider for DeferredStt {
     }
     async fn request_finalize(&mut self) -> node_webrtc_rust_speech::SpeechResult<()> {
         self.pending += 1;
+        self.ctl
+            .finalize_requests
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
     async fn poll_output(&mut self) -> node_webrtc_rust_speech::SpeechResult<Option<SttOutput>> {
@@ -1205,10 +1211,21 @@ async fn cancel_after_close_before_final_finalizes_on_old_stt() {
     let all = finals(&events);
     assert_eq!(all.len(), 1, "{events:?}");
     assert_eq!(all[0].text.as_deref(), Some("hola"));
+    // The original's final was ignored while held, so the seed is re-fed to the old STT under a
+    // Replay record of the closed utterance: its final is flagged `replay: true`.
+    assert_eq!(all[0].replay, Some(true), "{events:?}");
     assert_eq!(
         all[0].replaces_utterance_id.as_deref(),
         Some(utterance_id.as_str()),
         "{events:?}"
+    );
+    assert_eq!(
+        factory
+            .ctl
+            .finalize_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "original finalize plus the re-fed seed's"
     );
     let ended = events
         .iter()
@@ -1216,5 +1233,54 @@ async fn cancel_after_close_before_final_finalizes_on_old_stt() {
         .expect("stt_hold_ended");
     assert_eq!(ended.hold_outcome.as_deref(), Some("cancelled"));
     assert!(ended.buffered_ms.unwrap_or(0) > 0, "{events:?}");
+    agent.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_with_original_final_still_pending_emits_one_final() {
+    let factory = Arc::new(RecordingFactory::default());
+    let (agent, mut rx, utterance_id) = closed_utterance_awaiting_final(&factory).await;
+    agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    drain(&mut rx);
+    // The original final has not come yet: after the cancel the old STT still delivers it, so
+    // the seed must not be re-fed and finalized a second time.
+    agent.cancel_stt_hold().await.unwrap();
+    factory
+        .ctl
+        .deliver_final
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    sleep(Duration::from_millis(300)).await;
+    idle(&agent).await;
+
+    let events = drain(&mut rx);
+    let all = finals(&events);
+    assert_eq!(all.len(), 1, "{events:?}");
+    assert_eq!(all[0].text.as_deref(), Some("hola"));
+    assert_ne!(
+        all[0].replay,
+        Some(true),
+        "the original's own final: {events:?}"
+    );
+    assert_eq!(
+        all[0].utterance_id.as_deref(),
+        Some(utterance_id.as_str()),
+        "{events:?}"
+    );
+    assert_eq!(
+        factory
+            .ctl
+            .finalize_requests
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "no second finalize with the seed audio"
+    );
+    let ended = events
+        .iter()
+        .find(|e| e.kind == SpeechEventKind::SttHoldEnded)
+        .expect("stt_hold_ended");
+    assert_eq!(ended.hold_outcome.as_deref(), Some("cancelled"));
     agent.stop().await.unwrap();
 }

@@ -4200,6 +4200,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "node-webrtc-rust-vendor-s2s-fishaudio"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "node-webrtc-rust-speech",
+ "node-webrtc-rust-vendor-live-support",
+ "node-webrtc-rust-vendor-s2s-openai",
+ "node-webrtc-rust-voice-catalog",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "node-webrtc-rust-vendor-s2s-openai"
 version = "0.1.0"
 dependencies = [

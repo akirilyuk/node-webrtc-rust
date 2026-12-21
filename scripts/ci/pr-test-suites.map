@@ -19,6 +19,7 @@ crates/vendor-mistral/* rust,node
 crates/vendor-inworld/* rust,node
 crates/vendor-soniox/* rust,node
 crates/vendor-s2s-openai/* rust,node
+crates/vendor-s2s-fishaudio/* rust,node
 crates/vendor-speechify/* rust,node
 crates/vendor-gradium/* rust,node
 crates/vendor-google/* rust,node

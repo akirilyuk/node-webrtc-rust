@@ -913,19 +913,38 @@ impl RealtimeVoiceAgent {
         *lk(&inner.t0) = now;
         *lk(&inner.last_inbound) = now;
 
-        let mut tasks = lk(&inner.tasks);
-        tasks.push(tokio::spawn(inner.clone().run_output(provider.clone())));
-        tasks.push(tokio::spawn(
-            inner.clone().run_writer(provider.clone(), writer),
-        ));
+        let mut spawned = vec![
+            tokio::spawn(inner.clone().run_output(provider.clone())),
+            tokio::spawn(inner.clone().run_writer(provider.clone(), writer)),
+        ];
         if provider.needs_continuous_input() {
-            tasks.push(tokio::spawn(
+            spawned.push(tokio::spawn(
                 inner
                     .clone()
                     .run_gap_filler(provider.clone(), format.sample_rate),
             ));
         }
-        drop(tasks);
+        {
+            // `stop` sets `stopped` before it drains `tasks`, so checking under the lock means
+            // either we see the flag here or `stop` sees (and aborts) the tasks we push.
+            let mut tasks = lk(&inner.tasks);
+            if inner.stopped.load(Ordering::SeqCst) {
+                drop(tasks);
+                for t in &spawned {
+                    t.abort();
+                }
+                if tokio::time::timeout(CLOSE_BOUND, provider.close())
+                    .await
+                    .is_err()
+                {
+                    inner.debug_line("s2s close timed out after 2s");
+                }
+                inner.end_session();
+                inner.emit_closed("stopped");
+                return Err(SpeechError::Config("stopped during start".into()));
+            }
+            tasks.extend(spawned);
+        }
         inner.emit(RealtimeEvent::new(RealtimeEventKind::SessionStarted));
         Ok(())
     }

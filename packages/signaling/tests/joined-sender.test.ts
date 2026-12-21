@@ -95,14 +95,15 @@ describe.each([true, false])('requireJoinedSender=%s', (strict) => {
     expect(offersOf(target.got)).toHaveLength(0)
   })
 
-  test.runIf(strict)('a socket whose peer id was taken over is dropped', async () => {
+  // The old socket sends inside the takeover's join event, before its client has read the close
+  // frame, so the message reaches the server from a socket that no longer owns the peer id.
+  test('a socket whose peer id was taken over: strict drops, default forwards', async () => {
     const url = await start()
     const target = await peer(url, 'r', 't')
     const old = await peer(url, 'r', 'a')
+    server!.once('join', () => offer(old.ws, 'r', 'a', 't'))
     await peer(url, 'r', 'a')
     await tick()
-    offer(old.ws, 'r', 'a', 't')
-    await tick()
-    expect(offersOf(target.got)).toHaveLength(0)
+    expect(offersOf(target.got)).toHaveLength(strict ? 0 : 1)
   })
 })

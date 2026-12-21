@@ -75,6 +75,18 @@ export type ClientMixStatus = ClientMixSnapshot & {
 }
 
 /** PCM port used by {@link ClientAudioMixer} (native graph or test mock). */
+/**
+ * @internal Test-only: one accounting entry of the native mix graph. `pair`: push seqs `a` and
+ * `b` were merged into one frame (at most one may be missing from what was heard); `range`:
+ * every push seq in `a..=b` was not heard.
+ */
+export interface MixAccountingEntry {
+  reason: string
+  kind: string
+  a: number
+  b: number
+}
+
 export interface ClientMixGraph {
   addInput(participantId: string): void
   removeInput(participantId: string): void
@@ -107,6 +119,8 @@ export interface ClientMixGraph {
   clearListenerRoutes?(listener: string): void
   /** Per-source queue counters; `null` when the source is unknown. */
   mixStats?(participantId: string): MixStats | null | undefined
+  /** @internal Test-only accounting log (native graph only). */
+  __testMixAccountingLog?(listenerId: string, sourceId: string): MixAccountingEntry[]
   /** Native mix pump (Rust task per listener); absent on mock graphs. */
   startNativePump?(
     listenerId: string,
@@ -428,6 +442,14 @@ export class ClientAudioMixer {
   /** Per-source mix queue counters (`null` when the graph has no stats or the source is unknown). */
   mixStats(peerId: string): MixStats | null {
     return this.graph.mixStats?.(peerId) ?? null
+  }
+
+  /**
+   * @internal Test-only, not public API: pushed frames of `peerId` that `listenerId` did not
+   * hear on its own (see `AudioMixGraph.__testMixAccountingLog`); `null` on graphs without it.
+   */
+  mixAccountingLog(listenerId: string, peerId: string): MixAccountingEntry[] | null {
+    return this.graph.__testMixAccountingLog?.(listenerId, peerId) ?? null
   }
 
   /** The mix graph this mixer renders from (native {@link AudioMixGraph} or a test mock). */

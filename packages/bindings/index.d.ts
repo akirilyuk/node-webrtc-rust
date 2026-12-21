@@ -155,6 +155,26 @@ export interface JsDistanceParams {
   maxDistance: number
   rolloff: number
 }
+/**
+ * @internal Test-only, not public API: one pushed frame range a listener did not hear on its
+ * own (see `AudioMixGraph.__testMixAccountingLog`).
+ */
+export interface JsMixAccountingEntry {
+  /**
+   * `merged` (late listener merge), `skipped` (listener jump), `compressed` (queue slimming)
+   * or `overflow` (queue at capacity).
+   */
+  reason: string
+  /**
+   * `pair`: `a` and `b` were merged into one frame, at most one of them may be missing from
+   * what was heard. `range`: every push seq in `a..=b` was not heard.
+   */
+  kind: string
+  /** Push seq (0-based, the source's `pushed` count before that frame). */
+  a: number
+  /** Push seq. */
+  b: number
+}
 /** Per-source mix queue counters (see `AudioMixGraph.mixStats`). */
 export interface JsMixStats {
   /** Frames pushed into the source queue. */
@@ -812,6 +832,12 @@ export declare class JsMixGraph {
   renderOutput(listenerId: string, atMs?: number | undefined | null): Buffer
   /** Queue counters and depth/target for one source, or `null` when it is not registered. */
   mixStats(participantId: string): JsMixStats | null
+  /**
+   * @internal Test-only, not public API: pushed frames of `source_id` that `listener_id`
+   * did not hear on its own (queue merges plus this listener's merges and skips), from
+   * bounded rings. Used by the mix continuity tests to attribute every missing frame.
+   */
+  __testMixAccountingLog(listenerId: string, sourceId: string): Array<JsMixAccountingEntry>
   /** Pans a TTS frame for `listener_id` using the graph's TTS pose or placement. */
   panTtsFrame(pcm: Buffer, listenerId: string): Buffer
   /**

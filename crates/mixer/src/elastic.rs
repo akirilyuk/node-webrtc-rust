@@ -24,6 +24,12 @@
 //! Concealment frames are not source frames and are counted separately.
 //!
 //! The queue never reads the clock: callers pass `now` to [`ElasticFrameQueue::push`].
+//!
+//! Test accounting: every pushed frame gets a push sequence number (0-based, the value of
+//! `pushed` before the push). A queue-level merge (slimming or overflow) logs the two merged
+//! frames as one [`AccountingEntry`] pair in a bounded ring ([`ACCOUNTING_LOG_CAPACITY`]); the
+//! mix graph adds the listener-level entries (see `MixGraph::accounting_log`). Internal: used by
+//! the continuity tests to attribute every frame a listener did not hear on its own.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -52,6 +58,8 @@ const CROSSFADE_SAMPLES: usize = SAMPLES_PER_CHANNEL / 2;
 /// An inter-arrival gap longer than this is a pause (DTX, mute, a turn break), not jitter: it
 /// is not fed to the jitter estimate, and the next frame starts a new talk-spurt (prefill).
 pub const TALKSPURT_GAP: Duration = Duration::from_millis(200);
+/// Entries kept per accounting ring (oldest dropped first).
+pub const ACCOUNTING_LOG_CAPACITY: usize = 2048;
 /// Minimum spacing between warnings from one queue.
 const WARN_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -87,10 +95,70 @@ pub struct SourceStats {
     pub target: usize,
 }
 
+/// Why a pushed frame was not heard on its own (test accounting, internal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountingReason {
+    /// Merged into one output frame for a late listener (`listener_catchup_compressed`).
+    Merged,
+    /// A listener jumped over it (`listener_skipped`).
+    Skipped,
+    /// Merged or dropped by the queue while slimming (`compressed`).
+    Compressed,
+    /// Merged by the queue at capacity (`overflow_compressed`).
+    Overflow,
+}
+
+/// Push sequence numbers named by one [`AccountingEntry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountingSeqs {
+    /// Two frames merged into one: at most one of them may be missing from what was heard
+    /// (a cross-fade can read as either side). `older == newer` when the other side was not a
+    /// source frame (concealment or silence).
+    Pair { older: u64, newer: u64 },
+    /// Every seq in `first..=last` was not heard (a skip).
+    Range { first: u64, last: u64 },
+}
+
+/// One accounting record: which pushed frames, and why (test accounting, internal).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountingEntry {
+    pub reason: AccountingReason,
+    pub seqs: AccountingSeqs,
+}
+
+/// Pushes `entry` into a ring bounded at [`ACCOUNTING_LOG_CAPACITY`].
+pub(crate) fn push_accounting(ring: &mut VecDeque<AccountingEntry>, entry: AccountingEntry) {
+    if ring.len() == ACCOUNTING_LOG_CAPACITY {
+        ring.pop_front();
+    }
+    ring.push_back(entry);
+}
+
+/// A popped tick: the frame plus the push seqs it consumed (test accounting).
+#[derive(Debug, Clone)]
+pub struct PoppedFrame {
+    pub frame: Frame,
+    /// First push seq consumed by this pop (`None` for concealment or silence).
+    pub lo_seq: Option<u64>,
+    /// Highest push seq consumed by this queue so far, this pop included (cumulative, so it is
+    /// defined on concealment and silence ticks too; `None` before the first source frame).
+    pub hi_seq: Option<u64>,
+}
+
+/// A queued frame and the push seqs it holds (two or more after an overflow merge).
+#[derive(Debug)]
+struct Queued {
+    frame: Frame,
+    lo: u64,
+    hi: u64,
+}
+
 /// Adaptive FIFO for one mix source.
 #[derive(Debug)]
 pub struct ElasticFrameQueue {
-    frames: VecDeque<Frame>,
+    frames: VecDeque<Queued>,
+    consumed_hi: Option<u64>,
+    accounting: VecDeque<AccountingEntry>,
     prefilling: bool,
     prefill_waited: u32,
     over_ticks: u32,
@@ -121,6 +189,8 @@ impl ElasticFrameQueue {
     pub fn new() -> Self {
         Self {
             frames: VecDeque::with_capacity(QUEUE_CAPACITY),
+            consumed_hi: None,
+            accounting: VecDeque::new(),
             prefilling: true,
             prefill_waited: 0,
             over_ticks: 0,
@@ -147,17 +217,36 @@ impl ElasticFrameQueue {
             return;
         }
         self.update_jitter(now);
+        let seq = self.pushed;
         self.pushed += 1;
 
         if self.frames.len() >= QUEUE_CAPACITY {
             if let (Some(a), Some(b)) = (self.frames.pop_front(), self.frames.pop_front()) {
-                self.frames.push_front(merge_pair(&a, &b));
+                push_accounting(
+                    &mut self.accounting,
+                    AccountingEntry {
+                        reason: AccountingReason::Overflow,
+                        seqs: AccountingSeqs::Pair {
+                            older: a.hi,
+                            newer: b.lo,
+                        },
+                    },
+                );
+                self.frames.push_front(Queued {
+                    frame: merge_pair(&a.frame, &b.frame),
+                    lo: a.lo,
+                    hi: b.hi,
+                });
                 self.overflow_compressed += 1;
                 record_mix_frames(MixFrameOutcome::OverflowCompressed, 1);
                 self.warn_overflow(now);
             }
         }
-        self.frames.push_back(frame);
+        self.frames.push_back(Queued {
+            frame,
+            lo: seq,
+            hi: seq,
+        });
     }
 
     /// Counts an undecodable inbound packet and logs it (rate-limited to one per second).
@@ -180,6 +269,25 @@ impl ElasticFrameQueue {
     /// Takes the frame for the next 20 ms media tick (silence when prefilling or empty
     /// beyond the one concealment frame).
     pub fn pop(&mut self) -> Frame {
+        self.pop_with_seqs().frame
+    }
+
+    /// Like [`Self::pop`], plus the push seqs the tick consumed (test accounting).
+    pub fn pop_with_seqs(&mut self) -> PoppedFrame {
+        let (frame, lo_seq) = self.pop_inner();
+        PoppedFrame {
+            frame,
+            lo_seq,
+            hi_seq: self.consumed_hi,
+        }
+    }
+
+    /// Queue-level accounting entries (slimming and overflow merges), oldest first.
+    pub fn accounting_log(&self) -> impl Iterator<Item = &AccountingEntry> {
+        self.accounting.iter()
+    }
+
+    fn pop_inner(&mut self) -> (Frame, Option<u64>) {
         if self.prefilling {
             if !self.frames.is_empty() {
                 self.prefill_waited += 1;
@@ -187,7 +295,7 @@ impl ElasticFrameQueue {
             let ready = self.frames.len() >= self.target
                 || (!self.frames.is_empty() && self.prefill_waited as usize >= self.target);
             if !ready {
-                return silence_frame();
+                return (silence_frame(), None);
             }
             self.prefilling = false;
             self.prefill_waited = 0;
@@ -200,22 +308,39 @@ impl ElasticFrameQueue {
         }
 
         let Some(first) = self.frames.pop_front() else {
-            return self.underrun();
+            return (self.underrun(), None);
         };
         self.empty_ticks = 0;
 
-        let out = if self.over_ticks >= SHRINK_AFTER_TICKS && !self.frames.is_empty() {
-            let second = self.frames.pop_front().unwrap_or_else(silence_frame);
-            self.compressed += 1;
-            record_mix_frames(MixFrameOutcome::Compressed, 1);
-            merge_pair(&first, &second)
+        let lo = first.lo;
+        let second = if self.over_ticks >= SHRINK_AFTER_TICKS {
+            self.frames.pop_front()
         } else {
-            first
+            None
         };
+        let (out, hi) = match second {
+            Some(second) => {
+                self.compressed += 1;
+                record_mix_frames(MixFrameOutcome::Compressed, 1);
+                push_accounting(
+                    &mut self.accounting,
+                    AccountingEntry {
+                        reason: AccountingReason::Compressed,
+                        seqs: AccountingSeqs::Pair {
+                            older: first.hi,
+                            newer: second.lo,
+                        },
+                    },
+                );
+                (merge_pair(&first.frame, &second.frame), second.hi)
+            }
+            None => (first.frame, first.hi),
+        };
+        self.consumed_hi = Some(hi);
         self.played += 1;
         record_mix_frames(MixFrameOutcome::Played, 1);
         self.last_played = Some(out.clone());
-        out
+        (out, Some(lo))
     }
 
     /// Counters plus current depth/target.
@@ -426,6 +551,28 @@ mod tests {
         fn jitter_ms(&mut self, max: i64) -> i64 {
             (self.next() % (2 * max as u64 + 1)) as i64 - max
         }
+    }
+
+    #[test]
+    fn accounting_ring_is_bounded() {
+        let mut ring = VecDeque::new();
+        for k in 0..(ACCOUNTING_LOG_CAPACITY as u64 + 10) {
+            push_accounting(
+                &mut ring,
+                AccountingEntry {
+                    reason: AccountingReason::Skipped,
+                    seqs: AccountingSeqs::Range { first: k, last: k },
+                },
+            );
+        }
+        assert_eq!(ring.len(), ACCOUNTING_LOG_CAPACITY);
+        assert_eq!(
+            ring.front().unwrap().seqs,
+            AccountingSeqs::Range {
+                first: 10,
+                last: 10
+            }
+        );
     }
 
     #[test]

@@ -13,7 +13,8 @@ use node_webrtc_rust_mixer::{Frame, MixGraph, Quat, Vec3, FRAME_BYTES};
 use crate::media::JsLocalAudioTrack;
 use crate::mixer::mix_pump::{NativeMixPump, NativeTtsQueue, PumpCmd, PUMP_FRAME};
 use crate::mixer::types::{
-    JsClientPose, JsDistanceParams, JsMixPlacement, JsMixStats, JsNativePumpStats, JsQuat, JsVec3,
+    JsClientPose, JsDistanceParams, JsMixAccountingEntry, JsMixPlacement, JsMixStats,
+    JsNativePumpStats, JsQuat, JsVec3,
 };
 
 /// Conference mix graph control handle (poses, groups, mutes, placements).
@@ -400,6 +401,25 @@ impl JsMixGraph {
             .map_err(|_| Error::from_reason("mix graph lock poisoned"))?
             .source_stats(&participant_id)
             .map(Into::into))
+    }
+
+    /// @internal Test-only, not public API: pushed frames of `source_id` that `listener_id`
+    /// did not hear on its own (queue merges plus this listener's merges and skips), from
+    /// bounded rings. Used by the mix continuity tests to attribute every missing frame.
+    #[napi(js_name = "__testMixAccountingLog")]
+    pub fn test_mix_accounting_log(
+        &self,
+        listener_id: String,
+        source_id: String,
+    ) -> Result<Vec<JsMixAccountingEntry>> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| Error::from_reason("mix graph lock poisoned"))?
+            .accounting_log(&listener_id, &source_id)
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
     /// Pans a TTS frame for `listener_id` using the graph's TTS pose or placement.

@@ -4,7 +4,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::bus::MixBus;
-use crate::elastic::{merge_pair, ElasticFrameQueue, SourceStats};
+use crate::elastic::{
+    merge_pair, push_accounting, AccountingEntry, AccountingReason, AccountingSeqs,
+    ElasticFrameQueue, SourceStats,
+};
 use crate::frame::{self, Frame, FRAME_MS};
 use crate::otel::{record_mix_frames, MixFrameOutcome};
 use crate::spatial::{
@@ -41,13 +44,45 @@ enum ListenerStep {
     Skipped { lag: u64, skipped: u64 },
 }
 
+/// One processed media tick of a source: its frame and the push seqs it consumed.
+#[derive(Debug)]
+struct HistoryTick {
+    frame: Frame,
+    /// First push seq consumed by this tick (`None` for concealment or silence).
+    lo_seq: Option<u64>,
+    /// Highest push seq consumed by the source up to this tick (cumulative, see
+    /// [`crate::elastic::PoppedFrame::hi_seq`]).
+    hi_seq: Option<u64>,
+}
+
+impl HistoryTick {
+    /// Highest push seq consumed before this tick.
+    fn hi_before(&self) -> Option<u64> {
+        match self.lo_seq {
+            Some(lo) => lo.checked_sub(1),
+            None => self.hi_seq,
+        }
+    }
+}
+
+/// Test accounting of one listener for one source (see [`MixGraph::accounting_log`]).
+#[derive(Debug, Default)]
+struct ListenerAccounting {
+    /// Highest push seq at or before the last tick this listener heard of the source.
+    heard_hi: Option<u64>,
+    /// Pushed frames this listener did not hear on its own (bounded ring).
+    log: VecDeque<AccountingEntry>,
+}
+
 /// One mix source: an elastic queue plus the frames chosen for the latest media ticks.
 #[derive(Debug)]
 struct SourceSlot {
     queue: ElasticFrameQueue,
     /// Output of the most recent ticks, newest last; every listener rendering in a tick
     /// mixes the same entry.
-    history: VecDeque<Frame>,
+    history: VecDeque<HistoryTick>,
+    /// Per-listener test accounting, keyed by listener.
+    listeners: HashMap<ParticipantId, ListenerAccounting>,
     /// Popped frames merged into one output frame for a late listener (summed over listeners).
     listener_catchup_compressed: u64,
     /// Popped frames a listener jumped over (summed over listeners).
@@ -61,20 +96,95 @@ impl SourceSlot {
         Self {
             queue: ElasticFrameQueue::new(),
             history: VecDeque::with_capacity(HISTORY_TICKS),
+            listeners: HashMap::new(),
             listener_catchup_compressed: 0,
             listener_skipped: 0,
             listener_repeated: 0,
         }
     }
 
-    /// Frame played `lag` ticks ago (0 = the latest tick); silence when not recorded.
-    fn frame_at_lag(&self, lag: u64) -> Frame {
+    /// Tick processed `lag` ticks ago (0 = the latest tick), if still held.
+    fn tick_at_lag(&self, lag: u64) -> Option<&HistoryTick> {
         usize::try_from(lag)
             .ok()
             .and_then(|lag| self.history.len().checked_sub(1 + lag))
             .and_then(|idx| self.history.get(idx))
-            .cloned()
+    }
+
+    /// Frame played `lag` ticks ago (0 = the latest tick); silence when not recorded.
+    fn frame_at_lag(&self, lag: u64) -> Frame {
+        self.tick_at_lag(lag)
+            .map(|t| t.frame.clone())
             .unwrap_or_else(frame::silence_frame)
+    }
+
+    /// Records what `listener_id` did not hear on its own in this render's `step`
+    /// (test accounting; one `heard_hi` store per render, a ring push only on a merge or skip).
+    fn account(&mut self, listener_id: &str, step: ListenerStep) {
+        let entry = match step {
+            ListenerStep::Repeated { .. } => return,
+            ListenerStep::Single { lag } => {
+                let hi = self.tick_at_lag(lag).and_then(|t| t.hi_seq);
+                if let Some(acc) = self.listener_mut(listener_id) {
+                    acc.heard_hi = hi.or(acc.heard_hi);
+                }
+                return;
+            }
+            ListenerStep::Merged {
+                older_lag,
+                newer_lag,
+            } => {
+                let older = self
+                    .tick_at_lag(older_lag)
+                    .and_then(|t| t.lo_seq.and(t.hi_seq));
+                let newer_tick = self.tick_at_lag(newer_lag);
+                let newer = newer_tick.and_then(|t| t.lo_seq);
+                let hi = newer_tick.and_then(|t| t.hi_seq);
+                let pair = match (older, newer) {
+                    (Some(older), Some(newer)) => Some((older, newer)),
+                    (Some(s), None) | (None, Some(s)) => Some((s, s)),
+                    (None, None) => None,
+                };
+                let acc = self.listener_mut(listener_id).expect("listener entry");
+                acc.heard_hi = hi.or(acc.heard_hi);
+                pair.map(|(older, newer)| AccountingEntry {
+                    reason: AccountingReason::Merged,
+                    seqs: AccountingSeqs::Pair { older, newer },
+                })
+            }
+            ListenerStep::Skipped { lag, .. } => {
+                // Everything consumed after the last heard tick and before the landing tick
+                // (or before the oldest held tick when the landing tick is gone too).
+                let (end, hi) = match self.tick_at_lag(lag) {
+                    Some(t) => (t.hi_before(), t.hi_seq),
+                    None => {
+                        let end = self.history.front().and_then(HistoryTick::hi_before);
+                        (end, end)
+                    }
+                };
+                let acc = self.listener_mut(listener_id).expect("listener entry");
+                let first = acc.heard_hi.map_or(0, |h| h + 1);
+                acc.heard_hi = hi.or(acc.heard_hi);
+                match end {
+                    Some(last) if last >= first => Some(AccountingEntry {
+                        reason: AccountingReason::Skipped,
+                        seqs: AccountingSeqs::Range { first, last },
+                    }),
+                    _ => None,
+                }
+            }
+        };
+        if let (Some(entry), Some(acc)) = (entry, self.listener_mut(listener_id)) {
+            push_accounting(&mut acc.log, entry);
+        }
+    }
+
+    fn listener_mut(&mut self, listener_id: &str) -> Option<&mut ListenerAccounting> {
+        if !self.listeners.contains_key(listener_id) {
+            self.listeners
+                .insert(listener_id.to_string(), ListenerAccounting::default());
+        }
+        self.listeners.get_mut(listener_id)
     }
 }
 
@@ -152,6 +262,9 @@ impl MixGraph {
     /// Removes a participant input slot and related mute / pose / group state.
     pub fn remove_input(&mut self, participant_id: &str) {
         self.inputs.remove(participant_id);
+        for slot in self.inputs.values_mut() {
+            slot.listeners.remove(participant_id);
+        }
         self.listener_ticks.remove(participant_id);
         self.global_mute.remove(participant_id);
         self.poses.remove(participant_id);
@@ -480,6 +593,24 @@ impl MixGraph {
         })
     }
 
+    /// Pushed frames of `source_id` that `listener_id` did not hear on its own, oldest first
+    /// per origin: the queue's merges (slimming, overflow; they apply to every listener) and
+    /// this listener's merges and skips. Bounded rings of
+    /// [`crate::elastic::ACCOUNTING_LOG_CAPACITY`] entries each.
+    ///
+    /// Internal test accounting for the continuity tests, not a product API.
+    #[doc(hidden)]
+    pub fn accounting_log(&self, listener_id: &str, source_id: &str) -> Vec<AccountingEntry> {
+        let Some(slot) = self.inputs.get(source_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<AccountingEntry> = slot.queue.accounting_log().copied().collect();
+        if let Some(acc) = slot.listeners.get(listener_id) {
+            out.extend(acc.log.iter().copied());
+        }
+        out
+    }
+
     /// Advances the media clock to `now`: pops one frame per elapsed 20 ms tick from every
     /// source into its current snapshot (catching up when late, capped at
     /// `MAX_CATCHUP_TICKS`).
@@ -504,11 +635,15 @@ impl MixGraph {
         let run = if ticks > MAX_CATCHUP_TICKS { 1 } else { ticks };
         for slot in self.inputs.values_mut() {
             for _ in 0..run {
-                let frame = slot.queue.pop();
+                let popped = slot.queue.pop_with_seqs();
                 if slot.history.len() == HISTORY_TICKS {
                     slot.history.pop_front();
                 }
-                slot.history.push_back(frame);
+                slot.history.push_back(HistoryTick {
+                    frame: popped.frame,
+                    lo_seq: popped.lo_seq,
+                    hi_seq: popped.hi_seq,
+                });
             }
         }
         self.tick_count += run;
@@ -715,6 +850,11 @@ impl MixGraph {
             ListenerStep::Merged { .. } => (1, 0, 0),
             ListenerStep::Skipped { skipped, .. } => (0, skipped, 0),
         };
+        for id in &heard {
+            if let Some(slot) = self.inputs.get_mut(id) {
+                slot.account(listener_id, step);
+            }
+        }
         if merged + skipped + repeated > 0 {
             for id in &heard {
                 if let Some(slot) = self.inputs.get_mut(id) {
@@ -2303,5 +2443,140 @@ mod tests {
         let (stats, repeats, _) = run_stalled_pumps(true);
         assert!(repeats.is_empty(), "uncounted repeats: {repeats:?}");
         assert_eq!(stats.listener_repeated, 0, "{stats:?}");
+    }
+
+    fn skipped_seqs(log: &[AccountingEntry]) -> HashSet<u64> {
+        log.iter()
+            .filter_map(|e| match (e.reason, e.seqs) {
+                (AccountingReason::Skipped, AccountingSeqs::Range { first, last }) => {
+                    Some(first..=last)
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn accounting_names_every_frame_the_listener_skipped() {
+        // As `listener_returning_after_a_history_overrun_jumps_once`: frame k has push seq k.
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        graph.set_listener_sources("driver", &["talker".to_string()]);
+        let table: HashMap<i16, u64> = (0..62u64)
+            .map(|k| (first_sample(&graph_pan(marker_amp(k))), k))
+            .collect();
+        let mut heard: HashSet<u64> = HashSet::new();
+        for slot in 0..=60u64 {
+            graph.push_frame_at(
+                "talker",
+                tone_frame(1, marker_amp(slot)),
+                t0() + ms(20 * slot),
+            );
+            graph.render_output("driver", t0() + ms(20 * slot + 3));
+            if (1..=10).contains(&slot) || (40..=60).contains(&slot) {
+                let out = graph.render_output("listener", t0() + ms(20 * slot + 7));
+                heard.extend(indices_in(&out, &table));
+            }
+        }
+        let first = *heard.iter().min().unwrap();
+        let last = *heard.iter().max().unwrap();
+        let unheard: HashSet<u64> = (first..=last).filter(|k| !heard.contains(k)).collect();
+        let log = graph.accounting_log("listener", "talker");
+        let skipped = skipped_seqs(&log);
+        let stats = graph.source_stats("talker").unwrap();
+        assert!(stats.listener_skipped > 0, "scenario must skip: {stats:?}");
+        assert_eq!(skipped, unheard, "{log:?}");
+        assert!(heard.is_disjoint(&skipped), "{log:?}");
+        assert!(
+            graph.accounting_log("driver", "talker").is_empty(),
+            "the on-time listener missed nothing"
+        );
+    }
+
+    #[test]
+    fn accounting_logs_each_listener_merge_as_one_pair() {
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        graph.set_listener_sources("driver", &["talker".to_string()]);
+        let table: HashMap<i16, u64> = (0..80u64)
+            .map(|k| (first_sample(&graph_pan(marker_amp(k))), k))
+            .collect();
+        let mut merged_outputs: Vec<(u64, u64)> = Vec::new();
+        for slot in 0..=70u64 {
+            graph.push_frame_at(
+                "talker",
+                tone_frame(1, marker_amp(slot)),
+                t0() + ms(20 * slot),
+            );
+            graph.render_output("driver", t0() + ms(20 * slot + 3));
+            if ![20, 21, 40, 41].contains(&slot) {
+                let out = graph.render_output("listener", t0() + ms(20 * slot + 7));
+                if let [a, b] = indices_in(&out, &table)[..] {
+                    merged_outputs.push((a, b));
+                }
+            }
+        }
+        let stats = graph.source_stats("talker").unwrap();
+        let pairs: Vec<(u64, u64)> = graph
+            .accounting_log("listener", "talker")
+            .iter()
+            .map(|e| match (e.reason, e.seqs) {
+                (AccountingReason::Merged, AccountingSeqs::Pair { older, newer }) => (older, newer),
+                other => panic!("unexpected entry {other:?}"),
+            })
+            .collect();
+        assert!(stats.listener_catchup_compressed >= 2, "{stats:?}");
+        assert_eq!(pairs.len() as u64, stats.listener_catchup_compressed);
+        assert_eq!(pairs, merged_outputs);
+        assert!(pairs.iter().all(|(o, n)| *n == o + 1), "{pairs:?}");
+    }
+
+    #[test]
+    fn accounting_logs_queue_compress_and_overflow_for_every_listener() {
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        for k in 0..60u64 {
+            graph.push_frame_at("talker", tone_frame(1, marker_amp(k)), t0());
+        }
+        for slot in 1..=60u64 {
+            graph.render_output("a", t0() + ms(20 * slot));
+            graph.render_output("b", t0() + ms(20 * slot + 1));
+        }
+        let stats = graph.source_stats("talker").unwrap();
+        assert_eq!(stats.overflow_compressed, 10, "{stats:?}");
+        assert!(stats.compressed > 0, "{stats:?}");
+        let log_a = graph.accounting_log("a", "talker");
+        assert_eq!(log_a, graph.accounting_log("b", "talker"));
+        let count = |reason| log_a.iter().filter(|e| e.reason == reason).count() as u64;
+        assert_eq!(count(AccountingReason::Overflow), stats.overflow_compressed);
+        assert_eq!(count(AccountingReason::Compressed), stats.compressed);
+        // The first overflow merges the two oldest frames (seqs 0 and 1) when seq 50 arrives.
+        assert_eq!(log_a[0].seqs, AccountingSeqs::Pair { older: 0, newer: 1 });
+        assert!(log_a
+            .iter()
+            .all(|e| matches!(e.seqs, AccountingSeqs::Pair { .. })));
+    }
+
+    #[test]
+    fn concealment_records_nothing() {
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        for slot in 0..20u64 {
+            graph.push_frame_at(
+                "talker",
+                tone_frame(1, marker_amp(slot)),
+                t0() + ms(20 * slot),
+            );
+            graph.render_output("listener", t0() + ms(20 * slot + 3));
+        }
+        for slot in 20..30u64 {
+            graph.render_output("listener", t0() + ms(20 * slot + 3));
+        }
+        let stats = graph.source_stats("talker").unwrap();
+        assert!(stats.concealed >= 1, "{stats:?}");
+        assert!(graph.accounting_log("listener", "talker").is_empty());
     }
 }

@@ -179,6 +179,45 @@ impl From<DistanceParams> for JsDistanceParams {
     }
 }
 
+/// @internal Test-only, not public API: one pushed frame range a listener did not hear on its
+/// own (see `AudioMixGraph.__testMixAccountingLog`).
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct JsMixAccountingEntry {
+    /// `merged` (late listener merge), `skipped` (listener jump), `compressed` (queue slimming)
+    /// or `overflow` (queue at capacity).
+    pub reason: String,
+    /// `pair`: `a` and `b` were merged into one frame, at most one of them may be missing from
+    /// what was heard. `range`: every push seq in `a..=b` was not heard.
+    pub kind: String,
+    /// Push seq (0-based, the source's `pushed` count before that frame).
+    pub a: f64,
+    /// Push seq.
+    pub b: f64,
+}
+
+impl From<node_webrtc_rust_mixer::AccountingEntry> for JsMixAccountingEntry {
+    fn from(e: node_webrtc_rust_mixer::AccountingEntry) -> Self {
+        use node_webrtc_rust_mixer::{AccountingReason, AccountingSeqs};
+        let reason = match e.reason {
+            AccountingReason::Merged => "merged",
+            AccountingReason::Skipped => "skipped",
+            AccountingReason::Compressed => "compressed",
+            AccountingReason::Overflow => "overflow",
+        };
+        let (kind, a, b) = match e.seqs {
+            AccountingSeqs::Pair { older, newer } => ("pair", older, newer),
+            AccountingSeqs::Range { first, last } => ("range", first, last),
+        };
+        Self {
+            reason: reason.to_string(),
+            kind: kind.to_string(),
+            a: a as f64,
+            b: b as f64,
+        }
+    }
+}
+
 /// Per-source mix queue counters (see `AudioMixGraph.mixStats`).
 #[napi(object)]
 #[derive(Debug, Clone, Copy)]

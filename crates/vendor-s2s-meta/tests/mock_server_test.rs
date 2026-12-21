@@ -494,6 +494,11 @@ async fn two_tool_calls_answered_out_of_order_go_out_in_arrival_order_then_one_r
                 )
                 .await;
                 send(&mut ws, tool_call("d1", "c2", "get_date", "{}")).await;
+                send(
+                    &mut ws,
+                    ev("delegation.response.done", json!({"status": "completed"})),
+                )
+                .await;
                 while let Some(Ok(m)) = ws.next().await {
                     if let Message::Text(t) = m {
                         let v: Value = serde_json::from_str(t.as_str()).unwrap();
@@ -578,6 +583,230 @@ async fn unknown_and_repeated_call_ids_are_errors() {
     assert!(p.submit_tool_result("nope", "x", false).await.is_err());
     p.submit_tool_result("c1", "ok", false).await.unwrap();
     assert!(p.submit_tool_result("c1", "again", false).await.is_err());
+    p.close().await.unwrap();
+}
+
+// Delegation step pausing, terminal delegations and the playback tail.
+
+type Frames = Arc<Mutex<Vec<Value>>>;
+
+/// Server that records client frames and sends whatever the test pushes into the returned channel.
+fn controlled() -> (
+    Frames,
+    tokio::sync::mpsc::UnboundedSender<Value>,
+    impl Fn(Ws) -> futures_util::future::BoxFuture<'static, ()>,
+) {
+    let frames: Frames = Arc::new(Mutex::new(Vec::new()));
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let rx = Arc::new(Mutex::new(Some(rx)));
+    let f = frames.clone();
+    let behave = move |mut ws: Ws| {
+        let f = f.clone();
+        let rx = rx.lock().unwrap().take();
+        Box::pin(async move {
+            handshake(&mut ws).await;
+            let mut rx = rx.expect("one connection");
+            loop {
+                tokio::select! {
+                    v = rx.recv() => match v {
+                        Some(v) => send(&mut ws, v).await,
+                        None => break,
+                    },
+                    m = ws.next() => match m {
+                        Some(Ok(Message::Text(t))) => {
+                            f.lock().unwrap().push(serde_json::from_str(t.as_str()).unwrap());
+                        }
+                        Some(Ok(_)) => {}
+                        _ => break,
+                    },
+                }
+            }
+        }) as futures_util::future::BoxFuture<'static, ()>
+    };
+    (frames, tx, behave)
+}
+
+fn types(frames: &Frames) -> Vec<String> {
+    frames
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|f| f["type"].as_str().unwrap_or("").to_string())
+        .collect()
+}
+
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(250)).await;
+}
+
+fn done(status: &str, text: Option<&str>) -> Value {
+    let mut m = json!({"status": status});
+    if let Some(t) = text {
+        m["output_text"] = json!(t);
+    }
+    ev("delegation.response.done", m)
+}
+
+#[tokio::test]
+async fn response_create_waits_for_delegation_response_done() {
+    let (frames, tx, behave) = controlled();
+    let mock = start(behave).await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    tx.send(tool_call("d1", "c1", "get_time", "{}")).unwrap();
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    p.submit_tool_result("c1", "12:00", false).await.unwrap();
+    settle().await;
+    assert_eq!(
+        types(&frames),
+        vec!["delegation.item.create"],
+        "no create yet"
+    );
+    tx.send(done("completed", None)).unwrap();
+    settle().await;
+    assert_eq!(
+        types(&frames),
+        vec!["delegation.item.create", "delegation.response.create"]
+    );
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn response_done_before_answer_sends_create_after_last_output() {
+    let (frames, tx, behave) = controlled();
+    let mock = start(behave).await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    tx.send(tool_call("d1", "c1", "a", "{}")).unwrap();
+    tx.send(tool_call("d1", "c2", "b", "{}")).unwrap();
+    tx.send(done("completed", None)).unwrap();
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    p.submit_tool_result("c1", "1", false).await.unwrap();
+    settle().await;
+    assert_eq!(types(&frames), vec!["delegation.item.create"]);
+    p.submit_tool_result("c2", "2", false).await.unwrap();
+    settle().await;
+    assert_eq!(
+        types(&frames),
+        vec![
+            "delegation.item.create",
+            "delegation.item.create",
+            "delegation.response.create"
+        ]
+    );
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_delegation_done_sends_no_create() {
+    let (frames, tx, behave) = controlled();
+    let mock = start(behave).await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    tx.send(tool_call("d1", "c1", "a", "{}")).unwrap();
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    p.submit_tool_result("c1", "1", false).await.unwrap();
+    tx.send(done("failed", None)).unwrap();
+    settle().await;
+    assert_eq!(types(&frames), vec!["delegation.item.create"]);
+    // A later answer-only step with text also sends no create.
+    tx.send(done("completed", Some("the answer"))).unwrap();
+    settle().await;
+    assert_eq!(types(&frames), vec!["delegation.item.create"]);
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn terminal_delegation_done_cancels_queued_calls() {
+    let (frames, tx, behave) = controlled();
+    let mock = start(behave).await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    tx.send(tool_call("d1", "c1", "a", "{}")).unwrap();
+    tx.send(tool_call("d1", "c2", "b", "{}")).unwrap();
+    tx.send(done("superseded", None)).unwrap();
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::ToolCallCancelled {
+            call_ids: vec!["c1".into(), "c2".into()]
+        }
+    );
+    assert!(p.submit_tool_result("c1", "x", false).await.is_err());
+    settle().await;
+    assert!(types(&frames).is_empty(), "{:?}", types(&frames));
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn speech_started_after_response_done_with_unplayed_audio_interrupts() {
+    let (_frames, tx, behave) = controlled();
+    let mock = start(behave).await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    tx.send(ev("response.created", json!({}))).unwrap();
+    tx.send(delta(&[1, 1])).unwrap();
+    tx.send(ev("response.done", json!({"status": "completed"})))
+        .unwrap();
+    tx.send(ev("input_audio_buffer.speech_started", json!({})))
+        .unwrap();
+    tx.send(ev("response.created", json!({}))).unwrap();
+    tx.send(delta(&[2, 2])).unwrap();
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        got.push(next(&p).await);
+    }
+    assert_eq!(
+        got,
+        vec![
+            audio_out(&[1, 1]),
+            S2sOutput::ResponseEnd {
+                status: "completed".into()
+            },
+            S2sOutput::Interrupted { output_index: None },
+            // No response was active at speech_started, so the next audio is not dropped.
+            audio_out(&[2, 2]),
+        ]
+    );
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn speech_started_after_playback_done_report_does_not_interrupt() {
+    let (_frames, tx, behave) = controlled();
+    let mock = start(behave).await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    tx.send(ev("response.created", json!({}))).unwrap();
+    tx.send(delta(&[1, 1])).unwrap();
+    tx.send(ev("response.done", json!({"status": "completed"})))
+        .unwrap();
+    assert_eq!(next(&p).await, audio_out(&[1, 1]));
+    assert!(matches!(next(&p).await, S2sOutput::ResponseEnd { .. }));
+    p.report_playback(node_webrtc_rust_speech::s2s::PlaybackReport {
+        output_index: 0,
+        played_ms: 20,
+        done: true,
+    })
+    .await
+    .unwrap();
+    tx.send(ev("input_audio_buffer.speech_started", json!({})))
+        .unwrap();
+    tx.send(ev("response.created", json!({}))).unwrap();
+    tx.send(delta(&[3, 3])).unwrap();
+    // The next output is the new audio: no Interrupted came before it.
+    assert_eq!(next(&p).await, audio_out(&[3, 3]));
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn response_done_without_status_is_unknown() {
+    let (_frames, tx, behave) = controlled();
+    let mock = start(behave).await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    tx.send(ev("response.done", json!({}))).unwrap();
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::ResponseEnd {
+            status: "unknown".into()
+        }
+    );
     p.close().await.unwrap();
 }
 

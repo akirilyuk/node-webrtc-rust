@@ -4,7 +4,8 @@
 //! `{model, authorization:{access_token}, session}`; every later frame, both directions, is
 //! `{event_id, type, message:{type, ...}}`.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
@@ -153,6 +154,9 @@ pub fn redact(v: &Value) -> String {
 /// Per-session mapper state.
 pub struct MapState {
     pub user_transcripts: bool,
+    /// Audio was emitted that no `report_playback{done:true}` has covered yet (the agent plays a
+    /// local queue out after `response.done`). Shared with the session's `report_playback`.
+    pub unplayed: Arc<AtomicBool>,
     /// A response is between `response.created` and `response.done`.
     pub active: bool,
     /// Audio deltas are dropped from a barge-in until the next `response.created`.
@@ -160,9 +164,10 @@ pub struct MapState {
 }
 
 impl MapState {
-    pub fn new(user_transcripts: bool) -> Self {
+    pub fn new(user_transcripts: bool, unplayed: Arc<AtomicBool>) -> Self {
         Self {
             user_transcripts,
+            unplayed,
             active: false,
             dropping: false,
         }
@@ -190,8 +195,12 @@ pub fn map_event(v: &Value, st: &mut MapState) -> Vec<S2sOutput> {
             vec![]
         }
         "input_audio_buffer.speech_started" => {
+            // A response is active, or audio the agent still plays out has not been reported done.
+            let tail = st.unplayed.swap(false, Ordering::SeqCst);
             if st.active {
                 st.dropping = true;
+            }
+            if st.active || tail {
                 vec![S2sOutput::Interrupted { output_index: None }]
             } else {
                 vec![]
@@ -202,11 +211,14 @@ pub fn map_event(v: &Value, st: &mut MapState) -> Vec<S2sOutput> {
                 return vec![];
             }
             match B64.decode(str_of(&m, "delta")) {
-                Ok(pcm) => vec![S2sOutput::Audio {
-                    pcm: Bytes::from(pcm),
-                    sample_rate: RATE,
-                    output_index: None,
-                }],
+                Ok(pcm) => {
+                    st.unplayed.store(true, Ordering::SeqCst);
+                    vec![S2sOutput::Audio {
+                        pcm: Bytes::from(pcm),
+                        sample_rate: RATE,
+                        output_index: None,
+                    }]
+                }
                 Err(_) => vec![S2sOutput::Error {
                     code: None,
                     message: "undecodable audio chunk".into(),
@@ -240,7 +252,7 @@ pub fn map_event(v: &Value, st: &mut MapState) -> Vec<S2sOutput> {
             st.active = false;
             let status = Some(str_of(&m, "status"))
                 .filter(|s| !s.is_empty())
-                .unwrap_or("completed");
+                .unwrap_or("unknown");
             vec![S2sOutput::ResponseEnd {
                 status: status.to_string(),
             }]

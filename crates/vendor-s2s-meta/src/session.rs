@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use node_webrtc_rust_speech::error::{SpeechError, SpeechResult};
 use node_webrtc_rust_speech::s2s::{
-    s2s_debug, S2sAudioFormat, S2sOutput, S2sProvider, S2sSessionConfig,
+    s2s_debug, PlaybackReport, S2sAudioFormat, S2sOutput, S2sProvider, S2sSessionConfig,
 };
 use serde_json::Value;
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -57,9 +57,17 @@ fn scrub(key: &str, s: &str) -> String {
 /// One delegated tool call, in the order it arrived.
 struct Pending {
     call_id: String,
-    delegation_id: String,
     /// The answer value once the host submitted it.
     answer: Option<String>,
+}
+
+#[derive(Default)]
+struct ToolState {
+    calls: VecDeque<Pending>,
+    /// The delegation step ended with `delegation.response.done` and no `output_text`.
+    paused: bool,
+    /// At least one output of this step was sent.
+    sent: bool,
 }
 
 enum Command {
@@ -71,8 +79,10 @@ struct Shared {
     alive: AtomicBool,
     stop: Notify,
     fail: Mutex<Option<String>>,
-    /// Open tool calls in arrival order.
-    pending: Mutex<VecDeque<Pending>>,
+    /// Open tool calls in arrival order plus the delegation step state.
+    tools: Mutex<ToolState>,
+    /// Audio emitted that no `report_playback{done:true}` covered yet.
+    unplayed: Arc<AtomicBool>,
     /// Serialises answer flushing so frames leave in arrival order.
     flush: tokio::sync::Mutex<()>,
     closed_sent: AtomicBool,
@@ -175,6 +185,7 @@ async fn send_json(inner: &Inner, v: Value) -> SpeechResult<()> {
 }
 
 struct ReaderCtx {
+    cmd_tx: mpsc::Sender<Command>,
     key: String,
     ready: Option<oneshot::Sender<Result<(), String>>>,
     raw: bool,
@@ -200,6 +211,36 @@ fn handle_frame(shared: &Shared, ctx: &mut ReaderCtx, v: &Value) -> Vec<S2sOutpu
         });
         return out;
     }
+    if str_of(v, "type") == "delegation.response.done" {
+        let status = v
+            .pointer("/message/status")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let has_text = !v
+            .pointer("/message/output_text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .is_empty();
+        let mut t = shared.tools.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(status, "cancelled" | "superseded" | "failed") {
+            let ids: Vec<String> = t.calls.drain(..).map(|c| c.call_id).collect();
+            t.paused = false;
+            t.sent = false;
+            if !ids.is_empty() {
+                out.push(S2sOutput::ToolCallCancelled { call_ids: ids });
+            }
+        } else if !has_text {
+            t.paused = true;
+            if t.calls.is_empty() && t.sent {
+                t.paused = false;
+                t.sent = false;
+                // Never await in the reader: the create frame is queued without blocking.
+                let _ = ctx
+                    .cmd_tx
+                    .try_send(Command::Text(protocol::response_create_frame().to_string()));
+            }
+        }
+    }
     if str_of(v, "type") == "session.created" {
         if let Some(tx) = ctx.ready.take() {
             let _ = tx.send(Ok(()));
@@ -210,18 +251,13 @@ fn handle_frame(shared: &Shared, ctx: &mut ReaderCtx, v: &Value) -> Vec<S2sOutpu
             *message = scrub(&ctx.key, message);
         }
         if let S2sOutput::ToolCall { call_id, .. } = &o {
-            let delegation_id = v
-                .pointer("/message/delegation_id")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
             shared
-                .pending
+                .tools
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
+                .calls
                 .push_back(Pending {
                     call_id: call_id.clone(),
-                    delegation_id,
                     answer: None,
                 });
         }
@@ -355,7 +391,8 @@ impl S2sProvider for MetaSession {
             alive: AtomicBool::new(true),
             stop: Notify::new(),
             fail: Mutex::new(None),
-            pending: Mutex::new(VecDeque::new()),
+            tools: Mutex::new(ToolState::default()),
+            unplayed: Arc::new(AtomicBool::new(false)),
             flush: tokio::sync::Mutex::new(()),
             closed_sent: AtomicBool::new(false),
         });
@@ -363,10 +400,11 @@ impl S2sProvider for MetaSession {
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let ctx = ReaderCtx {
+            cmd_tx: cmd_tx.clone(),
             key: self.api_key.clone(),
             ready: Some(ready_tx),
             raw: cfg.raw_vendor_events,
-            st: MapState::new(cfg.user_transcripts),
+            st: MapState::new(cfg.user_transcripts, shared.unplayed.clone()),
         };
         let reader = tokio::spawn(reader_task(stream, shared.clone(), out_tx, ctx));
         let writer = tokio::spawn(writer_task(sink, cmd_rx, shared.clone()));
@@ -444,12 +482,8 @@ impl S2sProvider for MetaSession {
         let inner = self.inner()?;
         let value = protocol::tool_value(output, is_error);
         {
-            let mut p = inner
-                .shared
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            match p.iter_mut().find(|c| c.call_id == call_id) {
+            let mut t = inner.shared.tools.lock().unwrap_or_else(|e| e.into_inner());
+            match t.calls.iter_mut().find(|c| c.call_id == call_id) {
                 Some(c) if c.answer.is_none() => c.answer = Some(value),
                 Some(_) => {
                     return Err(vendor_error(format!(
@@ -463,28 +497,42 @@ impl S2sProvider for MetaSession {
         let _gate = inner.shared.flush.lock().await;
         loop {
             let next = {
-                let p = inner
-                    .shared
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                p.front()
+                let t = inner.shared.tools.lock().unwrap_or_else(|e| e.into_inner());
+                t.calls
+                    .front()
                     .and_then(|c| c.answer.clone().map(|a| (c.call_id.clone(), a)))
             };
             let Some((id, answer)) = next else { break };
             send_json(&inner, protocol::tool_output_frame(&id, &answer)).await?;
-            let done_delegation = {
-                let mut p = inner
-                    .shared
-                    .pending
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let c = p.pop_front().expect("front checked above");
-                let open = p.iter().any(|o| o.delegation_id == c.delegation_id);
-                (!open).then_some(c.delegation_id)
-            };
-            if done_delegation.is_some() {
-                send_json(&inner, protocol::response_create_frame()).await?;
+            let mut t = inner.shared.tools.lock().unwrap_or_else(|e| e.into_inner());
+            // A terminal delegation event may have dropped the queue meanwhile.
+            if t.calls.front().map(|c| c.call_id == id).unwrap_or(false) {
+                t.calls.pop_front();
+                t.sent = true;
+            }
+        }
+        // The step already paused and this was the last output: continue it.
+        let create = {
+            let mut t = inner.shared.tools.lock().unwrap_or_else(|e| e.into_inner());
+            if t.calls.is_empty() && t.paused && t.sent {
+                t.paused = false;
+                t.sent = false;
+                true
+            } else {
+                false
+            }
+        };
+        if create {
+            send_json(&inner, protocol::response_create_frame()).await?;
+        }
+        Ok(())
+    }
+
+    /// `done` covers the audio emitted so far: the agent finished playing it.
+    async fn report_playback(&self, r: PlaybackReport) -> SpeechResult<()> {
+        if r.done {
+            if let Ok(inner) = self.inner() {
+                inner.shared.unplayed.store(false, Ordering::SeqCst);
             }
         }
         Ok(())

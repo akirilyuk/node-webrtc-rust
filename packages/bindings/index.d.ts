@@ -858,7 +858,10 @@ export declare class JsMixGraph {
   startNativePump(listenerId: string, pcOutbound: JsLocalAudioTrack, ttsSidecar: JsLocalAudioTrack): void
   /** Stops the native pump for `listener_id` and detaches the TTS sink from the sidecar. */
   stopNativePump(listenerId: string, ttsSidecar?: JsLocalAudioTrack | undefined | null): void
-  /** Pauses ticking and waits (bounded) for any in-flight write to finish. */
+  /**
+   * Pauses ticking and waits (bounded) for any in-flight write to finish. The pause is queued
+   * when this is called; only the wait for its ack is asynchronous.
+   */
   pauseNativePump(listenerId: string): Promise<void>
   resumeNativePump(listenerId: string): void
   /** Writes `frames` mixed frames (queued TTS or silence), optionally paced at 20 ms. */

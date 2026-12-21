@@ -171,6 +171,15 @@ struct Rig {
 
 /// An attached agent that is not started yet.
 async fn attached_rig() -> Rig {
+    let writer: PcmWriter = Arc::new(|_pcm, _ms| {
+        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(4)));
+        Ok(())
+    });
+    attached_rig_with_writer(writer).await
+}
+
+/// Like `attached_rig`, with the given PCM writer.
+async fn attached_rig_with_writer(writer: PcmWriter) -> Rig {
     let script = Arc::new(Mutex::new(Script::default()));
     let mut registry = VendorRegistry::new();
     registry.register_stt(
@@ -182,10 +191,6 @@ async fn attached_rig() -> Rig {
     registry.register_tts(TtsVendor::Mock, Arc::new(MockFactory));
     let agent = VoiceAgent::new(agent_config(), Arc::new(registry)).unwrap();
     let events = agent.subscribe_events();
-    let writer: PcmWriter = Arc::new(|_pcm, _ms| {
-        tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(4)));
-        Ok(())
-    });
     agent.attach(Arc::new(|| Ok(None)), writer).await.unwrap();
     Rig {
         agent,
@@ -496,5 +501,60 @@ async fn dropped_start_leaves_the_agent_stopped() {
         .expect("a start after a dropped start");
     assert!(rig.agent.is_running());
     rig.turn_with_final("words after a dropped start").await;
+    rig.agent.stop().await.unwrap();
+}
+
+/// Blocks every PCM write while set, like a NAPI writer whose outbound track nobody reads.
+#[derive(Default)]
+struct WriterGate {
+    held: Mutex<bool>,
+    released: std::sync::Condvar,
+    /// Notified when a write blocks.
+    blocked: Notify,
+}
+
+impl WriterGate {
+    fn set(&self, held: bool) {
+        *self.held.lock().unwrap() = held;
+        self.released.notify_all();
+    }
+}
+
+/// The TTS drain worker is stuck in the PCM writer past the join bound, so `stop()` aborts it
+/// while the agent speaks. After `start()` a turn still gets its final: the playback state of
+/// the ended session does not hold the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unhealthy_stop_does_not_leave_the_agent_speaking() {
+    let gate = Arc::new(WriterGate::default());
+    let writer_gate = Arc::clone(&gate);
+    let writer: PcmWriter = Arc::new(move |_pcm, _ms| {
+        tokio::task::block_in_place(|| {
+            let mut held = writer_gate.held.lock().unwrap();
+            if *held {
+                writer_gate.blocked.notify_one();
+            }
+            while *held {
+                held = writer_gate.released.wait(held).unwrap();
+            }
+        });
+        Ok(())
+    });
+    let mut rig = attached_rig_with_writer(writer).await;
+    rig.agent.start(None).await.unwrap();
+    rig.start_speaking_for(800).await;
+    gate.set(true);
+    // The drain worker is inside the writer now.
+    gate.blocked.notified().await;
+
+    let stopped = rig.agent.stop().await;
+    assert!(
+        matches!(stopped, Err(SpeechError::TtsShutdownUnhealthy)),
+        "the drain worker did not end within its bound: {stopped:?}"
+    );
+    // The aborted worker leaves the writer now; it is cancelled at its next await.
+    gate.set(false);
+
+    rig.agent.start(None).await.unwrap();
+    rig.turn_with_final("words after an unhealthy stop").await;
     rig.agent.stop().await.unwrap();
 }

@@ -268,54 +268,97 @@ impl ConversationLog {
         }
     }
 
-    /// Writer natural end: finishes the oldest open agent item when its response is done, or
-    /// unconditionally when `require_response_done` is false (vendor has no response end).
-    pub fn agent_natural_end(
-        &mut self,
-        played_ms: u32,
-        require_response_done: bool,
-        now: u64,
-    ) -> Vec<ConversationItem> {
-        let Some(i) = self
-            .items
-            .iter()
-            .position(|e| e.open && matches!(e.item, ConversationItem::Agent { .. }))
-        else {
-            return Vec::new();
-        };
-        if require_response_done && !self.items[i].response_done {
-            return Vec::new();
-        }
-        self.agent_end(played_ms, false, now)
+    /// Id of the newest open agent item: the item that response audio goes to after
+    /// [`Self::agent_activity`].
+    pub fn open_agent_id(&self) -> Option<String> {
+        self.open_agent().map(|i| match &self.items[i].item {
+            ConversationItem::Agent { id, .. } => id.clone(),
+            _ => unreachable!(),
+        })
     }
 
-    /// Finishes the oldest open agent item.
-    pub fn agent_end(
-        &mut self,
-        played_ms: u32,
-        interrupted: bool,
-        now: u64,
-    ) -> Vec<ConversationItem> {
-        let Some(i) = self
-            .items
-            .iter()
-            .position(|e| e.open && matches!(e.item, ConversationItem::Agent { .. }))
-        else {
-            return Vec::new();
-        };
+    fn open_agent_by_id(&self, item_id: &str) -> Option<usize> {
+        self.items.iter().position(|e| {
+            e.open && matches!(&e.item, ConversationItem::Agent { id, .. } if id == item_id)
+        })
+    }
+
+    fn close_agent(&mut self, i: usize, interrupted: bool, now: u64) -> ConversationItem {
         if let ConversationItem::Agent {
-            played_ms: p,
             interrupted: int,
             ended_at_ms,
             ..
         } = &mut self.items[i].item
         {
-            *p = played_ms;
             *int = interrupted;
             *ended_at_ms = now;
         }
         self.items[i].open = false;
-        vec![self.items[i].item.clone()]
+        self.items[i].item.clone()
+    }
+
+    fn add_played(&mut self, i: usize, played: u32) {
+        if let ConversationItem::Agent { played_ms, .. } = &mut self.items[i].item {
+            *played_ms = played_ms.saturating_add(played);
+        }
+    }
+
+    /// Playback of agent item `item_id` stopped (the writer moved to another item, or the
+    /// output drained): adds `played_ms` to the item, then finishes it when its response is done,
+    /// or unconditionally when `require_response_done` is false (vendor has no response end).
+    /// Otherwise the item stays open with the played time recorded.
+    pub fn agent_finish_id(
+        &mut self,
+        item_id: &str,
+        played_ms: u32,
+        require_response_done: bool,
+        now: u64,
+    ) -> Vec<ConversationItem> {
+        let Some(i) = self.open_agent_by_id(item_id) else {
+            return Vec::new();
+        };
+        self.add_played(i, played_ms);
+        if require_response_done && !self.items[i].response_done {
+            return Vec::new();
+        }
+        vec![self.close_agent(i, false, now)]
+    }
+
+    /// Interruption: finishes every open agent item as interrupted. `current` (the item being
+    /// played) gets `played_ms` added; every other item keeps what it had recorded.
+    pub fn agent_interrupt_all(
+        &mut self,
+        current: Option<&str>,
+        played_ms: u32,
+        now: u64,
+    ) -> Vec<ConversationItem> {
+        let open: Vec<usize> = (0..self.items.len())
+            .filter(|&i| {
+                self.items[i].open && matches!(self.items[i].item, ConversationItem::Agent { .. })
+            })
+            .collect();
+        let mut done = Vec::new();
+        for i in open {
+            let is_current = matches!(
+                (&self.items[i].item, current),
+                (ConversationItem::Agent { id, .. }, Some(c)) if id == c
+            );
+            if is_current {
+                self.add_played(i, played_ms);
+            }
+            done.push(self.close_agent(i, true, now));
+        }
+        done
+    }
+
+    /// The response that just ended has nothing left to play (text-only, or playback already
+    /// drained): finishes the newest open agent item, unless that item belongs to an earlier
+    /// response (already response-done and still playing).
+    pub fn agent_end_newest(&mut self, now: u64) -> Vec<ConversationItem> {
+        match self.open_agent() {
+            Some(i) if !self.items[i].response_done => vec![self.close_agent(i, false, now)],
+            _ => Vec::new(),
+        }
     }
 
     pub fn tool_call(&mut self, call_id: &str, name: &str, arguments: &str, now: u64) {

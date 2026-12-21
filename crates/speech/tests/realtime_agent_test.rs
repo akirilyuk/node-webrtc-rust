@@ -614,3 +614,111 @@ async fn r_fatal_error_emits_closed_once() {
     let cl = evs.iter().position(|e| e.kind == K::Closed).unwrap();
     assert!(err < cl);
 }
+
+fn agent_fields(it: &ConversationItem) -> (&str, &str, bool, u32) {
+    match it {
+        ConversationItem::Agent {
+            id,
+            text,
+            interrupted,
+            played_ms,
+            ..
+        } => (id, text, *interrupted, *played_ms),
+        other => panic!("not an agent item: {other:?}"),
+    }
+}
+
+fn event_count(items: &[(String, ConversationItem)], id: &str) -> usize {
+    items.iter().filter(|(i, _)| i == id).count()
+}
+
+#[tokio::test(start_paused = true)]
+async fn s_text_only_response_while_previous_plays() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio(1000, 24_000));
+    h.mock.send(response_end());
+    sleep(Duration::from_millis(100)).await;
+    h.mock.send(S2sOutput::AgentTranscript {
+        text: "ok".into(),
+        is_final: true,
+    });
+    h.mock.send(response_end());
+    sleep(Duration::from_secs(2)).await;
+    let conv = h.agent.conversation();
+    assert_eq!(conv.len(), 2, "{conv:?}");
+    let (id1, _, int1, played1) = agent_fields(&conv[0]);
+    assert_eq!(played1, 1000);
+    assert!(!int1);
+    let (id2, text2, int2, played2) = agent_fields(&conv[1]);
+    assert_eq!(text2, "ok");
+    assert_eq!(played2, 0);
+    assert!(!int2);
+    let evs = agent_items(&drain(&mut h.rx));
+    assert_eq!(event_count(&evs, id1), 1, "{evs:?}");
+    assert_eq!(event_count(&evs, id2), 1, "{evs:?}");
+    // Both finished: a final snapshot after stop() must not re-emit them.
+    let (id1, id2) = (id1.to_string(), id2.to_string());
+    h.agent.stop().await.unwrap();
+    let after = agent_items(&drain(&mut h.rx));
+    assert_eq!(event_count(&after, &id1), 0, "{after:?}");
+    assert_eq!(event_count(&after, &id2), 0, "{after:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn t_interrupt_with_two_items_open() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio(1000, 24_000));
+    h.mock.send(response_end());
+    h.mock.send(audio(1000, 24_000));
+    h.mock.send(response_end());
+    sleep(Duration::from_millis(300)).await;
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(0),
+    });
+    sleep(Duration::from_millis(50)).await;
+    let evs = agent_items(&drain(&mut h.rx));
+    assert_eq!(evs.len(), 2, "{evs:?}");
+    let (id1, _, int1, played1) = agent_fields(&evs[0].1);
+    let (id2, _, int2, played2) = agent_fields(&evs[1].1);
+    assert_ne!(id1, id2);
+    assert!(int1 && int2);
+    assert!((260..=340).contains(&played1), "played_ms={played1}");
+    assert_eq!(played2, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn u_back_to_back_same_output_index() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio_idx(240, 24_000, 0));
+    h.mock.send(response_end());
+    h.mock.send(audio_idx(240, 24_000, 0));
+    h.mock.send(response_end());
+    sleep(Duration::from_secs(2)).await;
+    let evs = agent_items(&drain(&mut h.rx));
+    assert_eq!(evs.len(), 2, "{evs:?}");
+    for (_, it) in &evs {
+        let (_, _, interrupted, played) = agent_fields(it);
+        assert!(!interrupted);
+        assert_eq!(played, 240);
+    }
+    assert_ne!(evs[0].0, evs[1].0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn v_interrupt_after_natural_end_sends_no_extra_done() {
+    let h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio_idx(240, 24_000, 0));
+    h.mock.send(response_end());
+    sleep(Duration::from_secs(1)).await;
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(0),
+    });
+    sleep(Duration::from_millis(50)).await;
+    let reports = h.mock.reports();
+    let done: Vec<_> = reports
+        .iter()
+        .filter(|r| r.done && r.output_index == 0)
+        .collect();
+    assert_eq!(done.len(), 1, "{reports:?}");
+    assert_eq!(done[0].played_ms, 240);
+}

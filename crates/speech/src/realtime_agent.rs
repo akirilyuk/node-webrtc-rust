@@ -90,7 +90,21 @@ fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Frame {
     gen: u64,
     output_index: u32,
+    /// Conversation item (agent) this frame's audio belongs to.
+    item_id: Option<String>,
     data: Bytes,
+}
+
+/// Writer playback position per conversation item, shared with the output task so an
+/// interruption knows which item was playing and how much of it was heard.
+#[derive(Default)]
+struct PlayState {
+    /// Item of the last written frame; `None` after a natural end or an interruption.
+    cur_item: Option<String>,
+    /// Played ms of `cur_item` since it was last reported to the log.
+    item_played: u32,
+    /// The current output already got its natural-end `done: true` report.
+    done_reported: bool,
 }
 
 struct PendingTool {
@@ -116,6 +130,8 @@ struct Inner {
     handler: Mutex<Option<ToolHandler>>,
     pending: Mutex<HashMap<String, PendingTool>>,
     queue: Mutex<VecDeque<Frame>>,
+    /// Locked after `queue` (never the other way round); `log` is locked after both.
+    play: Mutex<PlayState>,
     generation: AtomicU64,
     played_ms: AtomicU32,
     speaking: AtomicBool,
@@ -138,6 +154,8 @@ struct OutState {
     conv: Option<MonoToStereo48k>,
     carry: Vec<u8>,
     output_index: u32,
+    /// Agent item that incoming audio belongs to.
+    item_id: Option<String>,
     response_audio_ms: u64,
 }
 
@@ -350,6 +368,7 @@ impl Inner {
                 q.push_back(Frame {
                     gen,
                     output_index: st.output_index,
+                    item_id: st.item_id.clone(),
                     data: Bytes::from(data),
                 });
                 queued = true;
@@ -386,7 +405,17 @@ impl Inner {
                 sample_rate,
                 output_index,
             } => {
-                self.log_op(|log, now| log.agent_activity(now));
+                let mut item_id = None;
+                self.log_op(|log, now| {
+                    let done = log.agent_activity(now);
+                    item_id = log.open_agent_id();
+                    done
+                });
+                if item_id != st.item_id {
+                    // Frames never mix two items: pad the previous item's tail first.
+                    self.flush_carry(st);
+                    st.item_id = item_id;
+                }
                 if st.rate != Some(sample_rate) {
                     self.flush_carry(st);
                     match MonoToStereo48k::new(sample_rate) {
@@ -455,11 +484,23 @@ impl Inner {
             S2sOutput::ToolCallCancelled { call_ids } => self.on_tool_cancelled(call_ids),
             S2sOutput::Interrupted { output_index } => {
                 let played;
+                let items;
+                let skip_report;
                 {
                     let mut q = lk(&self.queue);
                     self.generation.fetch_add(1, Ordering::SeqCst);
                     q.clear();
                     played = self.played_ms.load(Ordering::SeqCst);
+                    let mut ps = lk(&self.play);
+                    let cur = ps.cur_item.take();
+                    let cur_played = std::mem::take(&mut ps.item_played);
+                    let now = self.now_ms();
+                    let mut log = lk(&self.log);
+                    // The output already got its natural-end done and nothing is open: the
+                    // vendor expects exactly one done report per output.
+                    skip_report = log.open_agent_id().is_none() && ps.done_reported;
+                    items = log.agent_interrupt_all(cur.as_deref(), cur_played, now);
+                    ps.done_reported = true;
                 }
                 st.carry.clear();
                 if let Some(rate) = st.rate {
@@ -470,15 +511,17 @@ impl Inner {
                 ev.played_ms = Some(played);
                 ev.interrupted = true;
                 self.emit(ev);
-                let report = PlaybackReport {
-                    output_index: output_index.unwrap_or(st.output_index),
-                    played_ms: played,
-                    done: true,
-                };
-                if let Err(e) = provider.report_playback(report).await {
-                    self.debug_line(&format!("s2s report_playback failed: {e}"));
+                if !skip_report {
+                    let report = PlaybackReport {
+                        output_index: output_index.unwrap_or(st.output_index),
+                        played_ms: played,
+                        done: true,
+                    };
+                    if let Err(e) = provider.report_playback(report).await {
+                        self.debug_line(&format!("s2s report_playback failed: {e}"));
+                    }
                 }
-                self.log_op(|log, now| log.agent_end(played, true, now));
+                self.emit_items(items);
             }
             S2sOutput::ResponseEnd { status } => {
                 self.flush_carry(st);
@@ -487,14 +530,17 @@ impl Inner {
                 let mut ev = RealtimeEvent::new(RealtimeEventKind::ResponseEnd);
                 ev.reason = Some(status);
                 self.emit(ev);
-                // Text-only response, or playback already drained: finish now. Otherwise the item
-                // stays open until the writer drains it or an interruption arrives.
-                let idle = !self.speaking.load(Ordering::SeqCst) && lk(&self.queue).is_empty();
+                // Text-only response, or playback already drained: finish the newest item now.
+                // Otherwise it stays open until the writer drains it or an interruption arrives.
+                // Decided under the queue lock so the writer's natural end cannot slip between.
+                let q = lk(&self.queue);
+                let idle = !self.speaking.load(Ordering::SeqCst) && q.is_empty();
                 if idle || total == 0 {
-                    self.log_op(|log, now| log.agent_end(total, false, now));
+                    self.log_op(|log, now| log.agent_end_newest(now));
                 } else {
                     lk(&self.log).agent_response_done();
                 }
+                drop(q);
             }
             S2sOutput::VendorEvent { json } => {
                 if self.cfg.raw_vendor_events {
@@ -578,6 +624,7 @@ impl Inner {
         let mut since_report: u32 = 0;
         let mut silence_left: u32 = 0;
         let mut cur_index: u32 = 0;
+        let require_done = provider.emits_response_end();
         loop {
             if self.writer_stop.load(Ordering::SeqCst) {
                 self.speaking.store(false, Ordering::SeqCst);
@@ -651,6 +698,21 @@ impl Inner {
                             since_report = 0;
                         }
                         cur_index = f.output_index;
+                        {
+                            let mut ps = lk(&self.play);
+                            ps.done_reported = false;
+                            if f.item_id != ps.cur_item {
+                                if let Some(prev) = ps.cur_item.take() {
+                                    let p = ps.item_played;
+                                    self.log_op(|log, now| {
+                                        log.agent_finish_id(&prev, p, require_done, now)
+                                    });
+                                }
+                                ps.item_played = 0;
+                                ps.cur_item = f.item_id.clone();
+                            }
+                            ps.item_played += FRAME_MS as u32;
+                        }
                         self.write_frame(&writer, f.data);
                         played += FRAME_MS as u32;
                         since_report += FRAME_MS as u32;
@@ -664,6 +726,17 @@ impl Inner {
                             silence_left = silence_left.saturating_sub(FRAME_MS as u32);
                         } else {
                             natural_end = true;
+                            self.emit_speaking_end(played);
+                            self.speaking.store(false, Ordering::SeqCst);
+                            let mut ps = lk(&self.play);
+                            if let Some(id) = ps.cur_item.take() {
+                                let p = ps.item_played;
+                                self.log_op(|log, now| {
+                                    log.agent_finish_id(&id, p, require_done, now)
+                                });
+                            }
+                            ps.item_played = 0;
+                            ps.done_reported = true;
                         }
                     }
                 }
@@ -675,10 +748,6 @@ impl Inner {
             }
             if natural_end {
                 speaking = false;
-                self.emit_speaking_end(played);
-                self.speaking.store(false, Ordering::SeqCst);
-                let require_done = provider.emits_response_end();
-                self.log_op(|log, now| log.agent_natural_end(played, require_done, now));
                 let report = PlaybackReport {
                     output_index: cur_index,
                     played_ms: played,
@@ -751,6 +820,7 @@ impl RealtimeVoiceAgent {
                 handler: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
                 queue: Mutex::new(VecDeque::new()),
+                play: Mutex::new(PlayState::default()),
                 generation: AtomicU64::new(0),
                 played_ms: AtomicU32::new(0),
                 speaking: AtomicBool::new(false),

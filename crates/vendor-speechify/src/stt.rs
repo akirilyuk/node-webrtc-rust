@@ -261,7 +261,15 @@ async fn connect(url: String, api_key: &str) -> SpeechResult<Socket> {
                 WS_BOUND.as_secs()
             ))
         })?
-        .map_err(|err| vendor_error(err.to_string()))?;
+        .map_err(|err| match err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) if resp.status() == 403 => {
+                vendor_error(error_message(
+                    "forbidden",
+                    "websocket upgrade refused (HTTP 403)",
+                ))
+            }
+            err => vendor_error(err.to_string()),
+        })?;
     Ok(ws)
 }
 

@@ -4,18 +4,18 @@ Soniox real-time STT (`stt-rt-v6`; STT only, no TTS in nwr) for `@node-webrtc-ru
 
 ## Docs
 
-|                | URL                                                                                       |
-| -------------- | ----------------------------------------------------------------------------------------- |
-| Real-time STT  | [WebSocket API](https://docs.soniox.com/api-reference/stt/websocket-api)                  |
-| Models         | [Models](https://docs.soniox.com/stt/models)                                              |
-| Finalization   | [Manual finalization](https://docs.soniox.com/stt/rt/manual-finalization)                 |
-| Keepalive      | [Connection keepalive](https://docs.soniox.com/stt/rt/connection-keepalive)               |
+|               | URL                                                                         |
+| ------------- | --------------------------------------------------------------------------- |
+| Real-time STT | [WebSocket API](https://docs.soniox.com/api-reference/stt/websocket-api)    |
+| Models        | [Models](https://docs.soniox.com/stt/models)                                |
+| Finalization  | [Manual finalization](https://docs.soniox.com/stt/rt/manual-finalization)   |
+| Keepalive     | [Connection keepalive](https://docs.soniox.com/stt/rt/connection-keepalive) |
 
 ## Environment
 
-| Variable          | Use                                                       |
-| ----------------- | --------------------------------------------------------- |
-| `SONIOX_API_KEY`  | `Authorization: Bearer <key>` on the upgrade. Never sent in the start message. |
+| Variable         | Use                                                                            |
+| ---------------- | ------------------------------------------------------------------------------ |
+| `SONIOX_API_KEY` | `Authorization: Bearer <key>` on the upgrade. Never sent in the start message. |
 
 ## Streaming decisions (STT)
 

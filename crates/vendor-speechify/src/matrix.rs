@@ -129,11 +129,11 @@ pub fn done_transcript(text: &str, transcript: &str) -> Option<SttTranscript> {
     (!pick.is_empty()).then(|| SttTranscript::Final(pick.to_string()))
 }
 
-/// Error text for a `dictation.error` frame (never contains the key). A 403 names the cause:
-/// Homer access is per workspace.
+/// Error text for a `dictation.error` frame (never contains the key). A `forbidden` code names the
+/// cause: Homer access is per workspace.
 pub fn error_message(code: &str, message: &str) -> String {
     let mut text = format!("speechify stt error {code}: {message}");
-    if code == "403" {
+    if code == "forbidden" {
         text.push_str(" (the Speechify workspace needs Homer access)");
     }
     text
@@ -209,6 +209,16 @@ mod tests {
         );
         assert_eq!(
             parse_server_frame(
+                r#"{"type":"dictation.error","error":{"code":"forbidden","message":"no"},"request_id":"r"}"#
+            ),
+            ServerFrame::Error {
+                code: "forbidden".into(),
+                message: "no".into()
+            }
+        );
+        // Robustness only: a numeric code parses to its string.
+        assert_eq!(
+            parse_server_frame(
                 r#"{"type":"dictation.error","error":{"code":403,"message":"no"},"request_id":"r"}"#
             ),
             ServerFrame::Error {
@@ -240,8 +250,9 @@ mod tests {
 
     #[test]
     fn forbidden_names_homer_access() {
-        assert!(error_message("403", "x").contains("needs Homer access"));
-        assert!(!error_message("1011", "x").contains("Homer access"));
+        assert!(error_message("forbidden", "x").contains("needs Homer access"));
+        assert!(!error_message("403", "x").contains("Homer access"));
+        assert!(!error_message("rate_limited", "x").contains("Homer access"));
     }
 
     #[test]

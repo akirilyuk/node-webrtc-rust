@@ -189,6 +189,42 @@ async fn utterance_server(
     }
 }
 
+#[allow(clippy::result_large_err)] // the handshake callback signature is fixed by tungstenite
+#[tokio::test]
+async fn upgrade_refused_with_403_names_homer_access() {
+    use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Response};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let result = tokio_tungstenite::accept_hdr_async(
+                    stream,
+                    |_req: &_, _resp: Response| -> Result<Response, ErrorResponse> {
+                        let mut refusal = ErrorResponse::new(Some("forbidden".to_string()));
+                        *refusal.status_mut() =
+                            tokio_tungstenite::tungstenite::http::StatusCode::FORBIDDEN;
+                        Err(refusal)
+                    },
+                )
+                .await;
+                assert!(result.is_err());
+            });
+        }
+    });
+    let mut provider = stt(&endpoint, None).unwrap();
+    let err = match provider.start().await {
+        Err(err) => err,
+        Ok(()) => provider
+            .push_audio(Bytes::from_static(&[1u8; 640]))
+            .await
+            .expect_err("a refused upgrade must fail"),
+    };
+    let text = err.to_string();
+    assert!(text.contains("needs Homer access"), "{text}");
+    assert!(!text.contains(KEY), "{text}");
+}
+
 #[tokio::test]
 async fn handshake_path_query_and_bearer() {
     let mock = start(|ws, seen, i| utterance_server(ws, seen, i, None)).await;
@@ -409,7 +445,7 @@ async fn error_frame_surfaces_with_its_code_and_without_the_key() {
         while let Some(Ok(msg)) = ws.next().await {
             if matches!(&msg, Message::Text(t) if t.contains("input.close")) {
                 ws.send(Message::Text(
-                    r#"{"type":"dictation.error","error":{"code":"403","message":"forbidden"},"request_id":"r"}"#
+                    r#"{"type":"dictation.error","error":{"code":"forbidden","message":"no access"},"request_id":"r"}"#
                         .into(),
                 ))
                 .await
@@ -434,7 +470,7 @@ async fn error_frame_surfaces_with_its_code_and_without_the_key() {
         SpeechError::Vendor { vendor, message } => {
             assert_eq!(vendor, "speechify");
             assert!(
-                message.contains("403") && message.contains("forbidden"),
+                message.contains("forbidden") && message.contains("no access"),
                 "{message}"
             );
             assert!(message.contains("needs Homer access"), "{message}");

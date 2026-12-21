@@ -184,11 +184,12 @@ impl From<DistanceParams> for JsDistanceParams {
 #[napi(object)]
 #[derive(Debug, Clone)]
 pub struct JsMixAccountingEntry {
-    /// `merged` (late listener merge), `skipped` (listener jump), `compressed` (queue slimming)
-    /// or `overflow` (queue at capacity).
+    /// `merged` (late listener merge), `skipped` (listener jump), `compressed` (queue slimming),
+    /// `overflow` (queue at capacity) or `concealed` (a concealment frame, not a lost frame).
     pub reason: String,
     /// `pair`: `a` and `b` were merged into one frame, at most one of them may be missing from
-    /// what was heard. `range`: every push seq in `a..=b` was not heard.
+    /// what was heard. `range`: every push seq in `a..=b` was not heard. `concealed`: a
+    /// concealment frame played after push seq `a` (`a == b`; -1 before the first frame).
     pub kind: String,
     /// Push seq (0-based, the source's `pushed` count before that frame).
     pub a: f64,
@@ -204,16 +205,21 @@ impl From<node_webrtc_rust_mixer::AccountingEntry> for JsMixAccountingEntry {
             AccountingReason::Skipped => "skipped",
             AccountingReason::Compressed => "compressed",
             AccountingReason::Overflow => "overflow",
+            AccountingReason::Concealed => "concealed",
         };
         let (kind, a, b) = match e.seqs {
-            AccountingSeqs::Pair { older, newer } => ("pair", older, newer),
-            AccountingSeqs::Range { first, last } => ("range", first, last),
+            AccountingSeqs::Pair { older, newer } => ("pair", older as f64, newer as f64),
+            AccountingSeqs::Range { first, last } => ("range", first as f64, last as f64),
+            AccountingSeqs::After { after } => {
+                let at = after.map_or(-1.0, |s| s as f64);
+                ("concealed", at, at)
+            }
         };
         Self {
             reason: reason.to_string(),
             kind: kind.to_string(),
-            a: a as f64,
-            b: b as f64,
+            a,
+            b,
         }
     }
 }

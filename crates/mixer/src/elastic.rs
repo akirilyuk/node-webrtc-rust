@@ -108,6 +108,8 @@ pub enum AccountingReason {
     Compressed,
     /// Merged by the queue at capacity (`overflow_compressed`).
     Overflow,
+    /// Not a lost frame: the queue played a concealment frame (`concealed`) here.
+    Concealed,
 }
 
 /// Push sequence numbers named by one [`AccountingEntry`].
@@ -119,6 +121,9 @@ pub enum AccountingSeqs {
     Pair { older: u64, newer: u64 },
     /// Every seq in `first..=last` was not heard (a skip).
     Range { first: u64, last: u64 },
+    /// Position of a concealment frame: `after` is the highest push seq consumed before it
+    /// (`None` before the first frame).
+    After { after: Option<u64> },
 }
 
 /// One accounting record: which pushed frames, and why (test accounting, internal).
@@ -403,6 +408,17 @@ impl ElasticFrameQueue {
                 Some(last) => {
                     self.concealed += 1;
                     record_mix_frames(MixFrameOutcome::Concealed, 1);
+                    if self.accounting_enabled {
+                        push_accounting(
+                            &mut self.accounting,
+                            AccountingEntry {
+                                reason: AccountingReason::Concealed,
+                                seqs: AccountingSeqs::After {
+                                    after: self.consumed_hi,
+                                },
+                            },
+                        );
+                    }
                     fade_out(last)
                 }
                 None => silence_frame(),
@@ -687,6 +703,36 @@ mod tests {
         let s = q.stats();
         assert!(s.compressed > 0);
         assert_eq!(s.pushed, s.played + s.compressed + s.depth as u64);
+    }
+
+    #[test]
+    fn accounting_logs_each_concealment_after_the_last_consumed_seq() {
+        let t0 = Instant::now();
+        for enabled in [true, false] {
+            let mut q = ElasticFrameQueue::new();
+            q.set_accounting(enabled);
+            q.push(id_frame(1), t0);
+            q.push(id_frame(2), t0);
+            q.pop();
+            q.pop();
+            // Underrun after seq 1: one concealment frame, then silence.
+            q.pop();
+            q.pop();
+            assert_eq!(q.stats().concealed, 1);
+            let log: Vec<_> = q.accounting_log().copied().collect();
+            if enabled {
+                assert_eq!(
+                    log,
+                    vec![AccountingEntry {
+                        reason: AccountingReason::Concealed,
+                        seqs: AccountingSeqs::After { after: Some(1) },
+                    }]
+                );
+            } else {
+                assert!(log.is_empty(), "{log:?}");
+                assert_eq!(q.accounting_capacity(), 0);
+            }
+        }
     }
 
     #[test]

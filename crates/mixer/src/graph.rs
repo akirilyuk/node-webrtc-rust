@@ -2740,13 +2740,15 @@ mod tests {
         assert_eq!(count(AccountingReason::Compressed), stats.compressed);
         // The first overflow merges the two oldest frames (seqs 0 and 1) when seq 50 arrives.
         assert_eq!(log_a[0].seqs, AccountingSeqs::Pair { older: 0, newer: 1 });
+        // The drained queue then underruns: those entries are concealment positions.
         assert!(log_a
             .iter()
-            .all(|e| matches!(e.seqs, AccountingSeqs::Pair { .. })));
+            .all(|e| matches!(e.seqs, AccountingSeqs::Pair { .. })
+                || e.reason == AccountingReason::Concealed));
     }
 
     #[test]
-    fn concealment_records_nothing() {
+    fn concealment_records_only_its_position() {
         let mut graph = MixGraph::new();
         graph.set_accounting(true);
         graph.add_input("talker");
@@ -2763,6 +2765,10 @@ mod tests {
         }
         let stats = graph.source_stats("talker").unwrap();
         assert!(stats.concealed >= 1, "{stats:?}");
-        assert!(graph.accounting_log("listener", "talker").is_empty());
+        // No frame is named as not heard: the log holds only the concealments' positions.
+        let log = graph.accounting_log("listener", "talker");
+        assert_eq!(log.len() as u64, stats.concealed, "{log:?}");
+        assert!(log.iter().all(|e| e.reason == AccountingReason::Concealed
+            && matches!(e.seqs, AccountingSeqs::After { after: Some(_) })));
     }
 }

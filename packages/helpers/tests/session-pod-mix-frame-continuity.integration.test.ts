@@ -128,6 +128,44 @@ async function waitForVoiceClientActive(
   throw new Error(`timed out waiting for active voice client ${clientId}`)
 }
 
+/**
+ * Barrier before a burst: the listener's native mix pump has rendered at least once. A
+ * listener's first render hears the newest tick only (join semantics, pinned by the mixer test
+ * `a_listener_joining_after_the_onset_tick_hears_from_the_newest_tick`). The speaker's own
+ * pump renders on the same graph, so a burst sent before the listener's first render can have
+ * its onset ticks popped before the listener joins: lost and never logged (c5e/c5f evidence,
+ * markers 0-1 in about 1 run of 5). Production listeners join mid-stream the same way; audio
+ * before a listener's first render is not part of its stream, so that is not a loss.
+ */
+async function waitForListenerPumpFirstRender(
+  host: VoiceAgentSessionHost,
+  listenerClientId: string,
+  label: string,
+  timeoutMs = 15_000,
+): Promise<void> {
+  const graph = (
+    host.getClientMixer() as unknown as
+      | { graph?: { nativePumpStats?(id: string): { framesWritten: number } | null } }
+      | undefined
+  )?.graph
+  const pid = host.resolveParticipantId(listenerClientId)
+  if (typeof graph?.nativePumpStats !== 'function') {
+    throw new Error(`${label}: the listener's mixer has no native pump stats (native pump off?)`)
+  }
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const stats = graph.nativePumpStats(pid)
+    if (stats && stats.framesWritten >= 1) return
+    if (Date.now() > deadline) {
+      throw new Error(
+        `${label}: listener ${pid} native mix pump ${stats ? 'wrote no frame' : 'not running'} ` +
+          `within ${timeoutMs}ms`,
+      )
+    }
+    await delay(5)
+  }
+}
+
 /** Deterministic PRNG (mulberry32) so jitter patterns are identical on every run. */
 function seededRandom(seed: number): () => number {
   let a = seed >>> 0
@@ -597,6 +635,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       await listener.mic.writeSample(Buffer.alloc(960), 5)
       await waitForVoiceClientActive(pod, ids.speaker)
       await waitForVoiceClientActive(pod, ids.listener)
+      await waitForListenerPumpFirstRender(host!, ids.listener, caseKey)
       // The mixer's accounting log is off by default (production never records it); the
       // oracle needs it from before the first burst. Idempotent on the shared graph.
       expect(
@@ -797,6 +836,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       await listener.mic.writeSample(Buffer.alloc(960), 5)
       await waitForVoiceClientActive(pod, ids.speaker)
       await waitForVoiceClientActive(pod, ids.listener)
+      await waitForListenerPumpFirstRender(host!, ids.listener, caseKey)
       // The mixer's accounting log is off by default (production never records it); the
       // oracle needs it from before the first burst. Idempotent on the shared graph.
       expect(

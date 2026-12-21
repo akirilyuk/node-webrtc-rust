@@ -407,15 +407,28 @@ mod tests {
         assert_eq!(tts_voice_ids("mistral"), Some("open"));
         assert_eq!(tts_transports("mistral"), &["http"]);
         assert_eq!(default_tts_transport("mistral"), Some("http"));
-        assert_eq!(stt_transports("mistral"), &["websocket"]);
+        assert_eq!(stt_transports("mistral"), &["websocket", "http"]);
         assert_eq!(default_stt_transport("mistral"), Some("websocket"));
+        assert_eq!(
+            stt_models("mistral"),
+            Some(
+                &[
+                    "voxtral-mini-transcribe-realtime-3-0",
+                    "voxtral-mini-transcribe-realtime-3",
+                    "voxtral-mini-transcribe-realtime-3-1",
+                    "voxtral-mini-transcribe-3-1",
+                    "voxtral-small-transcribe-3-1"
+                ][..]
+            )
+        );
         assert_eq!(
             tts_models("mistral"),
             Some(
                 &[
                     "voxtral-mini-tts-3-0",
                     "voxtral-mini-tts-3",
-                    "voxtral-mini-tts-realtime-3-0"
+                    "voxtral-mini-tts-realtime-3-0",
+                    "voxtral-mini-tts-3-1"
                 ][..]
             )
         );

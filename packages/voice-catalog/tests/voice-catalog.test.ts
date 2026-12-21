@@ -123,12 +123,17 @@ describe('crate-aligned allowlist snapshots', () => {
       'voxtral-mini-tts-3-0',
       'voxtral-mini-tts-3',
       'voxtral-mini-tts-realtime-3-0',
+      'voxtral-mini-tts-3-1',
     ])
     expect(ttsModelAllowlist('mistral')).not.toContain('voxtral-mini-tts-latest')
     expect(sttModelAllowlist('mistral')).toEqual([
       'voxtral-mini-transcribe-realtime-3-0',
       'voxtral-mini-transcribe-realtime-3',
+      'voxtral-mini-transcribe-realtime-3-1',
+      'voxtral-mini-transcribe-3-1',
+      'voxtral-small-transcribe-3-1',
     ])
+    expect(vendor?.label).toBe('Mistral (Voxtral 3 / 3.1)')
     expect(vendor?.ttsVoiceIds).toBe('open')
     // The defaults are valid for their models.
     expect(
@@ -238,6 +243,8 @@ describe('crate-aligned allowlist snapshots', () => {
       's2.1-pro',
       's2.1-pro-free',
       's2-pro',
+      's3-pro',
+      's3-pro-free',
     ])
     expect(ttsModelAllowlist('fishaudio')).not.toContain('s1')
     expect(getVendor('fishaudio')?.stt).toBe(true)
@@ -401,10 +408,10 @@ describe('voice catalog transports', () => {
     expect(defaultTtsTransport('cartesia')).toBe('http')
   })
 
-  test('mistral: http TTS and websocket STT, one transport each', () => {
+  test('mistral: http TTS, websocket (realtime) and http (batch) STT', () => {
     expect([...ttsTransports('mistral')]).toEqual(['http'])
     expect(defaultTtsTransport('mistral')).toBe('http')
-    expect([...sttTransports('mistral')]).toEqual(['websocket'])
+    expect([...sttTransports('mistral')]).toEqual(['websocket', 'http'])
     expect(defaultSttTransport('mistral')).toBe('websocket')
   })
 

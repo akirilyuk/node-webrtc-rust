@@ -10,7 +10,6 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use node_webrtc_rust_speech::config::SpeechTransport;
-use node_webrtc_rust_speech::resolve_transport;
 use node_webrtc_rust_voice_catalog as voice_catalog;
 
 use node_webrtc_rust_speech::error::{SpeechError, SpeechResult};
@@ -68,16 +67,56 @@ impl Default for SttTimeouts {
     }
 }
 
-/// The only STT transport is the WebSocket; any other value fails the config.
-pub(crate) fn resolve_stt_transport(requested: Option<SpeechTransport>) -> SpeechResult<()> {
-    resolve_transport(
-        "mistral",
-        "stt",
-        requested,
-        voice_catalog::stt_transports("mistral"),
-        voice_catalog::default_stt_transport("mistral"),
-    )
-    .map(|_| ())
+/// Batch file transcription ids (`POST /v1/audio/transcriptions`, no realtime socket).
+/// <https://docs.mistral.ai/studio/audio/speech-to-text/transcribe-files>
+pub const BATCH_STT_MODELS: &[&str] = &[
+    "voxtral-mini-transcribe-3-1",
+    "voxtral-small-transcribe-3-1",
+];
+
+/// Whether `model` is a file transcription model rather than a realtime one.
+pub fn is_batch_stt_model(model: &str) -> bool {
+    BATCH_STT_MODELS.contains(&model)
+}
+
+/// Which protocol serves an STT config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SttPath {
+    /// The realtime WebSocket ([`crate::MistralStt`]).
+    Realtime,
+    /// One multipart upload per utterance ([`crate::MistralBatchStt`]).
+    Batch,
+}
+
+/// Picks the protocol from the model id. A batch model takes `http` (or none / `auto`); a
+/// realtime model takes `websocket` (or none / `auto`). The other combination is a config
+/// error, never a silent switch.
+pub fn resolve_stt_path(model: &str, transport: Option<SpeechTransport>) -> SpeechResult<SttPath> {
+    validate_stt_model(model)?;
+    let wants_http = matches!(transport, Some(SpeechTransport::Http));
+    let wants_ws = matches!(transport, Some(SpeechTransport::Websocket));
+    if is_batch_stt_model(model) {
+        if wants_ws {
+            return Err(SpeechError::Config(format!(
+                "Mistral STT model `{model}` is a file transcription model; use transport http"
+            )));
+        }
+        return Ok(SttPath::Batch);
+    }
+    if wants_http {
+        return Err(SpeechError::Config(format!(
+            "Mistral STT model `{model}` is a realtime model; use transport websocket"
+        )));
+    }
+    Ok(SttPath::Realtime)
+}
+
+/// `{base}/v1/audio/transcriptions` (default base [`crate::matrix::DEFAULT_BASE_URL`]).
+pub fn transcriptions_url(base: Option<&str>) -> String {
+    let base = base
+        .filter(|b| !b.trim().is_empty())
+        .unwrap_or(crate::matrix::DEFAULT_BASE_URL);
+    format!("{}/v1/audio/transcriptions", base.trim_end_matches('/'))
 }
 
 /// An unknown id is rejected before anything is sent.
@@ -231,6 +270,39 @@ mod tests {
         );
         assert!(DOCUMENTED_STT_MODELS.contains(&*DEFAULT_STT_MODEL));
         assert_eq!(*DEFAULT_STT_MODEL, "voxtral-mini-transcribe-realtime-3-0");
+    }
+
+    #[test]
+    fn stt_path_table() {
+        use SpeechTransport::{Auto, Http, Websocket};
+        let rt = "voxtral-mini-transcribe-realtime-3-1";
+        let batch = "voxtral-small-transcribe-3-1";
+        assert_eq!(resolve_stt_path(batch, None).unwrap(), SttPath::Batch);
+        assert_eq!(resolve_stt_path(batch, Some(Auto)).unwrap(), SttPath::Batch);
+        assert_eq!(resolve_stt_path(batch, Some(Http)).unwrap(), SttPath::Batch);
+        assert_eq!(resolve_stt_path(rt, None).unwrap(), SttPath::Realtime);
+        assert_eq!(
+            resolve_stt_path(rt, Some(Websocket)).unwrap(),
+            SttPath::Realtime
+        );
+        let err = resolve_stt_path(batch, Some(Websocket))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("use transport http"), "{err}");
+        assert!(resolve_stt_path(rt, Some(Http)).is_err());
+        assert!(resolve_stt_path("nope", None).is_err());
+    }
+
+    #[test]
+    fn transcriptions_url_building() {
+        assert_eq!(
+            transcriptions_url(None),
+            "https://api.mistral.ai/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            transcriptions_url(Some("http://127.0.0.1:9/")),
+            "http://127.0.0.1:9/v1/audio/transcriptions"
+        );
     }
 
     #[test]

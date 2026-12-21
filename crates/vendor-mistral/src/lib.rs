@@ -1,3 +1,4 @@
+mod batch_stt;
 mod client;
 mod error;
 mod factory;
@@ -7,6 +8,7 @@ mod stt_matrix;
 mod tts;
 mod wav;
 
+pub use batch_stt::MistralBatchStt;
 pub use factory::MistralFactory;
 pub use matrix::{
     implemented_tts_transports, resolve_base_url, resolve_base_url_from_env, tts_url,
@@ -18,8 +20,9 @@ pub use matrix::{
 };
 pub use stt::MistralStt;
 pub use stt_matrix::{
-    realtime_stt_url, session_language, validate_streaming_delay, validate_stt_model, SttTimeouts,
-    APPEND_MAX_BYTES, APPEND_TARGET_BYTES, DEFAULT_STT_MODEL, DOCUMENTED_STT_MODELS,
+    is_batch_stt_model, realtime_stt_url, resolve_stt_path, session_language, transcriptions_url,
+    validate_streaming_delay, validate_stt_model, SttPath, SttTimeouts, APPEND_MAX_BYTES,
+    APPEND_TARGET_BYTES, BATCH_STT_MODELS, DEFAULT_STT_MODEL, DOCUMENTED_STT_MODELS,
     STREAMING_DELAY_MS, STT_CLOSE_TIMEOUT, STT_CONNECT_TIMEOUT, STT_DOC, STT_DONE_TIMEOUT,
     STT_SAMPLE_RATE,
 };

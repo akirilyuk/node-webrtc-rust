@@ -257,7 +257,7 @@
       "defaultSttModel": "transcribe-1",
       "defaultTtsModel": "drama-3",
       "sttModels": ["transcribe-1"],
-      "ttsModels": ["drama-3", "s2.1-pro", "s2.1-pro-free", "s2-pro"],
+      "ttsModels": ["drama-3", "s2.1-pro", "s2.1-pro-free", "s2-pro", "s3-pro", "s3-pro-free"],
       "ttsVoices": [],
       "ttsTransports": ["http", "websocket"],
       "defaultTtsTransport": "http",
@@ -271,18 +271,29 @@
     },
     {
       "id": "mistral",
-      "label": "Mistral (Voxtral 3)",
+      "label": "Mistral (Voxtral 3 / 3.1)",
       "stt": true,
       "tts": true,
       "defaultSttModel": "voxtral-mini-transcribe-realtime-3-0",
       "defaultTtsModel": "voxtral-mini-tts-3-0",
       "defaultTtsVoice": "voice_478",
-      "sttModels": ["voxtral-mini-transcribe-realtime-3-0", "voxtral-mini-transcribe-realtime-3"],
-      "ttsModels": ["voxtral-mini-tts-3-0", "voxtral-mini-tts-3", "voxtral-mini-tts-realtime-3-0"],
+      "sttModels": [
+        "voxtral-mini-transcribe-realtime-3-0",
+        "voxtral-mini-transcribe-realtime-3",
+        "voxtral-mini-transcribe-realtime-3-1",
+        "voxtral-mini-transcribe-3-1",
+        "voxtral-small-transcribe-3-1"
+      ],
+      "ttsModels": [
+        "voxtral-mini-tts-3-0",
+        "voxtral-mini-tts-3",
+        "voxtral-mini-tts-realtime-3-0",
+        "voxtral-mini-tts-3-1"
+      ],
       "ttsVoices": [],
       "ttsTransports": ["http"],
       "defaultTtsTransport": "http",
-      "sttTransports": ["websocket"],
+      "sttTransports": ["websocket", "http"],
       "defaultSttTransport": "websocket",
       "ttsVoiceIds": "open",
       "ttsPresetVoices": [

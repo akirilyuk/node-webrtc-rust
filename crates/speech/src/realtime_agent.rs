@@ -162,6 +162,7 @@ struct Inner {
     closed_emitted: AtomicBool,
     writer_stop: AtomicBool,
     write_error_reported: AtomicBool,
+    push_error_reported: AtomicBool,
     last_inbound: Mutex<Instant>,
     inbound: Mutex<Option<Stereo48kToMono>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
@@ -265,6 +266,7 @@ impl Inner {
     fn end_session(&self) {
         self.writer_stop.store(true, Ordering::SeqCst);
         self.notify.notify_one();
+        self.sender.shutdown();
         for (_, p) in lk(&self.pending).drain() {
             if let Some(t) = p.timer {
                 t.abort();
@@ -861,6 +863,7 @@ impl RealtimeVoiceAgent {
                 closed_emitted: AtomicBool::new(false),
                 writer_stop: AtomicBool::new(false),
                 write_error_reported: AtomicBool::new(false),
+                push_error_reported: AtomicBool::new(false),
                 last_inbound: Mutex::new(Instant::now()),
                 inbound: Mutex::new(None),
                 tasks: Mutex::new(Vec::new()),
@@ -928,7 +931,9 @@ impl RealtimeVoiceAgent {
         let on_push_error = {
             let inner = inner.clone();
             move |e: &SpeechError| {
-                if !inner.closed.load(Ordering::SeqCst) {
+                if !inner.closed.load(Ordering::SeqCst)
+                    && !inner.push_error_reported.swap(true, Ordering::SeqCst)
+                {
                     inner.emit_error("push_audio_failed", &e.to_string(), false);
                 }
             }
@@ -968,7 +973,9 @@ impl RealtimeVoiceAgent {
         Ok(())
     }
 
-    /// Feeds one inbound frame (48 kHz stereo s16le) to the provider.
+    /// Queues one inbound frame (48 kHz stereo s16le) for the provider; it never awaits the
+    /// vendor. A failed vendor push is reported once as an `Error` event (`push_audio_failed`),
+    /// not as a return value here. Returns `Err` only when the agent is not running or is closed.
     pub async fn process_inbound_pcm(&self, pcm: Bytes, _duration_ms: u32) -> SpeechResult<()> {
         let inner = &self.inner;
         if !inner.started.load(Ordering::SeqCst) {

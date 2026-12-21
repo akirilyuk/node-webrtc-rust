@@ -27,6 +27,7 @@ struct State {
     hang_close: AtomicBool,
     open_delay_ms: std::sync::atomic::AtomicU64,
     hang_push: AtomicBool,
+    fail_push: AtomicBool,
     input_rate: u32,
     continuous: AtomicBool,
     emits_response_end: AtomicBool,
@@ -55,6 +56,7 @@ impl MockS2s {
                 hang_close: AtomicBool::new(false),
                 open_delay_ms: std::sync::atomic::AtomicU64::new(0),
                 hang_push: AtomicBool::new(false),
+                fail_push: AtomicBool::new(false),
                 input_rate,
                 continuous: AtomicBool::new(false),
                 emits_response_end: AtomicBool::new(true),
@@ -113,6 +115,11 @@ impl MockS2s {
         self.state.hang_push.store(hang, Ordering::SeqCst);
     }
 
+    /// Makes `push_audio` fail with a vendor error (the socket is gone).
+    pub fn set_fail_push(&self, fail: bool) {
+        self.state.fail_push.store(fail, Ordering::SeqCst);
+    }
+
     pub fn set_hang_close(&self, hang: bool) {
         self.state.hang_close.store(hang, Ordering::SeqCst);
     }
@@ -164,6 +171,9 @@ impl S2sProvider for MockS2s {
 
     async fn push_audio(&self, pcm: Bytes) -> SpeechResult<()> {
         self.check_open()?;
+        if self.state.fail_push.load(Ordering::SeqCst) {
+            return Err(Self::closed_err());
+        }
         if self.state.hang_push.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }

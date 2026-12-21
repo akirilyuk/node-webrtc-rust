@@ -798,3 +798,33 @@ async fn n_stalled_provider_push_does_not_block_the_inbound_path() {
     );
     assert!(h.mock.pushes().is_empty());
 }
+
+#[tokio::test(start_paused = true)]
+async fn p_push_failures_emit_one_error() {
+    let mock = MockS2s::new(24_000);
+    mock.set_fail_push(true);
+    let mut h = harness(mock, |_| {}).await;
+    for _ in 0..50 {
+        h.agent
+            .process_inbound_pcm(stereo_20ms(), 20)
+            .await
+            .unwrap();
+    }
+    sleep(Duration::from_millis(50)).await;
+    // More frames after the first failure: still one error event in total.
+    for _ in 0..10 {
+        h.agent
+            .process_inbound_pcm(stereo_20ms(), 20)
+            .await
+            .unwrap();
+    }
+    sleep(Duration::from_millis(50)).await;
+    let errors: Vec<_> = drain(&mut h.rx)
+        .into_iter()
+        .filter(|e| {
+            e.kind == node_webrtc_rust_speech::realtime_events::RealtimeEventKind::Error
+                && e.code.as_deref() == Some("push_audio_failed")
+        })
+        .collect();
+    assert_eq!(errors.len(), 1, "{errors:?}");
+}

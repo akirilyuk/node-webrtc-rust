@@ -166,6 +166,57 @@ async function waitForListenerPumpFirstRender(
   }
 }
 
+type ClientMixer = NonNullable<ReturnType<VoiceAgentSessionHost['getClientMixer']>>
+
+/**
+ * End-of-burst barrier. It replaces a 500 ms quiet wait: a timing guess that ended a stalled
+ * run while the burst's tail was still queued in the mixer (c5f/batch/stall-1.log,
+ * listener-pump-holds: markers 134-149 missing at the pump output too). Waits until every marked
+ * frame is pushed, the speaker's source queue is empty and the listener has rendered past the
+ * last pushed seq (the mixer's accounting `heard_hi`). Fails loudly with the counters.
+ */
+async function waitForBurstDrained(
+  mixer: ClientMixer,
+  listenerPid: string,
+  speakerPid: string,
+  lastSeq: number,
+  label: string,
+  timeoutMs = DEADLINE_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const s = mixer.mixStats(speakerPid)
+    const heardHi = mixer.mixHeardHi(listenerPid, speakerPid)
+    if (s && s.pushed > lastSeq && s.depth === 0 && heardHi !== null && heardHi >= lastSeq) return
+    if (Date.now() > deadline) {
+      throw new Error(
+        `${label}: mix not drained within ${timeoutMs}ms ` +
+          JSON.stringify({
+            lastSeq,
+            pushed: s?.pushed,
+            played: s?.played,
+            depth: s?.depth,
+            heardHi,
+          }),
+      )
+    }
+    await delay(5)
+  }
+}
+
+/**
+ * Received side of the end of a burst: once the mixer has drained, the listener pump writes
+ * only silence, so END_SILENT_FRAMES silent frames received after that point mean the stream
+ * really ended (an `ended` armed earlier can fire inside a hold or a stall hole).
+ */
+async function waitForReceivedEnd(
+  recorder: ReturnType<typeof startListenerRecorder>,
+  label: string,
+): Promise<void> {
+  recorder.rearmEnd()
+  await withDeadline(recorder.ended, `${label}: received stream end after the mix drained`)
+}
+
 /** Deterministic PRNG (mulberry32) so jitter patterns are identical on every run. */
 function seededRandom(seed: number): () => number {
   let a = seed >>> 0
@@ -313,7 +364,6 @@ function startListenerRecorder(track: RemoteAudioTrack) {
   let seenMarker = false
   let trailingSilent = 0
   let stopped = false
-  let lastFrameAt = Date.now()
   let resolveEnded!: () => void
   let ended = new Promise<void>((resolve) => {
     resolveEnded = resolve
@@ -326,7 +376,6 @@ function startListenerRecorder(track: RemoteAudioTrack) {
   const loop = (async () => {
     while (!stopped) {
       const pcm = await track.readSample()
-      lastFrameAt = Date.now()
       for (let off = 0; off + FRAME_BYTES <= pcm.length; off += FRAME_BYTES) {
         const idx = detectIndex(pcm.subarray(off, off + FRAME_BYTES))
         detected.push(idx)
@@ -379,9 +428,9 @@ function startListenerRecorder(track: RemoteAudioTrack) {
         resolveEnded = resolve
       })
     },
-    /** Resolves once no frame has arrived for `ms` (a stream with no idle frames has ended). */
-    async quiet(ms: number): Promise<void> {
-      while (Date.now() - lastFrameAt < ms) await delay(25)
+    /** Whether marker `i` has been detected so far. */
+    heard(i: number): boolean {
+      return detected.includes(i)
     },
     async stop() {
       stopped = true
@@ -442,9 +491,12 @@ async function runDirectControl(pattern: SendPattern): Promise<SequenceAnalysis>
       const sending = sendMarkedFrames(micS, pattern)
       await withDeadline(recorder.firstMarker, 'control: first marker frame')
       await sending
+      // No mixer here: the control expects every marker, so the last one received is the end.
       await withDeadline(
-        Promise.race([recorder.ended, recorder.quiet(500)]),
-        'control: end of marked stream',
+        (async () => {
+          while (!recorder.heard(MARKED_FRAMES - 1)) await delay(5)
+        })(),
+        'control: last marker frame',
       )
     } finally {
       await recorder.stop()
@@ -757,13 +809,26 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           `${pattern}: first marker frame`,
         )
         await sending
-        recorder.rearmEnd()
-        await withDeadline(
-          Promise.race([recorder.ended, recorder.quiet(500)]),
-          `${pattern}: end of marked stream`,
+        await waitForBurstDrained(
+          mixer!,
+          host!.resolveParticipantId(ids.listener),
+          host!.resolveParticipantId(ids.speaker),
+          base!.pushed + MARKED_FRAMES - 1,
+          `${caseKey}: end of marked stream`,
         )
+        await waitForReceivedEnd(recorder, `${caseKey}: end of marked stream`)
       } finally {
         holdTimers.forEach(clearTimeout)
+        if (process.env.MIX_FC_DUMP) {
+          const s = speakerStats()
+          const heardHi = mixer?.mixHeardHi(
+            host!.resolveParticipantId(ids.listener),
+            host!.resolveParticipantId(ids.speaker),
+          )
+          console.log(
+            `STOPSTATS ${caseKey} ${JSON.stringify({ pushed: s?.pushed, played: s?.played, depth: s?.depth, heardHi })}`,
+          )
+        }
         if (listenerHolds > 0) mixer!.resumeAllMixPumps()
         await recorder.stop()
         const teeWritten1 = listenerOutbound ? pumpWritten() : -1
@@ -917,10 +982,20 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           )
           const firstFrameMs = Date.now() - startedAt
           await sending
-          await withDeadline(
-            Promise.race([recorder.ended, recorder.quiet(500)]),
-            `${pattern}: burst ${burst} end of marked stream`,
+          await waitForBurstDrained(
+            host!.getClientMixer()!,
+            host!.resolveParticipantId(ids.listener),
+            host!.resolveParticipantId(ids.speaker),
+            base!.pushed + MARKED_FRAMES - 1,
+            `${caseKey}: burst ${burst} end of marked stream`,
           )
+          await waitForReceivedEnd(recorder, `${caseKey}: burst ${burst} end of marked stream`)
+          if (process.env.MIX_FC_DUMP) {
+            const s = speakerStats()
+            console.log(
+              `STOPSTATS ${caseKey}-burst${burst} ${JSON.stringify({ pushed: s?.pushed, played: s?.played, depth: s?.depth })}`,
+            )
+          }
           // Each burst is attributed from its own base seq (read before its first write).
           expect(base, `${caseKey}: speaker stats before burst ${burst}`).toBeTruthy()
           const totals = speakerStats()

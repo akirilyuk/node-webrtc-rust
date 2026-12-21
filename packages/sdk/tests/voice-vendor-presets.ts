@@ -100,7 +100,7 @@ export const LIVE_VENDOR_METAS: LiveVendorPresetMeta[] = [
   },
   {
     id: 'gradium',
-    requiredEnv: ['GRADIUM_API_KEY', 'OPENAI_API_KEY'],
+    requiredEnv: ['GRADIUM_API_KEY', 'GRADIUM_VOICE_ID', 'OPENAI_API_KEY'],
     sttProvider: 'openai',
     ttsProvider: 'gradium',
   },
@@ -215,10 +215,12 @@ export function voiceConfigForVendor(id: LiveVendorId) {
         stt: { provider: 'speechify' as const, language: 'en' },
         tts: { provider: 'openai' as const, model: 'tts-1', voice: 'alloy' },
       }
+    // The constructor needs a voice id. A live run requires GRADIUM_VOICE_ID (requiredEnv), so
+    // the 'demo' fallback is only ever used by unit tests and never sent to Gradium.
     case 'gradium':
       return {
         stt: { provider: 'openai' as const, model: 'whisper-1', language: 'en' },
-        tts: { provider: 'gradium' as const, voice: 'demo' },
+        tts: { provider: 'gradium' as const, voice: process.env.GRADIUM_VOICE_ID ?? 'demo' },
       }
     case 'assemblyai':
       return {

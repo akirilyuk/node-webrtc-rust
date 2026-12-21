@@ -648,10 +648,10 @@ When enabled, `VoiceAgent::start` accepts optional session attributes (`session_
 
 **Span / metric attributes for vendor grouping:**
 
-| Attribute    | Spans / metrics                                      | Values                                                                                                  |
-| ------------ | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `stt.vendor` | `voice.session`, `voice.stt`, `voice_stt_latency_ms` | `openai`, `deepgram`, `google`, `assemblyai`, `local-sherpa`, `mock`                                    |
-| `tts.vendor` | `voice.session`, `voice.tts`, `voice_tts_latency_ms` | `openai`, `elevenlabs`, `google`, `cartesia`, `fishaudio`, `mistral`, `gradium`, `local-sherpa`, `mock` |
+| Attribute    | Spans / metrics                                      | Values                                                                                                                                                                                 |
+| ------------ | ---------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stt.vendor` | `voice.session`, `voice.stt`, `voice_stt_latency_ms` | `openai`, `deepgram`, `elevenlabs`, `fishaudio`, `mistral`, `inworld`, `soniox`, `speechify`, `google`, `assemblyai`, `groq`, `azure`, `aws`, `local-sherpa`, `cluster-sherpa`, `mock` |
+| `tts.vendor` | `voice.session`, `voice.tts`, `voice_tts_latency_ms` | `openai`, `elevenlabs`, `google`, `cartesia`, `fishaudio`, `mistral`, `gradium`, `groq`, `azure`, `aws`, `local-sherpa`, `cluster-sherpa`, `mock`                                      |
 
 **Metrics:** `voice_stt_latency_ms`, `voice_tts_latency_ms`, `sherpa_pool_wait_ms`, `sherpa_pool_entries` (histograms/gauge), plus the per-project turn latency series below.
 

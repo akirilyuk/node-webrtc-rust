@@ -176,6 +176,11 @@ export interface JsMixStats {
    * no longer held in the mix history (a burst after a stall over 340 ms).
    */
   listenerSkipped: number
+  /**
+   * Renders with no new tick that repeated the listener's last heard frame (two renders in
+   * one tick, or a burst slot before the listener's position).
+   */
+  listenerRepeated: number
   /** Frames currently queued. */
   depth: number
   /** Current adaptive target depth in frames (2 to 8). */

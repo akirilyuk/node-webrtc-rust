@@ -31,6 +31,9 @@ const HISTORY_TICKS: usize = 2 * MAX_CATCHUP_TICKS as usize + 2;
 enum ListenerStep {
     /// One tick, `lag` ticks behind the newest.
     Single { lag: u64 },
+    /// No new tick for this render: the last heard tick (at `lag`) again, counted as
+    /// `listener_repeated`.
+    Repeated { lag: u64 },
     /// Two consecutive ticks merged into one frame, catching up by one tick.
     Merged { older_lag: u64, newer_lag: u64 },
     /// Jumped forward to the tick at `lag` (the newest, the oldest still held, or beyond the
@@ -49,6 +52,8 @@ struct SourceSlot {
     listener_catchup_compressed: u64,
     /// Popped frames a listener jumped over (summed over listeners).
     listener_skipped: u64,
+    /// Renders with no new tick that repeated the last heard tick (summed over listeners).
+    listener_repeated: u64,
 }
 
 impl SourceSlot {
@@ -58,6 +63,7 @@ impl SourceSlot {
             history: VecDeque::with_capacity(HISTORY_TICKS),
             listener_catchup_compressed: 0,
             listener_skipped: 0,
+            listener_repeated: 0,
         }
     }
 
@@ -469,6 +475,7 @@ impl MixGraph {
         self.inputs.get(participant_id).map(|slot| SourceStats {
             listener_catchup_compressed: slot.listener_catchup_compressed,
             listener_skipped: slot.listener_skipped,
+            listener_repeated: slot.listener_repeated,
             ..slot.queue.stats()
         })
     }
@@ -578,6 +585,11 @@ impl MixGraph {
     /// `MAX_CATCHUP_TICKS` newer than the oldest held tick) jumps once to `newest`, as a merge
     /// per render could not catch up; a burst render further back hears the oldest held tick
     /// and catches up by merging; a render whose own tick is gone too renders silence.
+    ///
+    /// A render with no new tick (two renders at the same instant, or a burst slot whose tick
+    /// lies before the listener's cursor, `newest <= cursor`) repeats the last heard tick
+    /// ([`ListenerStep::Repeated`], counted as `listener_repeated`). A listener's first render
+    /// hears the newest tick and is never a repeat.
     fn next_listener_step(&mut self, listener_id: &str, now: Instant) -> ListenerStep {
         let tick = Duration::from_millis(u64::from(FRAME_MS));
         let behind = match self.clock {
@@ -589,6 +601,7 @@ impl MixGraph {
         };
         let newest = self.tick_count.saturating_sub(behind);
         let tick_count = self.tick_count;
+        let first_render = !self.listener_ticks.contains_key(listener_id);
         let cursor = self
             .listener_ticks
             .entry(listener_id.to_string())
@@ -614,8 +627,15 @@ impl MixGraph {
                 skipped,
             };
         }
+        if trailing == 0 && !first_render {
+            // No new tick for this render (also `newest < cursor`): repeat the last heard
+            // tick, counted.
+            return ListenerStep::Repeated {
+                lag: tick_count - *cursor,
+            };
+        }
         if trailing <= 1 {
-            // On time (or early): hear the next tick if there is one, else repeat the last.
+            // On time: hear the next tick (a first render hears the newest).
             if trailing == 1 {
                 *cursor += 1;
             }
@@ -674,9 +694,9 @@ impl MixGraph {
                 continue;
             }
             let raw = match step {
-                ListenerStep::Single { lag } | ListenerStep::Skipped { lag, .. } => {
-                    slot.frame_at_lag(lag)
-                }
+                ListenerStep::Single { lag }
+                | ListenerStep::Repeated { lag }
+                | ListenerStep::Skipped { lag, .. } => slot.frame_at_lag(lag),
                 ListenerStep::Merged {
                     older_lag,
                     newer_lag,
@@ -686,17 +706,21 @@ impl MixGraph {
             heard.push(participant_id.clone());
         }
 
-        // Listener-level accounting: a frame is never merged or skipped uncounted.
-        let (merged, skipped) = match step {
-            ListenerStep::Single { .. } => (0, 0),
-            ListenerStep::Merged { .. } => (1, 0),
-            ListenerStep::Skipped { skipped, .. } => (0, skipped),
+        // Listener-level accounting: a frame is never merged, skipped or repeated uncounted.
+        // A render with no new tick repeats the last heard tick, counted as
+        // `listener_repeated`.
+        let (merged, skipped, repeated) = match step {
+            ListenerStep::Single { .. } => (0, 0, 0),
+            ListenerStep::Repeated { .. } => (0, 0, 1),
+            ListenerStep::Merged { .. } => (1, 0, 0),
+            ListenerStep::Skipped { skipped, .. } => (0, skipped, 0),
         };
-        if merged + skipped > 0 {
+        if merged + skipped + repeated > 0 {
             for id in &heard {
                 if let Some(slot) = self.inputs.get_mut(id) {
                     slot.listener_catchup_compressed += merged;
                     slot.listener_skipped += skipped;
+                    slot.listener_repeated += repeated;
                 }
             }
             let n = heard.len() as u64;
@@ -705,6 +729,9 @@ impl MixGraph {
             }
             if skipped > 0 {
                 record_mix_frames(MixFrameOutcome::ListenerSkipped, skipped * n);
+            }
+            if repeated > 0 {
+                record_mix_frames(MixFrameOutcome::ListenerRepeated, repeated * n);
             }
         }
 
@@ -1993,7 +2020,7 @@ mod tests {
     }
 
     /// Every counter that may account for a frame a listener hears again (or never hears).
-    fn repeat_counters(graph: &MixGraph) -> [u64; 6] {
+    fn repeat_counters(graph: &MixGraph) -> [u64; 7] {
         let s = graph.source_stats("talker").unwrap();
         [
             s.played,
@@ -2002,23 +2029,29 @@ mod tests {
             s.overflow_compressed,
             s.listener_catchup_compressed,
             s.listener_skipped,
+            s.listener_repeated,
         ]
     }
 
     /// Renders `listener` at `now` and records an uncounted repeat: the output is the
-    /// listener's previous (non-silent) output again and no counter moved.
+    /// listener's previous (non-silent) output again, compared over all samples, and no
+    /// counter moved in this render. The whole frame is compared because a concealment frame
+    /// (the last frame replayed with a fade) starts with the same sample as that frame but
+    /// is a new tick, counted as `concealed` in whichever render popped it.
     fn render_checked(
         graph: &mut MixGraph,
         listener: &str,
         now: Instant,
-        last: &mut HashMap<String, i16>,
+        last: &mut HashMap<String, Bytes>,
         repeats: &mut Vec<String>,
     ) {
         let before = repeat_counters(graph);
-        let sample = first_sample(&graph.render_output(listener, now));
+        let out = graph.render_output(listener, now);
         let after = repeat_counters(graph);
-        let prev = last.insert(listener.to_string(), sample);
-        if sample != 0 && prev == Some(sample) && before == after {
+        let sample = first_sample(&out);
+        let silent = out.pcm.iter().all(|b| *b == 0);
+        let prev = last.insert(listener.to_string(), out.pcm.clone());
+        if !silent && prev.as_ref() == Some(&out.pcm) && before == after {
             repeats.push(format!(
                 "{listener} at +{} ms repeated {sample}",
                 now.duration_since(t0()).as_millis()
@@ -2027,7 +2060,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "reproduces the uncounted repeat; fixed in the next commit"]
     fn a_second_render_in_the_same_tick_is_not_an_uncounted_repeat() {
         // Distinct sample per tick: a frame heard twice shows as the same sample twice.
         let value = |k: u64| 1_000 + 10 * k as i16;
@@ -2044,7 +2076,8 @@ mod tests {
             render_checked(&mut graph, "listener", at, &mut last, &mut same_now);
         }
         assert_ne!(
-            last["listener"], 0,
+            i16::from_le_bytes([last["listener"][0], last["listener"][1]]),
+            0,
             "the talker is heard before the second render"
         );
         render_checked(
@@ -2101,5 +2134,174 @@ mod tests {
             same_now.is_empty() && bunched.is_empty(),
             "uncounted repeats: same now {same_now:?}, bunched after a stall {bunched:?}"
         );
+    }
+
+    #[test]
+    fn newest_before_cursor_is_counted() {
+        // Three pumps on staggered phases (0, 7 and 14 ms). After a stall "c" writes its burst
+        // first and resyncs the clock; "a" planned its burst earlier, so its first slots lie
+        // before the resync point (`newest < cursor`): no new tick for them.
+        let value = |k: u64| 1_000 + 10 * k as i16;
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        let pumps = [("a", 0u64), ("b", 7), ("c", 14)];
+        for (id, _) in pumps {
+            graph.set_listener_sources(id, &["talker".to_string()]);
+        }
+        let mut last = HashMap::new();
+        let mut repeats = Vec::new();
+        for k in 0..20u64 {
+            let at = t0() + ms(20 * k);
+            graph.push_frame_at("talker", tone_frame(1, value(k)), at);
+            for (id, phase) in pumps {
+                render_checked(&mut graph, id, at + ms(phase), &mut last, &mut repeats);
+            }
+        }
+        let resume = t0() + ms(20 * 35 + 15);
+        for k in 20..36u64 {
+            graph.push_frame_at("talker", tone_frame(1, value(k)), resume);
+        }
+        let before = graph.source_stats("talker").unwrap().listener_repeated;
+        for (id, phase, slots) in [("c", 14, 32..36u64), ("a", 0, 30..34), ("b", 7, 32..36)] {
+            for k in slots {
+                render_checked(
+                    &mut graph,
+                    id,
+                    t0() + ms(20 * k + phase),
+                    &mut last,
+                    &mut repeats,
+                );
+            }
+        }
+        let repeated = graph.source_stats("talker").unwrap().listener_repeated - before;
+        assert!(
+            repeated > 0,
+            "a burst slot before the cursor repeats, counted"
+        );
+        assert!(repeats.is_empty(), "uncounted repeats: {repeats:?}");
+    }
+
+    #[test]
+    fn first_render_of_a_listener_is_not_a_repeat() {
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        for l in ["a", "b"] {
+            graph.set_listener_sources(l, &["talker".to_string()]);
+        }
+        for k in 0..5u64 {
+            let at = t0() + ms(20 * k);
+            graph.push_frame_at("talker", tone_frame(1, 1_000 + 10 * k as i16), at);
+            graph.render_output("a", at);
+        }
+        // "b" joins in the tick "a" just rendered: it hears that tick for the first time.
+        graph.render_output("b", t0() + ms(80));
+        assert_eq!(graph.source_stats("talker").unwrap().listener_repeated, 0);
+    }
+
+    /// Two pumps 14 ms apart in phase ("l" at 0, "s" at 14 ms) through 20 stalls of
+    /// 200-400 ms (fixed seed). After each stall every pump writes the newest four due slots
+    /// at their own slot times (`PumpScheduler::plan_tick`), in a random order unless
+    /// `s_first`; the sender's frames arrive bunched. Returns the talker's stats, the
+    /// uncounted repeats and how many bursts "l" wrote first.
+    fn run_stalled_pumps(s_first: bool) -> (SourceStats, Vec<String>, u64) {
+        let value = |k: u64| 1_000 + 10 * (k % 2_000) as i16;
+        let mut seed: u64 = 0x5eed_0004;
+        let mut rand = |lo: u64, hi: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            lo + (seed >> 33) % (hi - lo + 1)
+        };
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        let pumps = [("l", 0u64), ("s", 14u64)];
+        for (id, _) in pumps {
+            graph.set_listener_sources(id, &["talker".to_string()]);
+        }
+        let mut next_slot = [0u64; 2];
+        let mut next_push = 0u64;
+        let mut last = HashMap::new();
+        let mut repeats = Vec::new();
+        let mut l_first = 0;
+        let mut wall = 0u64;
+        for _ in 0..20 {
+            let stall_at = wall + 20 * rand(10, 30);
+            // Paced until the stall: every event in time order, a push before a render.
+            loop {
+                let push_at = 20 * next_push;
+                let (p, at) = (0..2)
+                    .map(|p| (p, 20 * next_slot[p] + pumps[p].1))
+                    .min_by_key(|&(_, at)| at)
+                    .unwrap();
+                if push_at.min(at) >= stall_at {
+                    break;
+                }
+                if push_at <= at {
+                    let frame = tone_frame(1, value(next_push));
+                    graph.push_frame_at("talker", frame, t0() + ms(push_at));
+                    next_push += 1;
+                } else {
+                    render_checked(
+                        &mut graph,
+                        pumps[p].0,
+                        t0() + ms(at),
+                        &mut last,
+                        &mut repeats,
+                    );
+                    next_slot[p] += 1;
+                }
+            }
+            let resume = stall_at + rand(200, 400);
+            while 20 * next_push <= resume {
+                let frame = tone_frame(1, value(next_push));
+                graph.push_frame_at("talker", frame, t0() + ms(resume));
+                next_push += 1;
+            }
+            // Drawn in both modes so the stall schedule is the same.
+            let drawn = rand(0, 1) as usize;
+            let first = if s_first { 1 } else { drawn };
+            if first == 0 {
+                l_first += 1;
+            }
+            for p in [first, 1 - first] {
+                let (id, phase) = pumps[p];
+                let due_end = (resume - phase) / 20 + 1;
+                for k in next_slot[p].max(due_end.saturating_sub(4))..due_end {
+                    render_checked(
+                        &mut graph,
+                        id,
+                        t0() + ms(20 * k + phase),
+                        &mut last,
+                        &mut repeats,
+                    );
+                }
+                next_slot[p] = next_slot[p].max(due_end);
+            }
+            wall = resume;
+        }
+        (graph.source_stats("talker").unwrap(), repeats, l_first)
+    }
+
+    #[test]
+    fn stalled_pumps_on_two_phases_never_repeat() {
+        // Random burst order: when "l" writes its burst first, it resyncs the clock on its own
+        // grid point, and the resync processes one tick. The oldest slot of the burst "s"
+        // writes next can lie before that grid point (resume 0-13 ms after a grid point), so
+        // no tick exists for it: that render repeats the last heard tick, counted as
+        // `listener_repeated`. At most one such render per stall where "l" wrote first; with
+        // this seed it happens twice (resume 5 and 6 ms after a grid point).
+        let (stats, repeats, l_first) = run_stalled_pumps(false);
+        assert!(repeats.is_empty(), "uncounted repeats: {repeats:?}");
+        assert!(
+            stats.listener_repeated <= l_first,
+            "{stats:?} l first {l_first}"
+        );
+        assert_eq!(stats.listener_repeated, 2, "{stats:?}");
+
+        // "s" first, same stall schedule: the grid kept by the resync leaves a tick for
+        // every burst slot of both pumps, so no render repeats.
+        let (stats, repeats, _) = run_stalled_pumps(true);
+        assert!(repeats.is_empty(), "uncounted repeats: {repeats:?}");
+        assert_eq!(stats.listener_repeated, 0, "{stats:?}");
     }
 }

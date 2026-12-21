@@ -200,6 +200,9 @@ pub struct JsMixStats {
     /// Popped frames a listener jumped over after a render more than 8 ticks late, or ticks
     /// no longer held in the mix history (a burst after a stall over 340 ms).
     pub listener_skipped: f64,
+    /// Renders with no new tick that repeated the listener's last heard frame (two renders in
+    /// one tick, or a burst slot before the listener's position).
+    pub listener_repeated: f64,
     /// Frames currently queued.
     pub depth: u32,
     /// Current adaptive target depth in frames (2 to 8).
@@ -217,6 +220,7 @@ impl From<SourceStats> for JsMixStats {
             decode_errors: s.decode_errors as f64,
             listener_catchup_compressed: s.listener_catchup_compressed as f64,
             listener_skipped: s.listener_skipped as f64,
+            listener_repeated: s.listener_repeated as f64,
             depth: s.depth as u32,
             target: s.target as u32,
         }

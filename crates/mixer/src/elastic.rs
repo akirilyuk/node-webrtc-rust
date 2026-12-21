@@ -19,7 +19,8 @@
 //!
 //! Accounting invariant: `pushed = played + compressed + overflow_compressed + depth`. `played`
 //! counts frames popped by the media clock; what a listener actually receives is
-//! `played` minus its `listener_skipped` frames, with `listener_catchup_compressed` pairs merged.
+//! `played` minus its `listener_skipped` frames, with `listener_catchup_compressed` pairs merged
+//! and `listener_repeated` renders (no new tick) repeating the last heard frame.
 //! Concealment frames are not source frames and are counted separately.
 //!
 //! The queue never reads the clock: callers pass `now` to [`ElasticFrameQueue::push`].
@@ -76,6 +77,10 @@ pub struct SourceStats {
     /// `MAX_CATCHUP_TICKS` late and it jumped to the present (listener-level, summed over
     /// listeners; set by the graph, `0` on a bare queue).
     pub listener_skipped: u64,
+    /// Renders with no new tick that repeated the listener's last heard frame (two renders in
+    /// one tick, or a burst slot before the listener's cursor; listener-level, summed over
+    /// listeners; set by the graph, `0` on a bare queue).
+    pub listener_repeated: u64,
     /// Frames currently queued.
     pub depth: usize,
     /// Current adaptive target depth in frames.
@@ -224,6 +229,7 @@ impl ElasticFrameQueue {
             decode_errors: self.decode_errors,
             listener_catchup_compressed: 0,
             listener_skipped: 0,
+            listener_repeated: 0,
             depth: self.frames.len(),
             target: self.target,
         }

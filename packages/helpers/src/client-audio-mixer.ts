@@ -242,7 +242,8 @@ export function clientsShareMixGroup(
  * Sink for mixer warnings. `message` is the full single-line text (legacy format, so a
  * one-argument sink keeps every counter); `fields` carries the same values structured.
  * Queue-pressure fields: `{ peerId, compressed, concealed, overflowCompressed, decodeErrors,
- * listenerCatchupCompressed, listenerSkipped, depth, target }` (counter deltas since the last
+ * listenerCatchupCompressed, listenerSkipped, listenerRepeated, depth, target }` (counter deltas
+ * since the last
  * warning, as numbers; depth and target are current values).
  */
 export type ClientMixerWarn = (message: string, fields?: Record<string, unknown>) => void
@@ -261,7 +262,8 @@ export function formatQueuePressureLine(message: string, fields: Record<string, 
     `concealed=+${String(fields.concealed)} overflowCompressed=+${String(fields.overflowCompressed)} ` +
     `decodeErrors=+${String(fields.decodeErrors)} depth=${String(fields.depth)} target=${String(fields.target)} ` +
     `listenerCatchupCompressed=+${String(fields.listenerCatchupCompressed)} ` +
-    `listenerSkipped=+${String(fields.listenerSkipped)}`
+    `listenerSkipped=+${String(fields.listenerSkipped)} ` +
+    `listenerRepeated=+${String(fields.listenerRepeated)}`
   )
 }
 
@@ -289,7 +291,7 @@ export type ClientAudioMixerOptions = {
    * Sink for rate-limited queue-pressure warnings. `message` is the full single-line text
    * (legacy format); `fields` is the same values structured:
    * `{ peerId, compressed, concealed, overflowCompressed, decodeErrors, listenerCatchupCompressed,
-   * listenerSkipped, depth, target }`.
+   * listenerSkipped, listenerRepeated, depth, target }`.
    * Default prints the message to `console.warn`.
    */
   warn?: ClientMixerWarn
@@ -319,6 +321,7 @@ type QueuePressureCounters = Pick<
   | 'decodeErrors'
   | 'listenerCatchupCompressed'
   | 'listenerSkipped'
+  | 'listenerRepeated'
 >
 
 type QueueStatsWatch = {
@@ -334,6 +337,7 @@ const ZERO_QUEUE_PRESSURE: QueuePressureCounters = {
   decodeErrors: 0,
   listenerCatchupCompressed: 0,
   listenerSkipped: 0,
+  listenerRepeated: 0,
 }
 
 type PeerMixState = {
@@ -1247,6 +1251,7 @@ export class ClientAudioMixer {
         listenerCatchupCompressed:
           stats.listenerCatchupCompressed - watch.baseline.listenerCatchupCompressed,
         listenerSkipped: stats.listenerSkipped - watch.baseline.listenerSkipped,
+        listenerRepeated: stats.listenerRepeated - watch.baseline.listenerRepeated,
       }
       if (
         delta.compressed <= 0 &&
@@ -1254,7 +1259,8 @@ export class ClientAudioMixer {
         delta.overflowCompressed <= 0 &&
         delta.decodeErrors <= 0 &&
         delta.listenerCatchupCompressed <= 0 &&
-        delta.listenerSkipped <= 0
+        delta.listenerSkipped <= 0 &&
+        delta.listenerRepeated <= 0
       ) {
         continue
       }
@@ -1269,6 +1275,7 @@ export class ClientAudioMixer {
         decodeErrors: stats.decodeErrors,
         listenerCatchupCompressed: stats.listenerCatchupCompressed,
         listenerSkipped: stats.listenerSkipped,
+        listenerRepeated: stats.listenerRepeated,
       }
       const fields = {
         peerId,
@@ -1278,6 +1285,7 @@ export class ClientAudioMixer {
         decodeErrors: delta.decodeErrors,
         listenerCatchupCompressed: delta.listenerCatchupCompressed,
         listenerSkipped: delta.listenerSkipped,
+        listenerRepeated: delta.listenerRepeated,
         depth: stats.depth,
         target: stats.target,
       }

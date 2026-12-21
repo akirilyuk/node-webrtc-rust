@@ -19,6 +19,7 @@ function zeroStats(): MixStats {
     decodeErrors: 0,
     listenerCatchupCompressed: 0,
     listenerSkipped: 0,
+    listenerRepeated: 0,
     depth: 2,
     target: 3,
   }
@@ -114,7 +115,7 @@ describe('ClientAudioMixer mix queue warnings', () => {
     await tick(1000)
     expect(warn).toHaveBeenCalledTimes(1)
     expect(warn).toHaveBeenCalledWith(
-      '[mix] queue pressure peerId=speaker compressed=+3 concealed=+0 overflowCompressed=+0 decodeErrors=+0 depth=7 target=4 listenerCatchupCompressed=+0 listenerSkipped=+0',
+      '[mix] queue pressure peerId=speaker compressed=+3 concealed=+0 overflowCompressed=+0 decodeErrors=+0 depth=7 target=4 listenerCatchupCompressed=+0 listenerSkipped=+0 listenerRepeated=+0',
       {
         peerId: 'speaker',
         compressed: 3,
@@ -123,6 +124,7 @@ describe('ClientAudioMixer mix queue warnings', () => {
         decodeErrors: 0,
         listenerCatchupCompressed: 0,
         listenerSkipped: 0,
+        listenerRepeated: 0,
         depth: 7,
         target: 4,
       },
@@ -144,7 +146,7 @@ describe('ClientAudioMixer mix queue warnings', () => {
     await legacy.pumpMixFrame('listener', out)
     legacy.stopMixPump('listener')
     expect(lines[0]).toBe(
-      '[mix] queue pressure peerId=speaker compressed=+3 concealed=+0 overflowCompressed=+0 decodeErrors=+0 depth=2 target=3 listenerCatchupCompressed=+0 listenerSkipped=+0',
+      '[mix] queue pressure peerId=speaker compressed=+3 concealed=+0 overflowCompressed=+0 decodeErrors=+0 depth=2 target=3 listenerCatchupCompressed=+0 listenerSkipped=+0 listenerRepeated=+0',
     )
   })
 
@@ -163,7 +165,7 @@ describe('ClientAudioMixer mix queue warnings', () => {
       def.stopMixPump('listener')
       expect(spy).toHaveBeenCalledTimes(1)
       expect(spy).toHaveBeenCalledWith(
-        '[mix] queue pressure peerId=speaker compressed=+2 concealed=+1 overflowCompressed=+0 decodeErrors=+0 depth=2 target=3 listenerCatchupCompressed=+0 listenerSkipped=+0',
+        '[mix] queue pressure peerId=speaker compressed=+2 concealed=+1 overflowCompressed=+0 decodeErrors=+0 depth=2 target=3 listenerCatchupCompressed=+0 listenerSkipped=+0 listenerRepeated=+0',
       )
     } finally {
       spy.mockRestore()
@@ -180,12 +182,23 @@ describe('ClientAudioMixer mix queue warnings', () => {
         decodeErrors: 4,
         listenerCatchupCompressed: 7,
         listenerSkipped: 8,
+        listenerRepeated: 9,
         depth: 5,
         target: 6,
       }),
     ).toBe(
-      '[mix] queue pressure peerId=p compressed=+1 concealed=+2 overflowCompressed=+3 decodeErrors=+4 depth=5 target=6 listenerCatchupCompressed=+7 listenerSkipped=+8',
+      '[mix] queue pressure peerId=p compressed=+1 concealed=+2 overflowCompressed=+3 decodeErrors=+4 depth=5 target=6 listenerCatchupCompressed=+7 listenerSkipped=+8 listenerRepeated=+9',
     )
+  })
+
+  it('warns when a listener repeated its last heard frame', async () => {
+    const s = stats.get('speaker')!
+    s.played = 40
+    s.listenerRepeated = 3
+    await tick(1000)
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(warn.mock.calls[0]![0]).toContain('listenerSkipped=+0 listenerRepeated=+3')
+    expect(warn.mock.calls[0]![1]).toMatchObject({ listenerRepeated: 3, listenerSkipped: 0 })
   })
 
   it('warns when a late listener skipped or merged popped frames', async () => {
@@ -195,10 +208,13 @@ describe('ClientAudioMixer mix queue warnings', () => {
     s.listenerSkipped = 5
     await tick(1000)
     expect(warn).toHaveBeenCalledTimes(1)
-    expect(warn.mock.calls[0]![0]).toContain('listenerCatchupCompressed=+2 listenerSkipped=+5')
+    expect(warn.mock.calls[0]![0]).toContain(
+      'listenerCatchupCompressed=+2 listenerSkipped=+5 listenerRepeated=+0',
+    )
     expect(warn.mock.calls[0]![1]).toMatchObject({
       listenerCatchupCompressed: 2,
       listenerSkipped: 5,
+      listenerRepeated: 0,
     })
   })
 

@@ -345,7 +345,8 @@ export interface Attribution {
  * - Opus onset: none. The first gap (frames before the first heard marker) holds up to
  *   {@link ONSET_INSERTED_FRAMES} frame inserted after the mixer at the talkspurt start; that
  *   frame stands in for nothing, so a missing onset marker needs a logged cause like any other
- *   (an extra unknown frame there is reported as `onsetExcess`);
+ *   (an extra unknown frame there is reported as `onsetExcess`). `opts.onsetInsertedFrames`
+ *   sets that number: 0 for the pump's pre-encoder output (the tee), where no frame is inserted;
  * - Opus smear: each merge pair of two seqs lends one stand-in, used once, to one missing index
  *   within {@link SMEAR_DISTANCE} seqs of either side, in any gap (the smear can cross a heard
  *   marker).
@@ -368,7 +369,7 @@ export function attributeMissing(
   sent: number,
   base: number,
   log: readonly AccountingEntryLike[],
-  opts: { capStandIns?: boolean } = {},
+  opts: { capStandIns?: boolean; onsetInsertedFrames?: number } = {},
 ): Attribution {
   const heardSet = new Set<number>()
   for (const d of detected) if (typeof d === 'number' && d < sent) heardSet.add(d)
@@ -445,7 +446,7 @@ export function attributeMissing(
   // frame stands in for nothing.
   const onsetInserted = (g: (typeof gaps)[number]) =>
     opts.capStandIns && g === gaps[0] && firstMarkerPos >= 0
-      ? Math.min(g.unknown, ONSET_INSERTED_FRAMES)
+      ? Math.min(g.unknown, opts.onsetInsertedFrames ?? ONSET_INSERTED_FRAMES)
       : 0
   const avail = (g: (typeof gaps)[number]) => g.unknown - onsetInserted(g)
   let firstGapUsed = 0
@@ -512,8 +513,17 @@ export function attributeMissing(
   }
   const heardInSkipped = [...heardSet].filter((i) => skipped.has(i)).sort((x, y) => x - y)
   const g0 = gaps[0]
+  // Frames of the first gap a logged event explains even when they stand in for nothing: a
+  // concealment played there, a skip landing touching it.
+  const firstGapCauses = g0
+    ? log.filter((e) => e.kind === 'concealed' && e.a - base >= g0.lo && e.a - base < g0.hi)
+        .length +
+      log.filter((e) => e.kind === 'range' && e.a - base <= g0.hi && e.b - base >= g0.lo).length
+    : 0
   const onsetExcess =
-    opts.capStandIns && g0 && firstMarkerPos >= 0 ? Math.max(0, avail(g0) - firstGapUsed) : 0
+    opts.capStandIns && g0 && firstMarkerPos >= 0
+      ? Math.max(0, avail(g0) - Math.max(firstGapUsed, firstGapCauses))
+      : 0
   return {
     heard: [...heardSet].sort((x, y) => x - y),
     accounted: accounted.sort((x, y) => x - y),

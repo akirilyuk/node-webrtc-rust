@@ -169,6 +169,70 @@ async function waitForListenerPumpFirstRender(
 type ClientMixer = NonNullable<ReturnType<VoiceAgentSessionHost['getClientMixer']>>
 
 /**
+ * The listener pump's write tee: every mixed frame the native pump writes to the listener's PC
+ * outbound, before the Opus encoder. The mixer continuity oracle judges this sequence (a mixer
+ * loss shows here; encoder, transport and receiver losses do not). The casts reach private
+ * fields (`peers[..].pcOutbound`, `graph.nativePumpStats`): ClientAudioMixer has no public
+ * accessor for either, and these are test-only reads.
+ */
+function attachListenerTee(mixer: ClientMixer, listenerPid: string, label: string) {
+  const outbound = (
+    mixer as unknown as { peers?: Map<string, { pcOutbound?: LocalAudioTrack }> }
+  ).peers?.get(listenerPid)?.pcOutbound
+  const stats = (
+    mixer as unknown as {
+      graph?: { nativePumpStats?(id: string): { framesWritten: number } | null }
+    }
+  ).graph?.nativePumpStats
+  if (!outbound || typeof stats !== 'function') {
+    throw new Error(`${label}: no native pump outbound or stats for listener ${listenerPid}`)
+  }
+  const written = () => stats.call((mixer as unknown as { graph: unknown }).graph, listenerPid)
+  const writtenNow = () => written()?.framesWritten ?? -1
+  const detected: DetectedIndex[] = []
+  const times: number[] = []
+  const t0 = performance.now()
+  outbound.setWriteSampleTee((data: Buffer) => {
+    times.push(Math.round(performance.now() - t0))
+    for (let off = 0; off + FRAME_BYTES <= data.length; off += FRAME_BYTES) {
+      detected.push(detectIndex(data.subarray(off, off + FRAME_BYTES)))
+    }
+  })
+  const written0 = writtenNow()
+  let detached = false
+  return {
+    detected,
+    times,
+    /**
+     * Barrier: the tee has seen every frame the pump has written so far (read in one tick).
+     * A tee that misses frames never catches up and fails loudly: the precondition of the
+     * oracle on this sequence is written == seen.
+     */
+    async catchUp(what: string, timeoutMs = DEADLINE_MS): Promise<void> {
+      const deadline = Date.now() + timeoutMs
+      for (;;) {
+        const w = writtenNow() - written0
+        if (detected.length >= w) return
+        if (Date.now() > deadline) {
+          throw new Error(`${what}: tee saw ${detected.length} of ${w} written frames`)
+        }
+        await delay(5)
+      }
+    },
+    /** Detaches the tee; returns written and seen at that tick. */
+    detach(): { written: number; seen: number } {
+      const out = { written: writtenNow() - written0, seen: detected.length }
+      if (!detached) outbound.setWriteSampleTee(null)
+      detached = true
+      return out
+    },
+  }
+}
+
+/** Stalled runs (MIX_FC_EXTERNAL_STALLS): the received stream is dumped, not asserted. */
+const EXTERNAL_STALLS = Boolean(process.env.MIX_FC_EXTERNAL_STALLS)
+
+/**
  * End-of-burst barrier. It replaces a 500 ms quiet wait: a timing guess that ended a stalled
  * run while the burst's tail was still queued in the mixer (c5f/batch/stall-1.log,
  * listener-pump-holds: markers 134-149 missing at the pump output too). Waits until every marked
@@ -541,8 +605,11 @@ interface BurstAccounting {
 
 /** What the bounds judge: the heard sequence, the burst's accounting and the cumulative totals. */
 interface CaseResult {
+  /** The received sequence (after encoder, transport and receiver). */
   seq: SequenceAnalysis
   burst: BurstAccounting
+  /** The mixer's output (the pump's write tee): what the mixer oracle judges. */
+  mix: { seq: SequenceAnalysis; burst: BurstAccounting }
   /** Cumulative counters of the source at the end of the burst. */
   totals: MixStats | null
 }
@@ -556,6 +623,7 @@ function accountBurst(
   base: MixStats,
   totals: MixStats | null,
   log: AccountingEntryLike[] | null,
+  onsetInsertedFrames?: number,
 ): BurstAccounting {
   const entries = log ?? []
   return {
@@ -565,6 +633,7 @@ function accountBurst(
     log: entries,
     attribution: attributeMissing(detected, MARKED_FRAMES, base.pushed, entries, {
       capStandIns: true,
+      onsetInsertedFrames,
     }),
   }
 }
@@ -600,11 +669,19 @@ function accountBurst(
  *   364/376 (clean) and 940/948 and 943/966 (stalled) of such loss5 injections and 344/348,
  *   348/348, 384/386 and 364/364 of loss10 are caught; every loss5, loss10 and replay elsewhere
  *   is caught (follow-up: lend smear and count edge concealments only after own allowance).
- * - Burst start (chunk 5f): the frames before the first heard marker hold exactly the one frame
- *   inserted after the mixer at the talkspurt start (an ambiguous frame, never in the pump's
- *   pre-encoder output). It stands in for nothing, so a missing onset marker needs a logged
- *   cause, and any further unknown frame there fails as `onsetExcess`. Each burst waits for the
- *   listener pump's first render, so no onset tick is popped before the listener joins.
+ * - Two sequences (chunk 5f). The mixer oracle (everything below) judges the listener pump's
+ *   write tee, the mixer's output before the Opus encoder, in every run, clean and stalled;
+ *   its precondition is that the tee saw every frame the pump wrote. The received sequence
+ *   (after encoder, transport and receiver) gets the same checks in clean runs only: under
+ *   MIX_FC_EXTERNAL_STALLS the stall freezes the encoder, the transport and the receiver too, so
+ *   the received sequence is dumped (`SEQ`), not asserted.
+ * - Burst start (chunk 5f): at the tee nothing may precede marker 0 but the silence before the
+ *   burst's first write: no unknown frame and no missing onset marker without a logged cause.
+ *   The received sequence holds exactly one frame inserted after the mixer at the talkspurt
+ *   start (an ambiguous frame, never in the tee); it stands in for nothing. Any further unknown
+ *   frame there fails as `onsetExcess`. Each burst waits for the listener pump's first render,
+ *   so no onset tick is popped before the listener joins, and ends on a drained mix (every
+ *   frame pushed, the source queue empty, the listener past the last seq), not on a quiet time.
  * - heardInSkipped == []: a heard marker named as skipped is a wrong log (a test bug).
  * - pushed >= sent: the oracle assumes nothing is lost before the mixer pushes (loopback). Fewer
  *   pushes is a transport loss, reported as such.
@@ -619,19 +696,28 @@ function accountBurst(
  *   given the burst's merge count (counters at the end minus `base`), so a long run of merged
  *   frames that steps the marker more than half its period ahead is read as forward.
  */
-function expectContinuous({ seq, burst, totals }: CaseResult): void {
-  const detail = JSON.stringify({ seq, burst, totals })
+function expectContinuous({ seq, burst, mix, totals }: CaseResult): void {
+  const detail = JSON.stringify({ mix, seq, burst, totals })
   expect(burst.pushed, `transport loss before the mixer: ${detail}`).toBeGreaterThanOrEqual(
     burst.sent,
   )
-  expect(burst.attribution.lost, `frames lost without a counted reason: ${detail}`).toEqual([])
-  expect(burst.attribution.heardInSkipped, `heard markers logged as skipped: ${detail}`).toEqual([])
-  expect(burst.attribution.onsetExcess, `unexplained frames at the burst start: ${detail}`).toBe(0)
-  expect(seq.reordered, detail).toBe(0)
-  expect(seq.span, detail).toBeLessThanOrEqual(burst.sent - 1)
   expect(totals, detail).not.toBeNull()
   const t = totals!
-  expect(seq.duplicates, detail).toBeLessThanOrEqual(t.concealed + t.listenerRepeated)
+  const sides: Array<[string, { seq: SequenceAnalysis; burst: BurstAccounting }]> = [
+    ['mixer output', mix],
+  ]
+  if (!EXTERNAL_STALLS) sides.push(['received', { seq, burst }])
+  for (const [side, r] of sides) {
+    const a = r.burst.attribution
+    expect(a.lost, `${side}: frames lost without a counted reason: ${detail}`).toEqual([])
+    expect(a.heardInSkipped, `${side}: heard markers logged as skipped: ${detail}`).toEqual([])
+    expect(a.onsetExcess, `${side}: unexplained frames at the burst start: ${detail}`).toBe(0)
+    expect(r.seq.reordered, `${side}: ${detail}`).toBe(0)
+    expect(r.seq.span, `${side}: ${detail}`).toBeLessThanOrEqual(burst.sent - 1)
+    expect(r.seq.duplicates, `${side}: ${detail}`).toBeLessThanOrEqual(
+      t.concealed + t.listenerRepeated,
+    )
+  }
   expect(t.decodeErrors, detail).toBe(0)
   // `overflowCompressed` is not asserted to be 0: when the whole test process is starved for
   // about a second (a shared CI host), the source queue fills to its 50-frame capacity and the
@@ -760,35 +846,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
             host!.resolveParticipantId(ids.listener),
             host!.resolveParticipantId(ids.speaker),
           ) ?? null
-      // Diagnosis aid (MIX_FC_DUMP only): the native pump's write tee on the listener's PC
-      // outbound sees each mixed frame before the Opus encoder, so `TEE` vs `SEQ` tells a mixer
-      // loss from a loss after the mixer (encoder, transport, receive).
-      const teeDetected: DetectedIndex[] = []
-      const teeT0 = performance.now()
-      const teeTimes: number[] = []
-      const listenerOutbound = process.env.MIX_FC_DUMP
-        ? (
-            mixer as unknown as {
-              peers?: Map<string, { pcOutbound?: LocalAudioTrack }>
-            }
-          ).peers?.get(host!.resolveParticipantId(ids.listener))?.pcOutbound
-        : undefined
-      listenerOutbound?.setWriteSampleTee((data: Buffer) => {
-        teeTimes.push(Math.round(performance.now() - teeT0))
-        for (let off = 0; off + FRAME_BYTES <= data.length; off += FRAME_BYTES) {
-          teeDetected.push(detectIndex(data.subarray(off, off + FRAME_BYTES)))
-        }
-      })
-      const pumpWritten = () =>
-        (
-          mixer as unknown as {
-            graph?: { nativePumpStats?(id: string): { framesWritten: number } | null }
-          }
-        ).graph?.nativePumpStats?.(host!.resolveParticipantId(ids.listener))?.framesWritten ?? -1
-      const teeWritten0 = listenerOutbound ? pumpWritten() : -1
-      if (process.env.MIX_FC_DUMP && !listenerOutbound) {
-        console.log(`TEE ${caseKey} unavailable (no native pump outbound for the listener)`)
-      }
+      const tee = attachListenerTee(mixer!, host!.resolveParticipantId(ids.listener), caseKey)
       const recorder = startListenerRecorder(listener.agentAudio)
       const base = speakerStats()
       expect(base, `${caseKey}: speaker stats before the burst`).toBeTruthy()
@@ -817,6 +875,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           `${caseKey}: end of marked stream`,
         )
         await waitForReceivedEnd(recorder, `${caseKey}: end of marked stream`)
+        await tee.catchUp(`${caseKey}: end of marked stream`)
       } finally {
         holdTimers.forEach(clearTimeout)
         if (process.env.MIX_FC_DUMP) {
@@ -831,14 +890,8 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
         }
         if (listenerHolds > 0) mixer!.resumeAllMixPumps()
         await recorder.stop()
-        const teeWritten1 = listenerOutbound ? pumpWritten() : -1
-        const teeSeenAtStop = teeDetected.length
-        listenerOutbound?.setWriteSampleTee(null)
-        if (listenerOutbound) {
-          console.log(
-            `TEEMETA ${caseKey} ${JSON.stringify({ written: teeWritten1 - teeWritten0, seen: teeSeenAtStop })}`,
-          )
-        }
+        const teeMeta = tee.detach()
+        if (process.env.MIX_FC_DUMP) console.log(`TEEMETA ${caseKey} ${JSON.stringify(teeMeta)}`)
         if (process.env.MIX_FC_DUMP) {
           const counts = new Map<string, number>()
           for (const d of recorder.detected) counts.set(String(d), (counts.get(String(d)) ?? 0) + 1)
@@ -849,27 +902,30 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       }
       const totals = speakerStats()
       const burst = accountBurst(recorder.detected, base!, totals, accountingLog())
-      const result = analyseSequence(recorder.detected, {
+      const counted = {
         mergedFrames: mergedFrames(totals) - mergedFrames(base),
         listenerCatchupFrames:
           (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed,
         listenerSkippedFrames: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped,
-      })
+      }
+      const result = analyseSequence(recorder.detected, counted)
+      const mix = {
+        seq: analyseSequence(tee.detected, counted),
+        burst: accountBurst(tee.detected, base!, totals, accountingLog(), 0),
+      }
       // Machine-readable lines for aggregating repeated runs (and the evidence injector).
       if (process.env.MIX_FC_DUMP) {
         console.log(`SEQ ${caseKey} ${JSON.stringify(recorder.detected)}`)
-        if (listenerOutbound) {
-          console.log(`TEE ${caseKey} ${JSON.stringify(teeDetected)}`)
-          console.log(`TEETIMES ${caseKey} ${JSON.stringify(teeTimes)}`)
-        }
+        console.log(`TEE ${caseKey} ${JSON.stringify(tee.detected)}`)
+        console.log(`TEETIMES ${caseKey} ${JSON.stringify(tee.times)}`)
         console.log(
           `ACCT ${caseKey} ${JSON.stringify({ base: base!.pushed, merged: mergedFrames(totals) - mergedFrames(base), catchup: (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed, skipped: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped, sent: burst.sent, pushed: burst.pushed, concealed: totals?.concealed, listenerRepeated: totals?.listenerRepeated, concealedBurst: (totals?.concealed ?? 0) - base!.concealed, standInsUsed: burst.attribution.standInsUsed, standInGaps: burst.attribution.standInGaps, log: burst.log })}`,
         )
       }
       console.log(
-        `MIXSTATS ${JSON.stringify({ pattern, ...result, attribution: burst.attribution, totals, heldBacklogDepth })}`,
+        `MIXSTATS ${JSON.stringify({ pattern, ...result, attribution: burst.attribution, mixAttribution: mix.burst.attribution, totals, heldBacklogDepth })}`,
       )
-      return { seq: result, burst, totals, heldBacklogDepth }
+      return { seq: result, burst, mix, totals, heldBacklogDepth }
     } finally {
       closeClient(speaker)
       closeClient(listener)
@@ -924,17 +980,25 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
             host!.resolveParticipantId(ids.listener),
             host!.resolveParticipantId(ids.speaker),
           ) ?? null
+      const tee = attachListenerTee(
+        host!.getClientMixer()!,
+        host!.resolveParticipantId(ids.listener),
+        caseKey,
+      )
       const recorder = startListenerRecorder(listener.agentAudio)
       const results: Array<CaseResult & { firstFrameMs: number }> = []
       let resume: { beforeFirstPush: MixStats; afterFirstPush: MixStats } | undefined
       try {
         let from = 0
+        let teeFrom = 0
         for (let burst = 0; burst < 2; burst++) {
           let onFirstWritten: (() => Promise<void>) | undefined
           let base = speakerStats()
           if (burst > 0) {
             await delay(pauseMs)
             from = recorder.nextStream()
+            await tee.catchUp(`${caseKey}: tee before burst ${burst}`)
+            teeFrom = tee.detected.length
             // The first push after the pause is the only one whose arrival gap spans the
             // pause, and host load can only make that gap longer. Hold the sender after its
             // first frame until that frame is in the source queue, so the queue state read
@@ -990,6 +1054,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
             `${caseKey}: burst ${burst} end of marked stream`,
           )
           await waitForReceivedEnd(recorder, `${caseKey}: burst ${burst} end of marked stream`)
+          await tee.catchUp(`${caseKey}: burst ${burst} end of marked stream`)
           if (process.env.MIX_FC_DUMP) {
             const s = speakerStats()
             console.log(
@@ -1001,25 +1066,34 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           const totals = speakerStats()
           const detected = recorder.detected.slice(from)
           const accounting = accountBurst(detected, base!, totals, accountingLog())
-          const seq = analyseSequence(detected, {
+          const counted = {
             mergedFrames: mergedFrames(totals) - mergedFrames(base),
             listenerCatchupFrames:
               (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed,
             listenerSkippedFrames: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped,
-          })
+          }
+          const seq = analyseSequence(detected, counted)
+          const teeSlice = tee.detected.slice(teeFrom)
+          const mix = {
+            seq: analyseSequence(teeSlice, counted),
+            burst: accountBurst(teeSlice, base!, totals, accountingLog(), 0),
+          }
           console.log(
             `MIXSTATS ${JSON.stringify({ pattern: `${caseKey}-burst${burst}`, ...seq, firstFrameMs, attribution: accounting.attribution, totals, resume: burst > 0 ? resume : undefined })}`,
           )
           if (process.env.MIX_FC_DUMP) {
             console.log(`SEQ ${caseKey}-burst${burst} ${JSON.stringify(detected)}`)
+            console.log(`TEE ${caseKey}-burst${burst} ${JSON.stringify(teeSlice)}`)
             console.log(
               `ACCT ${caseKey}-burst${burst} ${JSON.stringify({ base: base!.pushed, merged: mergedFrames(totals) - mergedFrames(base), catchup: (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed, skipped: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped, sent: accounting.sent, pushed: accounting.pushed, concealed: totals?.concealed, listenerRepeated: totals?.listenerRepeated, concealedBurst: (totals?.concealed ?? 0) - base!.concealed, standInsUsed: accounting.attribution.standInsUsed, standInGaps: accounting.attribution.standInGaps, log: accounting.log })}`,
             )
           }
-          results.push({ seq, burst: accounting, totals, firstFrameMs })
+          results.push({ seq, burst: accounting, mix, totals, firstFrameMs })
         }
       } finally {
         await recorder.stop()
+        const teeMeta = tee.detach()
+        if (process.env.MIX_FC_DUMP) console.log(`TEEMETA ${caseKey} ${JSON.stringify(teeMeta)}`)
       }
       expect(resume, `${caseKey}: no first push observed after the pause`).toBeDefined()
       return { bursts: results, resume: resume! }

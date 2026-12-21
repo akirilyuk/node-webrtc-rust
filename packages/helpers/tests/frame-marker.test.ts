@@ -421,6 +421,29 @@ describe('frame-marker helper', () => {
       expect(at.onsetExcess).toBe(1)
     })
 
+    it('stand-in cap at the tee (no inserted onset frame): only silence may precede marker 0', () => {
+      const tee = { capStandIns: true, onsetInsertedFrames: 0 }
+      const clean: DetectedIndex[] = ['silence', 'silence', ...all()]
+      expect(attributeMissing(clean, 20, 100, [], tee).onsetExcess).toBe(0)
+      expect(attributeMissing(clean, 20, 100, [], tee).lost).toEqual([])
+      const one: DetectedIndex[] = ['silence', 'ambiguous', ...all()]
+      expect(attributeMissing(one, 20, 100, [], tee).onsetExcess).toBe(1)
+      const missing: DetectedIndex[] = ['silence', 'ambiguous', ...all().slice(1)]
+      expect(attributeMissing(missing, 20, 100, [], tee).lost).toEqual([
+        { indices: [0], standIns: 0 },
+      ])
+      // A logged cause inside the first gap still allows its stand-in: a skip landing on 1.
+      const skipped = attributeMissing(
+        missing,
+        20,
+        100,
+        [{ reason: 'skipped', kind: 'range', a: 100, b: 100 }],
+        tee,
+      )
+      expect(skipped.lost).toEqual([])
+      expect(skipped.onsetExcess).toBe(0)
+    })
+
     it('stand-in cap: the onset frame stands in for no missing onset marker', () => {
       // The c5e/c5f shape: marker 0 never heard, one ambiguous frame before marker 1.
       const lead: DetectedIndex[] = ['silence', 'ambiguous', ...all().slice(1)]

@@ -798,6 +798,10 @@ async fn server_close_mid_response_yields_closed_then_errors() {
         S2sOutput::Closed { reason } => assert!(reason.contains("1011"), "{reason}"),
         other => panic!("{other:?}"),
     }
+    assert!(matches!(
+        p.next_output(Duration::from_millis(100)).await,
+        Err(SpeechError::Vendor { .. })
+    ));
     assert_closed_error(&p).await;
 }
 

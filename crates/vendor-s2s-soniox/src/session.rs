@@ -79,7 +79,8 @@ struct Shared {
 
 struct Inner {
     cmd_tx: mpsc::Sender<Command>,
-    out_tx: mpsc::UnboundedSender<S2sOutput>,
+    /// Weak, so the output channel closes when the reader ends (`next_output` then errors).
+    out_tx: mpsc::WeakUnboundedSender<S2sOutput>,
     out_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<S2sOutput>>,
     shared: Arc<Shared>,
     reader: Mutex<Option<JoinHandle<()>>>,
@@ -384,11 +385,12 @@ impl S2sProvider for SonioxSession {
             raw: cfg.raw_vendor_events,
             st: MapState::new(cfg.user_transcripts),
         };
-        let reader = tokio::spawn(reader_task(stream, shared.clone(), out_tx.clone(), ctx));
+        let weak_out_tx = out_tx.downgrade();
+        let reader = tokio::spawn(reader_task(stream, shared.clone(), out_tx, ctx));
         let writer = tokio::spawn(writer_task(sink, cmd_rx, shared.clone()));
         let inner = Arc::new(Inner {
             cmd_tx,
-            out_tx,
+            out_tx: weak_out_tx,
             out_rx: tokio::sync::Mutex::new(out_rx),
             shared,
             reader: Mutex::new(Some(reader)),
@@ -470,11 +472,13 @@ impl S2sProvider for SonioxSession {
         s2s_debug(NAME, "send", "tool_result", "");
         let (frame, notice) = protocol::tool_result_frame(call_id, output, is_error);
         if let Some(message) = notice {
-            let _ = inner.out_tx.send(S2sOutput::Error {
-                code: Some("tool_result_too_large".into()),
-                message,
-                fatal: false,
-            });
+            if let Some(tx) = inner.out_tx.upgrade() {
+                let _ = tx.send(S2sOutput::Error {
+                    code: Some("tool_result_too_large".into()),
+                    message,
+                    fatal: false,
+                });
+            }
         }
         send_json(&inner, frame).await
     }

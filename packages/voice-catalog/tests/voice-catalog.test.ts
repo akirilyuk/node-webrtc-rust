@@ -37,6 +37,10 @@ const EXPECTED_VENDOR_IDS = [
   'cartesia',
   'fishaudio',
   'mistral',
+  'inworld',
+  'soniox',
+  'speechify',
+  'gradium',
   'assemblyai',
   'google',
   'groq',
@@ -137,6 +141,45 @@ describe('crate-aligned allowlist snapshots', () => {
     expect(
       validateVoiceCatalogChoice('mistral', 'sttModel', 'voxtral-mini-transcribe-realtime-3-0'),
     ).toBeNull()
+  })
+
+  test('inworld, soniox, speechify and gradium catalog entries', () => {
+    const inworld = getVendor('inworld')
+    expect(inworld?.stt).toBe(true)
+    expect(inworld?.tts).toBe(false)
+    expect(inworld?.defaultSttModel).toBe('inworld/inworld-stt-1.5')
+    expect(sttModelAllowlist('inworld')).toEqual([
+      'inworld/inworld-stt-1.5',
+      'inworld/inworld-stt-1',
+    ])
+    expect(sttTransports('inworld')).toEqual(['websocket'])
+    expect(inworld?.defaultSttTransport).toBe('websocket')
+
+    const soniox = getVendor('soniox')
+    expect(soniox?.stt).toBe(true)
+    expect(soniox?.tts).toBe(false)
+    expect(soniox?.defaultSttModel).toBe('stt-rt-v6')
+    expect(sttModelAllowlist('soniox')).toEqual(['stt-rt-v6', 'stt-rt-v5'])
+    expect(sttTransports('soniox')).toEqual(['websocket'])
+    expect(soniox?.defaultSttTransport).toBe('websocket')
+
+    const speechify = getVendor('speechify')
+    expect(speechify?.stt).toBe(true)
+    expect(speechify?.tts).toBe(false)
+    expect(speechify?.defaultSttModel).toBe('homer-1.0')
+    expect(sttModelAllowlist('speechify')).toEqual(['homer-1.0'])
+    expect(sttTransports('speechify')).toEqual(['websocket'])
+    expect(speechify?.defaultSttTransport).toBe('websocket')
+
+    const gradium = getVendor('gradium')
+    expect(gradium?.stt).toBe(false)
+    expect(gradium?.tts).toBe(true)
+    expect(gradium?.defaultTtsModel).toBe('default')
+    expect(gradium?.defaultTtsVoice).toBeUndefined()
+    expect(gradium?.ttsVoiceIds).toBe('open')
+    expect(ttsModelAllowlist('gradium')).toEqual(['default', 'gradium-tts-beta-202611'])
+    expect(ttsTransports('gradium')).toEqual(['websocket'])
+    expect(gradium?.defaultTtsTransport).toBe('websocket')
   })
 
   test('openai STT models', () => {

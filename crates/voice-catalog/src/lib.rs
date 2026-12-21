@@ -390,6 +390,49 @@ mod tests {
     }
 
     #[test]
+    fn inworld_catalog_entry() {
+        assert_eq!(
+            default_stt_model("inworld"),
+            Some("inworld/inworld-stt-1.5")
+        );
+        assert_eq!(
+            stt_models("inworld"),
+            Some(&["inworld/inworld-stt-1.5", "inworld/inworld-stt-1"][..])
+        );
+        assert_eq!(stt_transports("inworld"), &["websocket"]);
+        assert_eq!(default_stt_transport("inworld"), Some("websocket"));
+    }
+
+    #[test]
+    fn soniox_catalog_entry() {
+        assert_eq!(default_stt_model("soniox"), Some("stt-rt-v6"));
+        assert_eq!(stt_models("soniox"), Some(&["stt-rt-v6", "stt-rt-v5"][..]));
+        assert_eq!(stt_transports("soniox"), &["websocket"]);
+        assert_eq!(default_stt_transport("soniox"), Some("websocket"));
+    }
+
+    #[test]
+    fn speechify_catalog_entry() {
+        assert_eq!(default_stt_model("speechify"), Some("homer-1.0"));
+        assert_eq!(stt_models("speechify"), Some(&["homer-1.0"][..]));
+        assert_eq!(stt_transports("speechify"), &["websocket"]);
+        assert_eq!(default_stt_transport("speechify"), Some("websocket"));
+    }
+
+    #[test]
+    fn gradium_catalog_entry() {
+        assert_eq!(default_tts_model("gradium"), Some("default"));
+        assert_eq!(default_tts_voice("gradium"), None);
+        assert_eq!(tts_voice_ids("gradium"), Some("open"));
+        assert_eq!(
+            tts_models("gradium"),
+            Some(&["default", "gradium-tts-beta-202611"][..])
+        );
+        assert_eq!(tts_transports("gradium"), &["websocket"]);
+        assert_eq!(default_tts_transport("gradium"), Some("websocket"));
+    }
+
+    #[test]
     fn mistral_preset_voices() {
         let presets = tts_preset_voices("mistral");
         assert_eq!(presets.len(), 36);

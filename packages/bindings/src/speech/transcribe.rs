@@ -166,6 +166,9 @@ pub(crate) fn check_vendor(config: &SttConfig, audio_ms: u64) -> Result<(), Tran
         | SttVendor::Elevenlabs
         | SttVendor::Fishaudio
         | SttVendor::Mistral
+        | SttVendor::Inworld
+        | SttVendor::Soniox
+        | SttVendor::Speechify
         | SttVendor::Google
         | SttVendor::Assemblyai
         | SttVendor::Aws => unsupported("is only reachable through a realtime streaming socket"),
@@ -659,6 +662,9 @@ mod tests {
             SttVendor::Elevenlabs,
             SttVendor::Fishaudio,
             SttVendor::Mistral,
+            SttVendor::Inworld,
+            SttVendor::Soniox,
+            SttVendor::Speechify,
             SttVendor::Google,
             SttVendor::Assemblyai,
             SttVendor::Aws,

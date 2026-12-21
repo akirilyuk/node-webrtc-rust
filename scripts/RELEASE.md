@@ -191,7 +191,14 @@ Job **`Sync main package-lock (PR)`** in [`release.yml`](../.github/workflows/re
 7. **Auto-merges:** GraphQL `enablePullRequestAutoMerge` with `SQUASH` via `actions/github-script` (repo has `allow_auto_merge` and `delete_branch_on_merge`). A merge made by the App's auto-merge is an App event, so [`build-main.yml`](../.github/workflows/build-main.yml) runs on it.
 8. **Janitor:** [`scripts/ci/lock-pr-janitor.cjs`](ci/lock-pr-janitor.cjs) runs in the release job right after the PR is opened and hourly from [`lock-pr-janitor.yml`](../.github/workflows/lock-pr-janitor.yml) (GitHub-hosted runner). It keeps the newest open lock PR (highest version), closes older ones with "superseded by #N" and deletes their branches, enables auto-merge on the kept PR if it is off, and calls `update-branch` (with the App token, which starts PR CI) when the kept PR is BEHIND, which can only happen if the ruleset turns strict again.
 
-If automation fails, open the PR manually from branch `chore/post-release-package-lock-X.Y.Z` (compare link is printed in the failed workflow log).
+**Lock PR still open after 2 h?** Check, in order:
+
+1. The Release run's **Sync main package-lock (PR)** job: a failure in "Require release-bot App secrets" or "Mint release-bot token" means a secret is missing or the App is no longer installed on this repo (Settings → GitHub Apps).
+2. The PR's author: it must be the release-bot App. A PR by `app/github-actions` has a `pull_request` run waiting at `action_required` and cannot merge by itself.
+3. The last [Lock PR janitor](../.github/workflows/lock-pr-janitor.yml) run: its log line `lock-pr-janitor: keep #N …` names the kept PR and what it did. Run it by hand with `gh workflow run lock-pr-janitor.yml --ref main`.
+4. The PR's checks: a failing `Test` is a real failure; fix it on `main`, then the next release's lock PR supersedes this one.
+
+If the job could not open the PR at all, open it manually from branch `chore/post-release-package-lock-X.Y.Z` (compare link is printed in the failed workflow log).
 
 ### `SKIP_LOCK_REFRESH`
 
@@ -206,11 +213,11 @@ If automation fails, open the PR manually from branch `chore/post-release-packag
 
 User-facing release notes live in **[`CHANGELOG.md`](../CHANGELOG.md)** at the repo root ( [Keep a Changelog](https://keepachangelog.com/) style).
 
-| When                   | Action                                                                                                                                                                   |
-| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **During development** | Each PR adds one fragment `changelog/unreleased/<slug>.md` ([format](../changelog/unreleased/README.md)); do **not** edit `[Unreleased]` (CI fails the PR)               |
-| **Release prep PR**    | On branch `release-prep/X.Y.Z`: finalize `[X.Y.Z]`, `SKIP_LOCK_REFRESH=1` bump, PR → `main` (see [Package-lock.json after release](#package-lockjson-after-release))     |
-| **On tag push**        | CI publishes npm + GitHub Release; bot opens post-release package-lock PR → merge when green; release notes via [`changelog-release-body.sh`](changelog-release-body.sh) |
+| When                   | Action                                                                                                                                                                                            |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **During development** | Each PR adds one fragment `changelog/unreleased/<slug>.md` ([format](../changelog/unreleased/README.md)); do **not** edit `[Unreleased]` (CI fails the PR)                                        |
+| **Release prep PR**    | On branch `release-prep/X.Y.Z`: finalize `[X.Y.Z]`, `SKIP_LOCK_REFRESH=1` bump, PR → `main` (see [Package-lock.json after release](#package-lockjson-after-release))                              |
+| **On tag push**        | CI publishes npm + GitHub Release; the release-bot App opens the post-release package-lock PR, which merges by itself; release notes via [`changelog-release-body.sh`](changelog-release-body.sh) |
 
 Preview release notes locally:
 

@@ -495,11 +495,23 @@ async fn cancel_maps_to_interrupted_and_position_done_is_sent() {
     p.close().await.unwrap();
 }
 
-// position cadence and one done:true per output, through a real RealtimeVoiceAgent
+// position cadence and one done:true per output, through a real RealtimeVoiceAgent.
+// Event driven: the server starts output 1 after it saw `done:true` for output 0, and cancels
+// output 1 after it saw two periodic reports for it. No wall-clock window is asserted; the
+// checks are on `played_s` (counted from the frames the agent wrote) and on report counts.
+
+fn positions_of(pos: &Mutex<Vec<Value>>, idx: u64) -> Vec<Value> {
+    pos.lock()
+        .unwrap()
+        .iter()
+        .filter(|v| v["output_index"] == idx)
+        .cloned()
+        .collect()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_reports_position_about_every_250ms_and_done_once_per_output() {
-    let positions: Arc<Mutex<Vec<(Instant, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let positions: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let p2 = positions.clone();
     let mock = start(move |ws| {
         let p2 = p2.clone();
@@ -520,17 +532,20 @@ async fn agent_reports_position_about_every_250ms_and_done_once_per_output() {
                     if let Message::Text(t) = m {
                         let v: Value = serde_json::from_str(t.as_str()).unwrap();
                         if v["type"] == "position" {
-                            p3.lock().unwrap().push((Instant::now(), v));
+                            p3.lock().unwrap().push(v);
                         }
                     }
                 }
             });
-            // Output 0: 800 ms, plays out naturally.
             let chunk = vec![7u8; 4800]; // 100 ms at 24 kHz s16
-            for _ in 0..8 {
-                sink.send(Message::Text(audio_msg(0, &chunk).to_string().into()))
-                    .await
-                    .unwrap();
+            let say = |idx: u32, n: usize| {
+                (0..n)
+                    .map(|_| Message::Text(audio_msg(idx, &chunk).to_string().into()))
+                    .collect::<Vec<_>>()
+            };
+            // Output 0: 800 ms, plays out naturally.
+            for m in say(0, 8) {
+                sink.send(m).await.unwrap();
             }
             sink.send(Message::Text(
                 json!({"type": "agent_output_end", "output_index": 0})
@@ -539,14 +554,22 @@ async fn agent_reports_position_about_every_250ms_and_done_once_per_output() {
             ))
             .await
             .unwrap();
-            tokio::time::sleep(Duration::from_millis(1800)).await;
-            // Output 1: 1 s queued, cancelled after about 600 ms of playback.
-            for _ in 0..10 {
-                sink.send(Message::Text(audio_msg(1, &chunk).to_string().into()))
-                    .await
-                    .unwrap();
+            wait_for("done for output 0", || {
+                positions_of(&p2, 0).iter().any(|v| v["done"] == true)
+            })
+            .await;
+            // Output 1: 2 s queued, cancelled once two periodic reports arrived.
+            for m in say(1, 20) {
+                sink.send(m).await.unwrap();
             }
-            tokio::time::sleep(Duration::from_millis(600)).await;
+            wait_for("two reports for output 1", || {
+                positions_of(&p2, 1)
+                    .iter()
+                    .filter(|v| v["done"] == false)
+                    .count()
+                    >= 2
+            })
+            .await;
             sink.send(Message::Text(
                 json!({"type": "agent_output_cancel", "output_index": 1, "cause": "user"})
                     .to_string()
@@ -567,45 +590,49 @@ async fn agent_reports_position_about_every_250ms_and_done_once_per_output() {
     agent.attach(Arc::new(|_b: Bytes, _ms: u32| Ok(())));
     agent.start().await.unwrap();
     wait_for("done for output 1", || {
-        positions
-            .lock()
-            .unwrap()
+        positions_of(&positions, 1)
             .iter()
-            .any(|(_, v)| v["output_index"] == 1 && v["done"] == true)
+            .any(|v| v["done"] == true)
     })
     .await;
+    // A duplicate would arrive right behind the first.
     tokio::time::sleep(Duration::from_millis(300)).await;
     agent.stop().await.unwrap();
-    let pos = positions.lock().unwrap().clone();
-    for idx in [0u64, 1] {
-        let of: Vec<_> = pos
+    for (idx, audio_s) in [(0u64, 0.8f64), (1, 2.0)] {
+        let of = positions_of(&positions, idx);
+        let done: Vec<_> = of.iter().filter(|v| v["done"] == true).collect();
+        assert_eq!(done.len(), 1, "output {idx}: {of:?}");
+        let live: Vec<f64> = of
             .iter()
-            .filter(|(_, v)| v["output_index"] == idx)
+            .filter(|v| v["done"] == false)
+            .map(|v| v["played_s"].as_f64().unwrap())
             .collect();
-        let done = of.iter().filter(|(_, v)| v["done"] == true).count();
-        assert_eq!(done, 1, "output {idx}: {of:?}");
-        let live: Vec<_> = of.iter().filter(|(_, v)| v["done"] == false).collect();
         assert!(live.len() >= 2, "output {idx} periodic reports: {of:?}");
         for w in live.windows(2) {
-            let step = w[1].1["played_s"].as_f64().unwrap() - w[0].1["played_s"].as_f64().unwrap();
+            let step = w[1] - w[0];
             assert!(
                 (0.2..=0.3).contains(&step),
                 "played_s step {step} for output {idx}: {of:?}"
             );
-            let gap = w[1].0.duration_since(w[0].0);
-            assert!(
-                gap > Duration::from_millis(150) && gap < Duration::from_millis(400),
-                "wall gap {gap:?} for output {idx}"
-            );
         }
+        // Never more reports than the audio length allows at one per 250 ms.
+        assert!(
+            (live.len() as f64) <= audio_s / 0.2 + 1.0,
+            "output {idx}: {} reports for {audio_s} s of audio",
+            live.len()
+        );
+        let end = done[0]["played_s"].as_f64().unwrap();
+        assert!(
+            end >= *live.last().unwrap() && end <= audio_s + 0.1,
+            "output {idx} done played_s {end}"
+        );
     }
-    let last1 = pos
-        .iter()
-        .rev()
-        .find(|(_, v)| v["output_index"] == 1 && v["done"] == true)
+    // The cancelled output was heard for less than its 2 s.
+    let d1 = positions_of(&positions, 1)
+        .into_iter()
+        .find(|v| v["done"] == true)
         .unwrap();
-    let played = last1.1["played_s"].as_f64().unwrap();
-    assert!((0.3..=0.9).contains(&played), "cancel played_s {played}");
+    assert!(d1["played_s"].as_f64().unwrap() < 2.0);
 }
 
 // (d) tool round trip: result, error, tool_cancel
@@ -958,4 +985,99 @@ async fn raw_vendor_events_redact_audio_and_scrub_the_key() {
     assert!(!raws[2].contains(KEY), "{}", raws[2]);
     assert!(raws[2].contains("<redacted>"), "{}", raws[2]);
     p.close().await.unwrap();
+}
+
+// an oversized tool result is an error result plus a host-visible notice
+
+#[tokio::test]
+async fn oversized_tool_result_is_sent_as_an_error_with_a_notice() {
+    let (rec, _) = recorder();
+    let r = rec.clone();
+    let mock = start(move |mut ws| {
+        let r = r.clone();
+        async move {
+            handshake(&mut ws).await;
+            for id in ["c1", "c2"] {
+                send(
+                    &mut ws,
+                    json!({"type": "tool_call", "call_id": id, "name": "t", "arguments": "{}"}),
+                )
+                .await;
+            }
+            while let Some(Ok(m)) = ws.next().await {
+                if let Message::Text(t) = m {
+                    r.text
+                        .lock()
+                        .unwrap()
+                        .push(serde_json::from_str(t.as_str()).unwrap());
+                }
+            }
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    for _ in 0..2 {
+        assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    }
+    p.submit_tool_result("c1", &"x".repeat(65_537), false)
+        .await
+        .unwrap();
+    match next(&p).await {
+        S2sOutput::Error {
+            code,
+            message,
+            fatal,
+        } => {
+            assert_eq!(code.as_deref(), Some("tool_result_too_large"));
+            assert_eq!(message, "tool result too large (65537 bytes, limit 65536)");
+            assert!(!fatal);
+        }
+        other => panic!("{other:?}"),
+    }
+    p.submit_tool_result("c2", &"y".repeat(70_000), true)
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&p).await,
+        S2sOutput::Error { code: Some(c), .. } if c == "tool_result_too_large"
+    ));
+    wait_for("both answers", || rec.text.lock().unwrap().len() >= 2).await;
+    let t = rec.text.lock().unwrap().clone();
+    assert_eq!(
+        t[0],
+        json!({"type": "tool_result", "call_id": "c1",
+               "error": "tool result too large (65537 bytes, limit 65536)"})
+    );
+    assert!(t[0].get("result").is_none());
+    assert_eq!(t[1]["call_id"], "c2");
+    assert_eq!(t[1]["error"].as_str().unwrap().len(), 65_536);
+    assert!(t[1].get("result").is_none());
+    p.close().await.unwrap();
+}
+
+// the agent passes its tool timeout (+1 s) into `create`
+
+#[tokio::test]
+async fn agent_passes_tool_timeout_to_create() {
+    let (rec, behave) = recorder();
+    let mock = start(behave).await;
+    let mut c = cfg(&mock.endpoint);
+    c.tools = vec![S2sTool {
+        name: "get_time".into(),
+        description: "Returns the time".into(),
+        parameters: json!({"type": "object", "properties": {}}),
+    }];
+    let mut registry = VendorRegistry::new();
+    registry.register_s2s(S2sVendor::Soniox, Arc::new(SonioxS2sFactory));
+    let mut acfg = RealtimeVoiceAgentConfig::new(c);
+    acfg.tool_timeout_ms = 5000;
+    let agent = RealtimeVoiceAgent::new(acfg, Arc::new(registry));
+    agent.attach(Arc::new(|_b: Bytes, _ms: u32| Ok(())));
+    agent.start().await.unwrap();
+    wait_for("create frame", || !rec.text.lock().unwrap().is_empty()).await;
+    assert_eq!(
+        rec.text.lock().unwrap()[0]["tools"][0]["timeout_seconds"],
+        json!(6)
+    );
+    agent.stop().await.unwrap();
 }

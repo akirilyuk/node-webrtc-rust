@@ -16,8 +16,11 @@ pub const RATE: u32 = 24000;
 /// 20 ms and 100 ms of mono s16le at 24 kHz: the documented binary frame size range.
 pub const MIN_FRAME: usize = 960;
 pub const MAX_FRAME: usize = 4800;
+/// Documented maximum size of one binary audio message (omnio/limits-and-quotas).
+pub const MAX_AUDIO_MESSAGE: usize = 65_536;
 /// `tool_result` strings are limited to 65,536 bytes.
 pub const MAX_TOOL_RESULT: usize = 65_536;
+const _: () = assert!(MAX_FRAME <= MAX_AUDIO_MESSAGE);
 const MAX_INSTRUCTIONS: usize = 32_000;
 
 pub fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -76,8 +79,13 @@ pub fn create_frame(model: &str, cfg: &S2sSessionConfig, voice: &str, instructio
             .tools
             .iter()
             .map(|t| {
-                json!({"type": "function", "name": t.name, "description": t.description,
-                       "parameters": t.parameters})
+                let mut tool = json!({"type": "function", "name": t.name,
+                       "description": t.description, "parameters": t.parameters});
+                // 1 s over the agent's own timeout, so its error result wins the race.
+                if let Some(ms) = cfg.tool_timeout_ms {
+                    tool["timeout_seconds"] = json!(ms.div_ceil(1000).max(1) + 1);
+                }
+                tool
             })
             .collect();
         m.insert("tools".into(), json!(tools));
@@ -100,17 +108,34 @@ pub fn position_frame(output_index: u32, played_ms: u32, done: bool) -> Value {
 }
 
 /// `{call_id, result}`, or `{call_id, error}` when `is_error`. Exactly one of the two.
-pub fn tool_result_frame(call_id: &str, output: &str, is_error: bool) -> Value {
-    let mut end = output.len().min(MAX_TOOL_RESULT);
-    while !output.is_char_boundary(end) {
-        end -= 1;
+///
+/// Strings over the documented 65,536-byte limit are never truncated into a result: an oversized
+/// result becomes an `error` string saying so, and an oversized error string is cut to fit. The
+/// second value is the notice for the host in both cases.
+pub fn tool_result_frame(call_id: &str, output: &str, is_error: bool) -> (Value, Option<String>) {
+    let n = output.len();
+    if n <= MAX_TOOL_RESULT {
+        let frame = if is_error {
+            json!({"type": "tool_result", "call_id": call_id, "error": output})
+        } else {
+            json!({"type": "tool_result", "call_id": call_id, "result": output})
+        };
+        return (frame, None);
     }
-    let text = &output[..end];
-    if is_error {
-        json!({"type": "tool_result", "call_id": call_id, "error": text})
+    let note = format!("tool result too large ({n} bytes, limit {MAX_TOOL_RESULT})");
+    let error = if is_error {
+        let mut end = MAX_TOOL_RESULT;
+        while !output.is_char_boundary(end) {
+            end -= 1;
+        }
+        output[..end].to_string()
     } else {
-        json!({"type": "tool_result", "call_id": call_id, "result": text})
-    }
+        note.clone()
+    };
+    (
+        json!({"type": "tool_result", "call_id": call_id, "error": error}),
+        Some(note),
+    )
 }
 
 /// Splits `carry + pcm` into binary frames of 20 to 100 ms. A remainder shorter than 20 ms (or an
@@ -348,18 +373,61 @@ mod tests {
 
     #[test]
     fn tool_result_has_exactly_one_of_result_and_error() {
-        let ok = tool_result_frame("c1", "fine", false);
+        let (ok, n) = tool_result_frame("c1", "fine", false);
         assert_eq!(
             ok,
             json!({"type":"tool_result","call_id":"c1","result":"fine"})
         );
-        let bad = tool_result_frame("c1", "boom", true);
+        assert!(n.is_none());
+        let (bad, n) = tool_result_frame("c1", "boom", true);
         assert_eq!(
             bad,
             json!({"type":"tool_result","call_id":"c1","error":"boom"})
         );
-        let long = tool_result_frame("c", &"é".repeat(40_000), false);
-        assert!(long["result"].as_str().unwrap().len() <= MAX_TOOL_RESULT);
+        assert!(n.is_none());
+        let exact = "a".repeat(MAX_TOOL_RESULT);
+        assert!(tool_result_frame("c", &exact, false).1.is_none());
+    }
+
+    #[test]
+    fn oversized_result_becomes_an_error_and_oversized_error_is_cut() {
+        let big = "é".repeat(40_000); // 80,000 bytes
+        let (f, note) = tool_result_frame("c", &big, false);
+        assert_eq!(
+            f,
+            json!({"type":"tool_result","call_id":"c",
+                   "error":"tool result too large (80000 bytes, limit 65536)"})
+        );
+        assert_eq!(
+            note.as_deref(),
+            Some("tool result too large (80000 bytes, limit 65536)")
+        );
+        assert!(f.get("result").is_none());
+        let (f, note) = tool_result_frame("c", &big, true);
+        assert!(f.get("result").is_none());
+        assert!(f["error"].as_str().unwrap().len() <= MAX_TOOL_RESULT);
+        assert!(note.is_some());
+    }
+
+    #[test]
+    fn create_frame_tool_timeout_seconds() {
+        use node_webrtc_rust_speech::s2s::{S2sTool, S2sVendor};
+        let mut cfg = S2sSessionConfig::new(S2sVendor::Soniox);
+        cfg.tools = vec![S2sTool {
+            name: "t".into(),
+            description: "d".into(),
+            parameters: json!({"type": "object"}),
+        }];
+        let mut secs = |ms: Option<u64>| {
+            cfg.tool_timeout_ms = ms;
+            create_frame("omnio-v1", &cfg, "Emma", "i")["tools"][0]
+                .get("timeout_seconds")
+                .cloned()
+        };
+        assert_eq!(secs(Some(1500)), Some(json!(3)));
+        assert_eq!(secs(Some(0)), Some(json!(2)));
+        assert_eq!(secs(Some(60_000)), Some(json!(61)));
+        assert_eq!(secs(None), None);
     }
 
     #[test]

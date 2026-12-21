@@ -79,6 +79,7 @@ struct Shared {
 
 struct Inner {
     cmd_tx: mpsc::Sender<Command>,
+    out_tx: mpsc::UnboundedSender<S2sOutput>,
     out_rx: tokio::sync::Mutex<mpsc::UnboundedReceiver<S2sOutput>>,
     shared: Arc<Shared>,
     reader: Mutex<Option<JoinHandle<()>>>,
@@ -383,10 +384,11 @@ impl S2sProvider for SonioxSession {
             raw: cfg.raw_vendor_events,
             st: MapState::new(cfg.user_transcripts),
         };
-        let reader = tokio::spawn(reader_task(stream, shared.clone(), out_tx, ctx));
+        let reader = tokio::spawn(reader_task(stream, shared.clone(), out_tx.clone(), ctx));
         let writer = tokio::spawn(writer_task(sink, cmd_rx, shared.clone()));
         let inner = Arc::new(Inner {
             cmd_tx,
+            out_tx,
             out_rx: tokio::sync::Mutex::new(out_rx),
             shared,
             reader: Mutex::new(Some(reader)),
@@ -427,6 +429,7 @@ impl S2sProvider for SonioxSession {
             protocol::split_audio(&mut carry, &pcm)
         };
         for f in frames {
+            debug_assert!(f.len() <= protocol::MAX_AUDIO_MESSAGE);
             send_cmd(&inner, Command::Binary(f)).await?;
         }
         if !inner.shared.alive.load(Ordering::SeqCst) {
@@ -465,11 +468,15 @@ impl S2sProvider for SonioxSession {
             )));
         }
         s2s_debug(NAME, "send", "tool_result", "");
-        send_json(
-            &inner,
-            protocol::tool_result_frame(call_id, output, is_error),
-        )
-        .await
+        let (frame, notice) = protocol::tool_result_frame(call_id, output, is_error);
+        if let Some(message) = notice {
+            let _ = inner.out_tx.send(S2sOutput::Error {
+                code: Some("tool_result_too_large".into()),
+                message,
+                fatal: false,
+            });
+        }
+        send_json(&inner, frame).await
     }
 
     /// `position` is mandatory: without it Omnio assumes nothing was heard.

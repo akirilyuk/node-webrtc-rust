@@ -1,12 +1,16 @@
 //! Local mock OpenAI Live server. Guards the handshake (URL, bearer), the exact `session.start`
 //! body, two turns across a server Ping, the absence of interruption events, the delegated
-//! tool-result flow, an error event mid-response, `session.closed`, a bounded `close()` and a 401.
+//! tool-result flow, an error event mid-response, `session.closed`, a bounded `close()`, a 401,
+//! and `AgentSpeakingEnd` while Live keeps streaming silent output audio.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use node_webrtc_rust_speech::error::SpeechError;
+use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceAgentConfig};
+use node_webrtc_rust_speech::realtime_events::RealtimeEventKind;
+use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{
     S2sFactory, S2sOutput, S2sProvider, S2sSessionConfig, S2sTool, S2sVendor,
 };
@@ -718,4 +722,81 @@ async fn upgrade_401_is_an_error_without_the_key() {
     let err = p.open(&c).await.unwrap_err().to_string();
     assert!(err.contains("401"), "{err}");
     assert!(!err.contains(KEY), "{err}");
+}
+
+/// 100 ms of 24 kHz mono s16le.
+const DELTA_100MS: usize = 4800;
+
+/// Live streams `session.output_audio.delta` for the whole session, digital silence included
+/// (seen live: 60 s of deltas for 4 s of speech). The adapter must drop silent deltas so the
+/// agent's playback queue drains and `AgentSpeakingEnd` fires while silence keeps streaming.
+#[tokio::test]
+async fn silent_output_audio_is_dropped_so_agent_speaking_ends_while_live_keeps_streaming() {
+    let mock = start(|mut ws| async move {
+        handshake(&mut ws).await;
+        let silent = vec![0u8; DELTA_100MS];
+        let voiced: Vec<u8> = (0..DELTA_100MS / 2)
+            .flat_map(|i| (((i % 48) as i16 - 24) * 400).to_le_bytes())
+            .collect();
+        // 0.5 s silence, 0.5 s speech, then silence for 4 s, all at real-time pace.
+        let plan = std::iter::repeat_n(&silent, 5)
+            .chain(std::iter::repeat_n(&voiced, 5))
+            .chain(std::iter::repeat_n(&silent, 40));
+        for chunk in plan {
+            send(&mut ws, audio(chunk)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    })
+    .await;
+    let mut registry = VendorRegistry::new();
+    registry.register_s2s(S2sVendor::Openai, Arc::new(OpenAiS2sFactory));
+    let agent = Arc::new(RealtimeVoiceAgent::new(
+        RealtimeVoiceAgentConfig::new(cfg(&mock.endpoint)),
+        Arc::new(registry),
+    ));
+    let written = Arc::new(Mutex::new((0u32, 0u32)));
+    let w = written.clone();
+    agent.attach(Arc::new(move |pcm: bytes::Bytes, _ms: u32| {
+        let mut w = w.lock().unwrap();
+        w.0 += 1;
+        if pcm.iter().any(|b| *b != 0) {
+            w.1 += 1;
+        }
+        Ok(())
+    }));
+    let mut events = agent.subscribe_events();
+    agent.start().await.unwrap();
+    let started = Instant::now();
+    let mut starts = 0;
+    let mut ended_at = None;
+    // Listen until 1 s after the end (silence keeps streaming) to catch a second span.
+    while started.elapsed() < Duration::from_secs(4)
+        && ended_at.is_none_or(|t: Duration| started.elapsed() < t + Duration::from_secs(1))
+    {
+        let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
+        else {
+            continue;
+        };
+        match ev.kind {
+            RealtimeEventKind::AgentSpeakingStart => starts += 1,
+            RealtimeEventKind::AgentSpeakingEnd => ended_at = Some(started.elapsed()),
+            _ => {}
+        }
+    }
+    agent.stop().await.unwrap();
+    let (frames, voiced) = *written.lock().unwrap();
+    let ended_at = ended_at.expect("no AgentSpeakingEnd while Live streamed silence");
+    assert_eq!(starts, 1, "one speaking span");
+    // Speech arrives at 0.5–1.0 s; the end follows the 250 ms post-speech silence, well before
+    // the mock's silence stops at 5 s.
+    assert!(
+        ended_at < Duration::from_millis(2500),
+        "ended at {ended_at:?}"
+    );
+    // 500 ms of speech is 25 frames of 20 ms; the resampler tail may touch one or two more.
+    assert!((25..=27).contains(&voiced), "voiced frames {voiced}");
+    // Speech, gap fill between real-time deltas and the 250 ms post-speech silence stay well
+    // under 1.5 s; playing the streamed silence would write over 150 frames by now.
+    assert!(frames < 75, "silent deltas were played: {frames} frames");
 }

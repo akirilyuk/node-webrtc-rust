@@ -6,7 +6,9 @@
 //!
 //! Live has no user-speech, cancel, truncate or response-end event, so this adapter emits no
 //! `Interrupted` and no `ResponseEnd` (`emits_response_end()` is `false`). Barge-in is handled
-//! by the server; the agent ends an item when its playback drains.
+//! by the server; the agent ends an item when its playback drains. Live streams output audio for
+//! the whole session, digital silence included, so all-zero `session.output_audio.delta` chunks
+//! are dropped here; otherwise the playback queue never drains.
 //!
 //! Function tools: nwr always sends `delegation.type:"responses"`, because the default client
 //! delegation expects the client to answer delegation requests with commentary. The server then
@@ -265,6 +267,11 @@ fn send_response_create(st: &ReaderState) {
 }
 
 /// Maps one server event to ordered outputs.
+/// True when every s16le sample is zero (an empty delta counts as silence).
+fn is_digital_silence(pcm: &[u8]) -> bool {
+    pcm.iter().all(|b| *b == 0)
+}
+
 fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutput> {
     let mut out = Vec::new();
     if st.raw {
@@ -277,6 +284,10 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
             }
         }
         "session.output_audio.delta" => match B64.decode(str_of(v, "delta")) {
+            // Live streams output audio for the whole session, digital silence included, so a
+            // silent delta is dropped: otherwise the playback queue never drains and the agent
+            // never reaches `AgentSpeakingEnd` (Live has no response-end event).
+            Ok(pcm) if is_digital_silence(&pcm) => {}
             Ok(pcm) => out.push(S2sOutput::Audio {
                 pcm: Bytes::from(pcm),
                 sample_rate: INPUT_RATE,

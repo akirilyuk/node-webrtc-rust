@@ -4842,3 +4842,88 @@ async fn enrollment_survives_disable_and_enable() {
     );
     rig.agent.stop().await.unwrap();
 }
+
+/// A final that waits for its speaker verdict when `stop()` is called is emitted (with
+/// `unknown`) before `stop()` returns, and nothing of that utterance comes later. After a
+/// restart the next turn's final arrives: the old final's event slot does not block it.
+/// `verifyTimeoutMs` is 30 s, so code that lets the final wait out its bound fails on order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn final_waiting_for_verdict_is_emitted_before_stop_returns() {
+    let mut gate = gate_cfg(SpeakerMismatchAction::Flag);
+    gate.verify_timeout_ms = 30_000;
+    let mut cfg = agent_config(gate);
+    cfg.tts = None;
+    let mut rig = rig_with(cfg).await;
+    rig.enroll().await;
+    // The check of the next utterance waits until the test releases it.
+    let release = Arc::new(Notify::new());
+    rig.queue
+        .lock()
+        .unwrap()
+        .push_back(Behavior::WaitFor(Arc::clone(&release), REF.to_vec()));
+    rig.script.lock().unwrap().final_on_finalize = Some("final before verdict".into());
+    rig.feed(&loud_stereo_frame(), 15).await;
+    rig.feed(&silent_stereo_frame(), 30).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rig.agent.speaker_gate_finals_pending() == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the final never waited for its verdict"
+        );
+        sleep(Duration::from_millis(5)).await;
+    }
+    rig.drain();
+    let base = rig.log.len();
+
+    rig.agent.stop().await.unwrap();
+    rig.drain();
+    let stopped_at = rig.log.len();
+    let old: Vec<_> = rig.log[base..]
+        .iter()
+        .filter(|e| e.kind == SpeechEventKind::UserSpeechFinal)
+        .map(|e| (e.text.clone(), e.speaker.clone()))
+        .collect();
+    assert_eq!(
+        old,
+        vec![(
+            Some("final before verdict".to_string()),
+            Some("unknown".to_string())
+        )],
+        "the waiting final is emitted before stop() returns"
+    );
+    assert_eq!(rig.agent.speaker_gate_finals_pending(), 0);
+    let old_id = rig.log[base..stopped_at]
+        .iter()
+        .find(|e| e.kind == SpeechEventKind::UserSpeechFinal)
+        .and_then(|e| e.utterance_id.clone())
+        .expect("the old final carries its utterance id");
+    // The held check may finish now; its verdict belongs to the stopped session.
+    let applied = rig.agent.speaker_gate_verdicts_applied();
+    release.notify_one();
+
+    rig.agent.start(None).await.unwrap();
+    // The released check's verdict has gone through the verdict handler.
+    wait_verdicts_applied(&rig, applied + 1).await;
+    rig.utterance("next words", 20).await;
+    rig.drain();
+    let later: Vec<_> = rig.log[stopped_at..]
+        .iter()
+        .filter(|e| e.kind == SpeechEventKind::UserSpeechFinal)
+        .map(|e| e.text.clone())
+        .collect();
+    assert_eq!(
+        later,
+        vec![Some("next words".to_string())],
+        "only the new turn's final comes after stop() returned"
+    );
+    let of_old: Vec<_> = rig.log[stopped_at..]
+        .iter()
+        .filter(|e| e.utterance_id.as_deref() == Some(old_id.as_str()))
+        .map(|e| e.kind)
+        .collect();
+    assert!(
+        of_old.is_empty(),
+        "events of the old utterance after stop() returned: {of_old:?}"
+    );
+    rig.agent.stop().await.unwrap();
+}

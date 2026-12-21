@@ -310,6 +310,8 @@ struct SttUtterance {
     id: String,
     kind: UttKind,
     phase: UttPhase,
+    /// `AgentInner::session_generation` when the record was created.
+    generation: u64,
     /// STT vendor PCM feed open for the current VAD-triggered utterance.
     stream_open: bool,
     /// User STT session open (`user_stt_start` … `user_stt_end` / `user_stt_not_found`).
@@ -349,6 +351,7 @@ impl SttUtterance {
             id,
             kind: UttKind::Live,
             phase: UttPhase::Open,
+            generation: 0,
             stream_open: false,
             user_stt_session_open: false,
             speaking_start_emitted: false,
@@ -497,6 +500,12 @@ struct AgentInner {
     live: Option<SttUtterance>,
     /// Next `SttUtterance::key`.
     next_utterance_key: u64,
+    /// Session generation: raised by every `stop()` on entry. Records carry the one they were
+    /// created in.
+    session_generation: u64,
+    /// Highest generation whose `stop()` finished its language-ID wait. A language-ID result
+    /// for a record of this generation or older is dropped: its session has ended.
+    closed_generation: u64,
     /// Utterances whose `EndUtterance` was sent to the STT actor and whose `FinalizeDone` has not
     /// been applied yet, oldest first. Replay records live here too.
     closing: VecDeque<SttUtterance>,
@@ -522,7 +531,9 @@ impl AgentInner {
     fn new_record(&mut self) -> SttUtterance {
         let key = self.next_utterance_key;
         self.next_utterance_key += 1;
-        SttUtterance::new(key, next_utterance_id())
+        let mut rec = SttUtterance::new(key, next_utterance_id());
+        rec.generation = self.session_generation;
+        rec
     }
 
     /// The live record, created when there is none (VAD-disabled / vendor-endpointed flows).
@@ -661,6 +672,59 @@ pub type InboundRunningHook =
 #[doc(hidden)]
 pub type SttResultTakenHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Test hook `stop()` awaits right before it stops the STT actor, so a test can hold a stop in
+/// its run.
+#[doc(hidden)]
+pub type StopSttActorHook = InboundRunningHook;
+
+/// Test hook `start()` and `stop()` call when the other one still runs, right before they wait
+/// for it. Lets a test release a held `stop()` once a `start()` waits for it.
+#[doc(hidden)]
+pub type LifecycleWaitHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Longest wait in `stop()` for the finals that wait for their speaker verdict to emit.
+const STOP_FINALS_WAIT_MS: u64 = 500;
+
+/// Undoes a `start()` whose future is dropped after it set the agent running: clears
+/// `running_flag` at once and, still holding the lifecycle lock, stops the STT actor and clears
+/// `running` on a spawned task (bounded like `stop_stt_actor`).
+struct StartRollback<'a> {
+    agent: &'a VoiceAgent,
+    lifecycle: Option<tokio::sync::OwnedMutexGuard<()>>,
+    armed: bool,
+}
+
+impl Drop for StartRollback<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.agent.running_flag.store(false, Ordering::Release);
+        let lifecycle = self.lifecycle.take();
+        let (Some(this), Ok(runtime)) = (
+            self.agent.weak_self.upgrade(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            // No runtime to run the rollback on: clear `running` here, so a later `start()` is
+            // not refused. Nothing else holds `inner` while this start holds the lifecycle lock,
+            // except a frame step; then `running` stays set and the next `stop()` resets it.
+            if let Ok(mut inner) = self.agent.inner.try_lock() {
+                inner.running = false;
+            }
+            return;
+        };
+        runtime.spawn(async move {
+            let _lifecycle = lifecycle;
+            this.stop_stt_actor().await;
+            let mut inner = this.inner.lock().await;
+            inner.running = false;
+            otel::end_session(&mut inner.otel);
+            drop(inner);
+            voice_debug("VoiceAgent running=false (start dropped)");
+        });
+    }
+}
+
 /// One voice agent session bound to a single peer connection.
 ///
 /// Holds VAD (optional), STT/TTS providers, TTS outbound buffer, and utterance state
@@ -700,6 +764,12 @@ pub struct VoiceAgent {
     /// Test hook: while set, a final that read its verdict waits before settling it.
     speaker_finals_parked: std::sync::atomic::AtomicBool,
     speaker_finals_release: Notify,
+    /// Woken by `stop()`: a final that waits for its verdict emits at once with the verdict it
+    /// has (`unknown` when none), so nothing of the stopped session comes after `stop()`.
+    speaker_finals_stop: Notify,
+    /// Raised by every `stop()` before it wakes `speaker_finals_stop`. A waiting final compares it
+    /// with the value it read when it was spawned, so a wake-up it missed is still seen.
+    speaker_finals_stop_generation: AtomicU64,
     /// Test hook: verdicts the handler has finished applying.
     speaker_verdicts_applied: AtomicU64,
     /// Speaker splits applied / skipped (replay ring overflowed, STT unavailable, ...) / stale
@@ -744,6 +814,12 @@ pub struct VoiceAgent {
     inbound_running_hook: std::sync::Mutex<Option<InboundRunningHook>>,
     /// Test-only, see [`SttResultTakenHook`].
     stt_result_taken_hook: std::sync::Mutex<Option<SttResultTakenHook>>,
+    /// Test-only, see [`StopSttActorHook`].
+    stop_stt_actor_hook: std::sync::Mutex<Option<StopSttActorHook>>,
+    /// Test-only, see [`LifecycleWaitHook`].
+    lifecycle_wait_hook: std::sync::Mutex<Option<LifecycleWaitHook>>,
+    /// Test-only: called when `stop()` starts to wait for a language-ID identify in flight.
+    stop_lid_wait_hook: std::sync::Mutex<Option<LifecycleWaitHook>>,
     /// True from the moment the worker pops a job (under the queue lock) until it marks
     /// `tts_synthesis_busy`. Closes the window in which a job is in neither the queue nor busy.
     tts_job_dequeued: Arc<AtomicBool>,
@@ -771,6 +847,9 @@ pub struct VoiceAgent {
     /// Raised by every `start`. The wall-clock ticker of an earlier session ends when it sees a
     /// generation that is not its own, so a restart has exactly one ticker.
     c2_ticker_generation: AtomicU64,
+    /// Held for the whole of `start()` and of `stop()`, so the two never interleave: a call made
+    /// while the other runs waits for it.
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
     /// True while a `process_inbound_pcm` call is running. The wall-clock ticker skips its C1/C2
     /// checks then: a long call (slow decode inside finalize) is not "PCM stopped".
     inbound_in_flight: AtomicBool,
@@ -936,6 +1015,8 @@ impl VoiceAgent {
                 gate_onset_media_ms: None,
                 live: None,
                 next_utterance_key: 1,
+                session_generation: 1,
+                closed_generation: 0,
                 closing: VecDeque::new(),
                 lid_retained: VecDeque::new(),
                 held_ignore_logged_key: None,
@@ -958,6 +1039,8 @@ impl VoiceAgent {
             speaker_finals_done: Notify::new(),
             speaker_finals_parked: std::sync::atomic::AtomicBool::new(false),
             speaker_finals_release: Notify::new(),
+            speaker_finals_stop: Notify::new(),
+            speaker_finals_stop_generation: AtomicU64::new(0),
             speaker_verdicts_applied: AtomicU64::new(0),
             speaker_splits: AtomicU64::new(0),
             split_on_speaker_change,
@@ -981,6 +1064,9 @@ impl VoiceAgent {
             tts_post_take_hook: Arc::new(std::sync::Mutex::new(None)),
             inbound_running_hook: std::sync::Mutex::new(None),
             stt_result_taken_hook: std::sync::Mutex::new(None),
+            stop_stt_actor_hook: std::sync::Mutex::new(None),
+            lifecycle_wait_hook: std::sync::Mutex::new(None),
+            stop_lid_wait_hook: std::sync::Mutex::new(None),
             lid_completion_notify: Arc::new(Notify::new()),
             lid_gate_bound_hits: Arc::new(AtomicUsize::new(0)),
             tts_synthesis_epoch: Arc::new(AtomicU64::new(0)),
@@ -994,6 +1080,7 @@ impl VoiceAgent {
             tts_vendor_calls_inflight: Arc::new(AtomicUsize::new(0)),
             weak_self: weak.clone(),
             c2_ticker_generation: AtomicU64::new(0),
+            lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             inbound_in_flight: AtomicBool::new(false),
             running_flag: AtomicBool::new(false),
             epoch: Instant::now(),
@@ -2208,7 +2295,13 @@ impl VoiceAgent {
     ///
     /// Optional `session_context` carries session labels and W3C `traceparent` for OpenTelemetry
     /// when the `otel` Cargo feature is enabled.
+    ///
+    /// A `start()` called while a [`stop`](Self::stop) still runs waits for that stop and then
+    /// starts a clean session. The wait is bounded by the bounds of `stop()`; the start itself
+    /// waits at most `STT_ACTOR_START_MS` + 1 s (16 s) for the STT provider. If the start fails,
+    /// it returns the error and leaves the agent stopped, so the next `start()` can succeed.
     pub async fn start(&self, session_context: Option<VoiceSessionContext>) -> SpeechResult<()> {
+        let lifecycle = self.lock_lifecycle().await;
         {
             let mut inner = self.inner.lock().await;
             if !inner.attached {
@@ -2230,12 +2323,29 @@ impl VoiceAgent {
         }
 
         voice_debug("VoiceAgent running=true");
+        // Rolls this start back if the caller drops the future before it returns.
+        let mut rollback = StartRollback {
+            agent: self,
+            lifecycle: Some(lifecycle),
+            armed: true,
+        };
 
         self.tts_workers_shutdown.store(false, Ordering::SeqCst);
         self.tts_shutdown_unhealthy.store(false, Ordering::SeqCst);
 
         let session_ctx = self.inner.lock().await.otel.session_context.clone();
-        self.start_stt_actor(session_ctx.clone()).await?;
+        if let Err(err) = self.start_stt_actor(session_ctx.clone()).await {
+            // Undo what this start set, so the agent is stopped and can be started again.
+            rollback.armed = false;
+            self.stop_stt_actor().await;
+            let mut inner = self.inner.lock().await;
+            inner.running = false;
+            self.running_flag.store(false, Ordering::Release);
+            otel::end_session(&mut inner.otel);
+            drop(inner);
+            voice_debug("VoiceAgent running=false (start failed)");
+            return Err(err);
+        }
         if let Some(tts) = self.tts.lock().await.as_ref() {
             tts.bind_session_context(&session_ctx);
         }
@@ -2246,6 +2356,7 @@ impl VoiceAgent {
         if let Some(this) = self.weak_self.upgrade() {
             this.start_c2_wall_clock_ticker();
         }
+        rollback.armed = false;
         Ok(())
     }
 
@@ -2366,6 +2477,14 @@ impl VoiceAgent {
     /// Stops the STT actor (bounded) and the result pump. Utterances still waiting for their
     /// final get no terminal event: the session ends.
     async fn stop_stt_actor(&self) {
+        let hook = self
+            .stop_stt_actor_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook().await;
+        }
         let actor = self
             .stt_actor
             .lock()
@@ -2450,8 +2569,34 @@ impl VoiceAgent {
         }
     }
 
+    /// Takes the lifecycle lock that `start()` and `stop()` hold for their whole run. Calls the
+    /// [`LifecycleWaitHook`] first when the other one still runs.
+    async fn lock_lifecycle(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        if let Ok(guard) = Arc::clone(&self.lifecycle).try_lock_owned() {
+            return guard;
+        }
+        let hook = self
+            .lifecycle_wait_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Arc::clone(&self.lifecycle).lock_owned().await
+    }
+
+    /// Ends the session: cancels TTS, stops the STT actor and resets the utterance state.
+    ///
+    /// A `stop()` called while a [`start`](Self::start) still runs waits for that start (at most
+    /// `STT_ACTOR_START_MS` + 1 s for the STT provider) and then stops the new session. A
+    /// `start()` called while `stop()` runs waits for it. `stop()` itself is bounded: TTS worker
+    /// join 2 s plus 0.5 s after an abort, STT actor stop `STT_ACTOR_STOP_MS` + 0.5 s, result pump
+    /// `STOP_PUMP_WAIT_MS`, and the step of a frame in flight the language-ID gate wait plus
+    /// `STOP_STEP_WAIT_MS`.
     pub async fn stop(&self) -> SpeechResult<()> {
-        let was_running = {
+        let _lifecycle = self.lock_lifecycle().await;
+        let ended_generation = {
             let mut inner = self.inner.lock().await;
             if !inner.running {
                 // Idempotent diagnostic: prior unhealthy stop remains visible.
@@ -2462,6 +2607,8 @@ impl VoiceAgent {
             }
             inner.running = false;
             self.running_flag.store(false, Ordering::Release);
+            let ended_generation = inner.session_generation;
+            inner.session_generation += 1;
             inner.stt_hold = None;
             if let Some(tap) = inner.inbound_tap.as_mut() {
                 tap.flush_segment();
@@ -2471,9 +2618,8 @@ impl VoiceAgent {
                 tap.lock().unwrap_or_else(|e| e.into_inner()).finish(true);
             }
             otel::end_session(&mut inner.otel);
-            true
+            ended_generation
         };
-        let _ = was_running;
 
         // Cancel producers, wake consumers, join workers within a bound (no detached tasks).
         self.tts_workers_shutdown.store(true, Ordering::SeqCst);
@@ -2493,7 +2639,11 @@ impl VoiceAgent {
             Self::join_tts_worker_bounded(synth, "synthesis", &self.tts_shutdown_unhealthy),
             Self::join_tts_worker_bounded(drain, "drain", &self.tts_shutdown_unhealthy),
         );
-        let _ = (synth_join, drain_join);
+        if !synth_join || !drain_join {
+            // An aborted worker cannot end the playback it was in: clear the speaking state
+            // here, so the next session does not start with the agent speaking.
+            Self::end_agent_speaking_inner(&self.inner, false).await;
+        }
 
         {
             let deferred_keys = self.inner.lock().await.deferred_lid_keys();
@@ -2501,18 +2651,26 @@ impl VoiceAgent {
                 self.spawn_identify_language(key, true).await;
             }
         }
+        // A language-ID result of this session comes before `stop()` returns, or never.
+        self.wait_lid_for_stop().await;
+        self.inner.lock().await.closed_generation = ended_generation;
 
         self.stop_stt_actor().await;
+        // No final starts to wait for its verdict now: the waiting ones emit at once.
+        self.end_waiting_speaker_finals().await;
         {
             // A frame that saw the agent running may still be in its step. Let it finish first, so
             // the reset also ends an utterance that frame opened.
             let _step = self.step_for_stop().await;
-            // Drop the open utterance's state; keep its record only for a language-ID result
-            // still to come (same as `start_new_live_record`).
+            // Drop the open utterance's state. Its record is kept like a closed one (same as
+            // `start_new_live_record`); a language-ID result for it is dropped now that
+            // `closed_generation` covers it.
             let mut inner = self.inner.lock().await;
             let live = inner.live.take();
             Self::reset_stt_pipeline_state(&mut inner);
             Self::reset_vad_session_state(&mut inner);
+            // A new session must not replay the previous caller's audio.
+            inner.last_replay_snapshot = None;
             if let Some(rec) = live {
                 inner.retain_for_lid(rec);
             }
@@ -2535,6 +2693,99 @@ impl VoiceAgent {
             return Err(SpeechError::TtsShutdownUnhealthy);
         }
         Ok(())
+    }
+
+    /// Waits until no language-ID identify is in flight, at most the LID gate wait
+    /// (`resolved_lid_gate_max_wait_ms`); logs and goes on when the bound ends first.
+    async fn wait_lid_for_stop(&self) {
+        let bound_ms = {
+            let inner = self.inner.lock().await;
+            match inner.config.language_id.as_ref() {
+                Some(cfg) if language_id_enabled(&inner.config.language_id) => {
+                    crate::config::resolved_lid_gate_max_wait_ms(cfg)
+                }
+                _ => return,
+            }
+        };
+        let hook = self
+            .stop_lid_wait_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let bound = std::time::Duration::from_millis(bound_ms as u64);
+        if !self.wait_lid_idle_within(bound, hook).await {
+            eprintln!(
+                "[speech] stop: a language-ID identify did not end within {bound_ms} ms; its result is dropped"
+            );
+        }
+    }
+
+    /// True once no language-ID identify is in flight, false when `bound` ended first. Calls
+    /// `on_wait` once when it has to wait.
+    async fn wait_lid_idle_within(
+        &self,
+        bound: std::time::Duration,
+        on_wait: Option<LifecycleWaitHook>,
+    ) -> bool {
+        let started = tokio::time::Instant::now();
+        let mut on_wait = on_wait;
+        loop {
+            let notified = self.lid_completion_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.inner.lock().await.any_lid_in_flight() {
+                return true;
+            }
+            if let Some(hook) = on_wait.take() {
+                hook();
+            }
+            let left = bound.saturating_sub(started.elapsed());
+            if left.is_zero() || tokio::time::timeout(left, notified).await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    /// True once no language-ID identify is in flight, false after `bound` (tests only).
+    #[doc(hidden)]
+    pub async fn wait_lid_idle(&self, bound: std::time::Duration) -> bool {
+        self.wait_lid_idle_within(bound, None).await
+    }
+
+    /// Installs (or clears) the hook `stop()` calls when it starts to wait for a language-ID
+    /// identify in flight (tests only).
+    #[doc(hidden)]
+    pub fn set_stop_lid_wait_hook(&self, hook: Option<LifecycleWaitHook>) {
+        *self
+            .stop_lid_wait_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Wakes the finals that wait for their speaker verdict and waits until they emitted, at most
+    /// `STOP_FINALS_WAIT_MS`.
+    async fn end_waiting_speaker_finals(&self) {
+        self.speaker_finals_stop_generation
+            .fetch_add(1, Ordering::SeqCst);
+        self.speaker_finals_stop.notify_waiters();
+        let bound = std::time::Duration::from_millis(STOP_FINALS_WAIT_MS);
+        let started = tokio::time::Instant::now();
+        loop {
+            let notified = self.speaker_finals_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.speaker_finals_pending.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            let left = bound.saturating_sub(started.elapsed());
+            if left.is_zero() || tokio::time::timeout(left, notified).await.is_err() {
+                eprintln!(
+                    "[speech] stop: {} final(s) waiting for their speaker verdict did not end within {STOP_FINALS_WAIT_MS} ms",
+                    self.speaker_finals_pending.load(Ordering::SeqCst)
+                );
+                return;
+            }
+        }
     }
 
     /// The step lock for the reset in `stop`, or `None` when the step that holds it does not end
@@ -2562,13 +2813,14 @@ impl VoiceAgent {
         }
     }
 
+    /// False when the worker did not end within `JOIN_BOUND` (aborted, marked unhealthy).
     async fn join_tts_worker_bounded(
         handle: Option<tokio::task::JoinHandle<()>>,
         name: &str,
         unhealthy: &AtomicBool,
-    ) {
+    ) -> bool {
         let Some(mut handle) = handle else {
-            return;
+            return true;
         };
         const JOIN_BOUND: std::time::Duration = std::time::Duration::from_millis(2_000);
         const ABORT_BOUND: std::time::Duration = std::time::Duration::from_millis(500);
@@ -2577,6 +2829,7 @@ impl VoiceAgent {
                 if let Err(err) = result {
                     voice_debug(format!("TTS {name} worker join error: {err}"));
                 }
+                true
             }
             _ = tokio::time::sleep(JOIN_BOUND) => {
                 handle.abort();
@@ -2590,6 +2843,7 @@ impl VoiceAgent {
                     "TTS {name} worker join timed out after {}ms — marked shutdown unhealthy (recycle)",
                     JOIN_BOUND.as_millis()
                 ));
+                false
             }
         }
     }
@@ -2778,6 +3032,30 @@ impl VoiceAgent {
     pub fn set_stt_result_taken_hook(&self, hook: Option<SttResultTakenHook>) {
         *self
             .stt_result_taken_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// Installs (or clears) the [`StopSttActorHook`] (tests only).
+    #[doc(hidden)]
+    pub fn set_stop_stt_actor_hook(&self, hook: Option<StopSttActorHook>) {
+        *self
+            .stop_stt_actor_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    /// True while the agent counts as speaking (`agent_speaking`; tests only).
+    #[doc(hidden)]
+    pub async fn agent_speaking_state(&self) -> bool {
+        self.inner.lock().await.agent_speaking
+    }
+
+    /// Installs (or clears) the [`LifecycleWaitHook`] (tests only).
+    #[doc(hidden)]
+    pub fn set_lifecycle_wait_hook(&self, hook: Option<LifecycleWaitHook>) {
+        *self
+            .lifecycle_wait_hook
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = hook;
     }
@@ -5378,19 +5656,41 @@ impl VoiceAgent {
         self.speaker_finals_pending.fetch_add(1, Ordering::SeqCst);
         // Events produced after this final queue behind its slot (`contract.event-order`).
         let slot = self.event_bus.reserve_slot();
+        let stop_generation = self.speaker_finals_stop_generation.load(Ordering::SeqCst);
         tokio::spawn(async move {
+            let stopped =
+                || this.speaker_finals_stop_generation.load(Ordering::SeqCst) != stop_generation;
             let outcome = match this.speaker_gate.as_ref() {
-                Some(gate) => gate.await_outcome(key).await,
+                Some(gate) => {
+                    let stop = this.speaker_finals_stop.notified();
+                    tokio::pin!(stop);
+                    stop.as_mut().enable();
+                    let now = || gate.settled_outcome(key).unwrap_or(Outcome::Unknown);
+                    if stopped() {
+                        now()
+                    } else {
+                        tokio::select! {
+                            outcome = gate.await_outcome(key) => outcome,
+                            _ = &mut stop => now(),
+                        }
+                    }
+                }
                 None => Outcome::Unknown,
             };
             while this.speaker_finals_parked.load(Ordering::SeqCst) {
                 let released = this.speaker_finals_release.notified();
                 tokio::pin!(released);
                 released.as_mut().enable();
-                if !this.speaker_finals_parked.load(Ordering::SeqCst) {
+                let stop = this.speaker_finals_stop.notified();
+                tokio::pin!(stop);
+                stop.as_mut().enable();
+                if !this.speaker_finals_parked.load(Ordering::SeqCst) || stopped() {
                     break;
                 }
-                released.await;
+                tokio::select! {
+                    _ = released => {}
+                    _ = stop => {}
+                }
             }
             this.emit_final_with_speaker(key, event, record_id, outcome, Some(slot))
                 .await;
@@ -6292,6 +6592,21 @@ impl VoiceAgent {
                 if inner.record_ref(key).is_none() {
                     // The record is gone (session reset or STT disabled): nothing to write to.
                     voice_debug("LID result for a previous utterance ignored");
+                    drop(inner);
+                    lid_notify.notify_waiters();
+                    return;
+                }
+                if inner
+                    .record_ref(key)
+                    .is_some_and(|r| r.generation <= inner.closed_generation)
+                {
+                    // Its session's `stop()` has returned (or stopped waiting for it).
+                    eprintln!("[speech] language-ID result of an ended session dropped");
+                    if let Some(rec) = inner.record_mut(key) {
+                        rec.lid.identify_in_flight = false;
+                        rec.lid.identify_deferred = false;
+                    }
+                    inner.lid_retained.retain(|r| r.key != key);
                     drop(inner);
                     lid_notify.notify_waiters();
                     return;

@@ -282,7 +282,7 @@ export const enum JsS2sVendor {
   Soniox = 'soniox'
 }
 /** A function tool declared to the vendor; the host executes it. */
-export interface JsS2STool {
+export interface JsS2sTool {
   name: string
   description: string
   /** JSON Schema of the arguments, as a JSON string. */
@@ -295,7 +295,7 @@ export interface JsRealtimeVoiceAgentConfig {
   voice?: string
   instructions?: string
   language?: string
-  tools?: Array<JsS2STool>
+  tools?: Array<JsS2sTool>
   apiKey?: string
   endpoint?: string
   delegateModel?: string

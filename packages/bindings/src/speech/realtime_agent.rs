@@ -1,6 +1,6 @@
 //! Speech-to-speech (`RealtimeVoiceAgent`) NAPI bindings.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +13,7 @@ use node_webrtc_rust_speech::{
     ConversationItem, PcmWriter, RealtimeEvent, RealtimeVoiceAgent, RealtimeVoiceAgentConfig,
     S2sSessionConfig, S2sTool, S2sVendor,
 };
+use tokio::sync::{broadcast, mpsc};
 
 use crate::media::{JsLocalAudioTrack, JsMediaStreamTrack};
 use crate::mixer::JsMixGraph;
@@ -51,7 +52,7 @@ impl From<JsS2sVendor> for S2sVendor {
 }
 
 /// A function tool declared to the vendor; the host executes it.
-#[napi(object)]
+#[napi(object, js_name = "JsS2sTool")]
 #[derive(Debug, Clone)]
 pub struct JsS2sTool {
     pub name: String,
@@ -284,12 +285,54 @@ pub(crate) fn realtime_event_to_js(ev: RealtimeEvent) -> JsRealtimeEvent {
     }
 }
 
+/// Moves every bus event into `tx` in order. The bus holds 1024 events, so this must keep
+/// reading; it runs natively, so a stalled JS thread cannot make it lag.
+pub(crate) async fn forward_realtime_events(
+    mut rx: broadcast::Receiver<RealtimeEvent>,
+    tx: mpsc::UnboundedSender<RealtimeEvent>,
+    lagged: Arc<AtomicU64>,
+) {
+    loop {
+        match rx.recv().await {
+            Ok(event) => {
+                if tx.send(event).is_err() {
+                    break;
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(n)) => {
+                lagged.fetch_add(n, Ordering::Relaxed);
+                eprintln!("[s2s] realtime events lagged: {n} dropped before the JS forwarder");
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+}
+
+/// The writer cannot change once the session runs.
+fn check_attach_allowed(started: bool) -> Result<()> {
+    if started {
+        return Err(Error::from_reason("attach before start"));
+    }
+    Ok(())
+}
+
 /// Speech-to-speech session for one peer connection.
 #[napi]
 pub struct JsRealtimeVoiceAgent {
     inner: Arc<RealtimeVoiceAgent>,
     started: AtomicBool,
     stopped: AtomicBool,
+    /// Events forwarded from the broadcast bus; drained by `pull_event`.
+    events_rx: Arc<tokio::sync::Mutex<mpsc::UnboundedReceiver<RealtimeEvent>>>,
+    /// Bus receiver and sender half, consumed by the forwarder spawned on the first `start`.
+    forwarder_init: std::sync::Mutex<
+        Option<(
+            broadcast::Receiver<RealtimeEvent>,
+            mpsc::UnboundedSender<RealtimeEvent>,
+        )>,
+    >,
+    /// Broadcast events lost before the forwarder (never expected: the forwarder is native).
+    events_lagged: Arc<AtomicU64>,
     native_inbound: std::sync::Mutex<Option<InboundPumpHandles>>,
 }
 
@@ -308,10 +351,16 @@ impl JsRealtimeVoiceAgent {
     #[napi(constructor)]
     pub fn new(config: JsRealtimeVoiceAgentConfig) -> Result<Self> {
         let cfg = realtime_config_from_js(config)?;
+        let inner = Arc::new(RealtimeVoiceAgent::new(cfg, default_vendor_registry()));
+        let bus_rx = inner.subscribe_events();
+        let (events_tx, events_rx) = mpsc::unbounded_channel();
         Ok(Self {
-            inner: Arc::new(RealtimeVoiceAgent::new(cfg, default_vendor_registry())),
+            inner,
             started: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
+            events_rx: Arc::new(tokio::sync::Mutex::new(events_rx)),
+            forwarder_init: std::sync::Mutex::new(Some((bus_rx, events_tx))),
+            events_lagged: Arc::new(AtomicU64::new(0)),
             native_inbound: std::sync::Mutex::new(None),
         })
     }
@@ -319,6 +368,7 @@ impl JsRealtimeVoiceAgent {
     /// Attaches the outbound local audio track the agent speaks into.
     #[napi]
     pub fn attach(&self, outbound_track: &JsLocalAudioTrack) -> Result<()> {
+        check_attach_allowed(self.started.load(Ordering::SeqCst))?;
         let outbound = outbound_track.inner();
         // Live Arc so `setWriteSampleTee` after attach still receives agent frames.
         let write_tee = outbound_track.write_tee_handle();
@@ -353,6 +403,15 @@ impl JsRealtimeVoiceAgent {
     #[napi]
     pub async fn start(&self) -> Result<()> {
         self.stopped.store(false, Ordering::SeqCst);
+        // Spawned here (not in the constructor, which may run outside the runtime).
+        let init = self.forwarder_init.lock().ok().and_then(|mut g| g.take());
+        if let Some((rx, tx)) = init {
+            napi::bindgen_prelude::spawn(forward_realtime_events(
+                rx,
+                tx,
+                Arc::clone(&self.events_lagged),
+            ));
+        }
         self.inner.start().await.map_err(speech_err)?;
         self.started.store(true, Ordering::SeqCst);
         Ok(())
@@ -433,9 +492,12 @@ impl JsRealtimeVoiceAgent {
     /// queue is drained. Use from one consumer only.
     #[napi]
     pub async fn pull_event(&self) -> Result<Option<JsRealtimeEvent>> {
+        let mut rx = self.events_rx.lock().await;
         loop {
-            if let Some(ev) = self.inner.pull_event(PULL_SLICE).await {
-                return Ok(Some(realtime_event_to_js(ev)));
+            match tokio::time::timeout(PULL_SLICE, rx.recv()).await {
+                Ok(Some(ev)) => return Ok(Some(realtime_event_to_js(ev))),
+                Ok(None) => return Ok(None),
+                Err(_) => {}
             }
             let started = self.started.load(Ordering::SeqCst);
             if self.stopped.load(Ordering::SeqCst) || (started && !self.inner.is_running()) {
@@ -543,6 +605,60 @@ mod tests {
         assert_eq!(out.tool_timeout_ms, 5000);
         assert!(out.raw_vendor_events && out.session.raw_vendor_events);
         assert_eq!(out.conversation_max_items, 2000);
+    }
+
+    fn ev(n: usize) -> RealtimeEvent {
+        let mut e = RealtimeEvent::new(node_webrtc_rust_speech::RealtimeEventKind::Usage);
+        e.text = Some(n.to_string());
+        e
+    }
+
+    #[tokio::test]
+    async fn forwarder_delivers_every_event_in_order_and_counts_lag() {
+        let (btx, brx) = broadcast::channel(4);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let lagged = Arc::new(AtomicU64::new(0));
+        for i in 0..3 {
+            btx.send(ev(i)).unwrap();
+        }
+        drop(btx);
+        forward_realtime_events(brx, tx, Arc::clone(&lagged)).await;
+        for i in 0..3 {
+            assert_eq!(rx.recv().await.unwrap().text, Some(i.to_string()));
+        }
+        assert!(rx.recv().await.is_none());
+        assert_eq!(lagged.load(Ordering::Relaxed), 0);
+
+        let (btx, brx) = broadcast::channel(4);
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let lagged = Arc::new(AtomicU64::new(0));
+        for i in 0..6 {
+            btx.send(ev(i)).unwrap();
+        }
+        drop(btx);
+        forward_realtime_events(brx, tx, Arc::clone(&lagged)).await;
+        assert_eq!(lagged.load(Ordering::Relaxed), 2);
+        for i in 2..6 {
+            assert_eq!(rx.recv().await.unwrap().text, Some(i.to_string()));
+        }
+        assert!(rx.recv().await.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pull_event_resolves_null_after_stop() {
+        let agent = JsRealtimeVoiceAgent::new(base()).unwrap();
+        agent.stop().await.unwrap();
+        let out = tokio::time::timeout(Duration::from_secs(2), agent.pull_event()).await;
+        assert!(matches!(out, Ok(Ok(None))));
+    }
+
+    #[test]
+    fn attach_after_start_is_an_error() {
+        let Err(err) = check_attach_allowed(true) else {
+            panic!("attach after start must fail");
+        };
+        assert!(err.reason.contains("attach before start"));
+        assert!(check_attach_allowed(false).is_ok());
     }
 
     #[test]

@@ -694,7 +694,7 @@ async fn c1_of_b_held_while_a_closing() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hold_begun_while_a_closing_ignores_old_model_final() {
+async fn hold_begun_while_a_closing_ignores_old_model_final_and_cancel_recovers_it() {
     let factory = GatedFactory::new(60_000);
     let agent = make_agent(&factory, gate_vad(), None).await;
     let gated = factory.first();
@@ -721,11 +721,37 @@ async fn hold_begun_while_a_closing_ignores_old_model_final() {
         log.summary()
     );
 
-    // The hold is cancelled and the agent keeps working.
+    // The hold is cancelled: A's audio (the hold's seed) is re-fed to the old STT under a replay
+    // record and finalized there (finalize request 2), so A's text is recovered.
+    let a_id = log.start_id(0);
     agent.cancel_stt_hold().await.unwrap();
+    gated.wait_finalize_requests(2).await;
+    release_and_settle(
+        &agent,
+        &gated,
+        vec![final_out("alpha"), SttOutput::FinalizeDone],
+    )
+    .await;
+    log.pump();
+    let summary = log.summary();
+    let alpha: Vec<_> = log
+        .events
+        .iter()
+        .filter(|e| e.kind == SpeechEventKind::UserSpeechFinal)
+        .collect();
+    assert_eq!(alpha.len(), 1, "{summary}");
+    assert_eq!(alpha[0].text.as_deref(), Some("alpha"));
+    assert_eq!(alpha[0].replay, Some(true), "{summary}");
+    assert_eq!(
+        alpha[0].replaces_utterance_id.as_deref(),
+        Some(a_id.as_str()),
+        "{summary}"
+    );
+
+    // Then B works normally.
     feed(&agent, &loud, 15).await;
     feed(&agent, &silent, 30).await;
-    gated.wait_finalize_requests(2).await;
+    gated.wait_finalize_requests(3).await;
     release_and_settle(
         &agent,
         &gated,
@@ -733,9 +759,28 @@ async fn hold_begun_while_a_closing_ignores_old_model_final() {
     )
     .await;
     let b_id = log.start_id(1);
+    let finals: Vec<_> = log
+        .events
+        .iter()
+        .filter(|e| e.kind == SpeechEventKind::UserSpeechFinal)
+        .map(|e| (e.text.clone().unwrap_or_default(), e.replay))
+        .collect();
     assert_eq!(
-        log.finals(),
-        vec![("bravo".to_string(), b_id)],
+        finals,
+        vec![
+            ("alpha".to_string(), Some(true)),
+            ("bravo".to_string(), None)
+        ],
+        "{}",
+        log.summary()
+    );
+    assert_eq!(
+        log.events
+            .iter()
+            .rev()
+            .find(|e| e.kind == SpeechEventKind::UserSpeechFinal)
+            .and_then(|e| e.utterance_id.clone()),
+        Some(b_id),
         "{}",
         log.summary()
     );

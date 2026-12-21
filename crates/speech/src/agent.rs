@@ -1450,6 +1450,7 @@ impl VoiceAgent {
             let _step = self.utterance_step.lock().await;
             let mut replay_rx = None;
             let mut seed_skip: Option<usize> = None;
+            let mut seed_left_out = false;
             let (replaces, dropped_ms) = loop {
                 let mut inner = self.inner.lock().await;
                 let mut pcm = match inner.stt_hold.as_mut() {
@@ -1465,6 +1466,7 @@ impl VoiceAgent {
                 }
                 if let Some(skip) = seed_skip.as_mut().filter(|s| **s > 0) {
                     Self::drop_seed_prefix(&mut pcm, skip);
+                    seed_left_out = true;
                 }
                 if pcm.is_empty() {
                     let hold = inner.stt_hold.take().expect("hold present");
@@ -1487,8 +1489,14 @@ impl VoiceAgent {
                         // The held audio is already queued in the actor; this record claims the
                         // results that follow it and the finalize that ends it.
                         let mut rec = inner.new_record();
+                        // With the seed left out, the held audio is not the original
+                        // utterance: that one gets its own final from the old STT.
                         rec.kind = UttKind::Replay {
-                            replaces: replaces.clone(),
+                            replaces: if seed_left_out {
+                                None
+                            } else {
+                                replaces.clone()
+                            },
                         };
                         rec.phase = UttPhase::Closing;
                         let (tx, rx) = oneshot::channel();

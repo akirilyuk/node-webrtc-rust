@@ -1058,6 +1058,41 @@ async fn stale_replay_context_does_not_flag_later_utterance() {
 /// Old STT is the `deferred` backend (its final only arrives when the test sets
 /// `ctl.deliver_final`). One utterance is spoken and closed; the vendor final is still pending.
 /// Returns the agent, its event receiver and the closed utterance's id.
+/// Waits until the old STT backend received `n` finalize requests (the close reached it).
+async fn wait_finalize_requests(factory: &Arc<RecordingFactory>, n: u32) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while factory
+        .ctl
+        .finalize_requests
+        .load(std::sync::atomic::Ordering::SeqCst)
+        < n
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "finalize request {n} did not reach the STT"
+        );
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// `begin_stt_hold` on a closed utterance awaiting its final; asserts the hold took the seed
+/// (so a late close cannot silently move a test onto the open-utterance path).
+async fn begin_hold_with_seed(agent: &Arc<VoiceAgent>, rx: &mut Receiver<SpeechEvent>) {
+    agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    let events = drain(rx);
+    let started = events
+        .iter()
+        .find(|e| e.kind == SpeechEventKind::SttHoldStarted)
+        .expect("stt_hold_started");
+    assert!(
+        started.buffered_ms.unwrap_or(0) > 0,
+        "hold must be seeded from the closed utterance: {events:?}"
+    );
+}
+
 async fn closed_utterance_awaiting_final(
     factory: &Arc<RecordingFactory>,
 ) -> (Arc<VoiceAgent>, Receiver<SpeechEvent>, String) {
@@ -1078,7 +1113,7 @@ async fn closed_utterance_awaiting_final(
             .await
             .unwrap();
     }
-    sleep(Duration::from_millis(400)).await;
+    wait_finalize_requests(factory, 1).await;
     let events = drain(&mut rx);
     let utterance_id = events
         .iter()
@@ -1198,11 +1233,7 @@ async fn hold_after_closed_final_seeds_nothing() {
 async fn cancel_after_close_before_final_finalizes_on_old_stt() {
     let factory = Arc::new(RecordingFactory::default());
     let (agent, mut rx, utterance_id) = closed_utterance_awaiting_final(&factory).await;
-    agent
-        .begin_stt_hold(BeginSttHoldOptions::default())
-        .await
-        .unwrap();
-    drain(&mut rx);
+    begin_hold_with_seed(&agent, &mut rx).await;
     // The old STT answers the original finalize while held (ignored), then answers the
     // finalize of the re-fed audio after the cancel.
     factory
@@ -1247,11 +1278,7 @@ async fn cancel_after_close_before_final_finalizes_on_old_stt() {
 async fn cancel_with_original_final_still_pending_emits_one_final() {
     let factory = Arc::new(RecordingFactory::default());
     let (agent, mut rx, utterance_id) = closed_utterance_awaiting_final(&factory).await;
-    agent
-        .begin_stt_hold(BeginSttHoldOptions::default())
-        .await
-        .unwrap();
-    drain(&mut rx);
+    begin_hold_with_seed(&agent, &mut rx).await;
     // The original final has not come yet: after the cancel the old STT still delivers it, so
     // the seed must not be re-fed and finalized a second time.
     agent.cancel_stt_hold().await.unwrap();
@@ -1295,11 +1322,7 @@ async fn cancel_with_original_final_still_pending_emits_one_final() {
 async fn release_without_swap_with_original_final_pending_emits_one_final() {
     let factory = Arc::new(RecordingFactory::default());
     let (agent, mut rx, utterance_id) = closed_utterance_awaiting_final(&factory).await;
-    agent
-        .begin_stt_hold(BeginSttHoldOptions::default())
-        .await
-        .unwrap();
-    drain(&mut rx);
+    begin_hold_with_seed(&agent, &mut rx).await;
     // No swap: the old STT stays in place and still owes the original final.
     agent
         .release_stt_hold(ReleaseSttHoldOptions { replay: true })
@@ -1333,5 +1356,59 @@ async fn release_without_swap_with_original_final_pending_emits_one_final() {
         1,
         "no second finalize with the seed audio"
     );
+    agent.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn release_without_swap_seed_left_out_later_audio_replaces_nothing() {
+    let factory = Arc::new(RecordingFactory::default());
+    let (agent, mut rx, utterance_id) = closed_utterance_awaiting_final(&factory).await;
+    begin_hold_with_seed(&agent, &mut rx).await;
+    // A second utterance is spoken and closed while held (no `idle`: the original finalize is
+    // still outstanding and would hold the barrier).
+    for _ in 0..30 {
+        agent
+            .process_inbound_pcm(Bytes::from(stereo_frame(LEVEL_B)), 20)
+            .await
+            .unwrap();
+    }
+    sleep(Duration::from_millis(50)).await;
+    for _ in 0..80 {
+        agent
+            .process_inbound_pcm(Bytes::from(vec![0_u8; 3840]), 20)
+            .await
+            .unwrap();
+    }
+    sleep(Duration::from_millis(400)).await;
+    let releasing = {
+        let agent = Arc::clone(&agent);
+        tokio::spawn(async move {
+            agent
+                .release_stt_hold(ReleaseSttHoldOptions { replay: true })
+                .await
+        })
+    };
+    // The release feeds only the later audio and ends it: second finalize request.
+    wait_finalize_requests(&factory, 2).await;
+    factory
+        .ctl
+        .deliver_final
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    releasing.await.unwrap().unwrap();
+    idle(&agent).await;
+
+    let events = drain(&mut rx);
+    let all = finals(&events);
+    assert_eq!(all.len(), 2, "{events:?}");
+    let original = all
+        .iter()
+        .find(|e| e.utterance_id.as_deref() == Some(utterance_id.as_str()))
+        .expect("the original's final");
+    assert_ne!(original.replay, Some(true), "{events:?}");
+    let replayed = all
+        .iter()
+        .find(|e| e.replay == Some(true))
+        .expect("the replay final");
+    assert_eq!(replayed.replaces_utterance_id, None, "{events:?}");
     agent.stop().await.unwrap();
 }

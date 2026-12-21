@@ -4200,6 +4200,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "node-webrtc-rust-vendor-s2s-openai"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "node-webrtc-rust-speech",
+ "node-webrtc-rust-voice-catalog",
+ "rustls 0.23.40",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "node-webrtc-rust-vendor-sherpa-onnx"
 version = "0.1.0"
 dependencies = [

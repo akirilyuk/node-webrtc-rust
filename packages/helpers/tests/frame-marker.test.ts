@@ -442,6 +442,11 @@ describe('frame-marker helper', () => {
       )
       expect(skipped.lost).toEqual([])
       expect(skipped.onsetExcess).toBe(0)
+      // A merge of markers 0 and 1 played as one cross-faded (ambiguous) frame, 1 heard next:
+      // the pair explains marker 0 and its output frame (stalled run c5f/batch2/stall-1).
+      const merged = attributeMissing(missing, 20, 100, [pair('compressed', 100, 101)], tee)
+      expect(merged.lost).toEqual([])
+      expect(merged.onsetExcess).toBe(0)
     })
 
     it('stand-in cap: the onset frame stands in for no missing onset marker', () => {

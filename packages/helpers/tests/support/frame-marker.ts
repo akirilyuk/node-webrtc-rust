@@ -514,11 +514,14 @@ export function attributeMissing(
   const heardInSkipped = [...heardSet].filter((i) => skipped.has(i)).sort((x, y) => x - y)
   const g0 = gaps[0]
   // Frames of the first gap a logged event explains even when they stand in for nothing: a
-  // concealment played there, a skip landing touching it.
+  // concealment played there, a skip landing touching it, a merge (cross-fade) with a seq in it.
   const firstGapCauses = g0
     ? log.filter((e) => e.kind === 'concealed' && e.a - base >= g0.lo && e.a - base < g0.hi)
         .length +
-      log.filter((e) => e.kind === 'range' && e.a - base <= g0.hi && e.b - base >= g0.lo).length
+      log.filter((e) => e.kind === 'range' && e.a - base <= g0.hi && e.b - base >= g0.lo).length +
+      log.filter(
+        (e) => e.kind === 'pair' && [e.a - base, e.b - base].some((i) => i >= g0.lo && i <= g0.hi),
+      ).length
     : 0
   const onsetExcess =
     opts.capStandIns && g0 && firstMarkerPos >= 0

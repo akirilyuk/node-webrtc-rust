@@ -1093,6 +1093,16 @@ pub struct JsReleaseSttHoldOptions {
     pub replay: bool,
 }
 
+/// How `release_stt_hold` ended the hold.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct JsSttHoldRelease {
+    /// `released_replay` | `released_drop` | `released_empty`.
+    pub hold_outcome: String,
+    pub buffered_ms: u32,
+    pub dropped_ms: u32,
+}
+
 #[napi(object)]
 #[derive(Debug, Clone, Default)]
 pub struct JsUpdateTtsOptions {

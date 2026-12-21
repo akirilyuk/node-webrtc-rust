@@ -726,7 +726,25 @@ export type SttNotFoundReason = 'no_partial' | 'no_transcript' | 'empty_final'
 export type SttHoldMode = 'buffer_replay' | 'first_utterance'
 
 /** `holdOutcome` on `stt_hold_ended`. */
-export type SttHoldOutcome = 'released_replay' | 'released_drop' | 'cancelled' | 'failed'
+export type SttHoldOutcome =
+  | 'released_replay'
+  | 'released_drop'
+  | 'released_empty'
+  | 'cancelled'
+  | 'failed'
+
+/** Result of {@link VoiceAgent.releaseSttHold}; same values as `stt_hold_ended`. */
+export interface SttHoldRelease {
+  /**
+   * `released_replay`, `released_drop`, or `released_empty` (`replay: true` but nothing was fed
+   * and no utterance was open, so no replay final follows: do not report the replay as done).
+   */
+  holdOutcome: SttHoldOutcome
+  /** PCM fed to the new STT (ms). */
+  bufferedMs: number
+  /** PCM dropped by the buffer bound or `first_utterance` (ms). */
+  droppedMs: number
+}
 
 /** Options for {@link VoiceAgent.beginSttHold}. */
 export interface BeginSttHoldOptions {

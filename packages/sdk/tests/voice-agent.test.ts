@@ -99,7 +99,8 @@ describe('VoiceAgent', () => {
     await agent.cancelSttHold()
 
     await agent.beginSttHold({ mode: 'buffer_replay' })
-    await agent.releaseSttHold({ replay: false })
+    const dropped = await agent.releaseSttHold({ replay: false })
+    expect(dropped.holdOutcome).toBe('released_drop')
     await new Promise((resolve) => setTimeout(resolve, 50))
 
     const started = events.filter((e) => e.type === SPEECH_EVENT_TYPE.sttHoldStarted)
@@ -111,6 +112,20 @@ describe('VoiceAgent', () => {
     expect(ended[1]?.bufferedMs).toBeGreaterThanOrEqual(0)
     expect((ended[1]?.bufferedMs ?? 1) % 20).toBe(0)
     expect(ended[1]?.droppedMs).toBe(0)
+
+    await agent.stop()
+    await cleanup()
+  })
+
+  test('STT hold: release with replay and nothing held resolves released_empty', async () => {
+    const { agentOut, userInbound, cleanup } = await createVoiceLoopback()
+    const agent = new VoiceAgent(mockVoiceConfig)
+    await agent.attach({ inboundTrack: userInbound, outboundTrack: agentOut })
+    await agent.start()
+
+    await agent.beginSttHold({ mode: 'buffer_replay' })
+    const released = await agent.releaseSttHold({ replay: true })
+    expect(released).toEqual({ holdOutcome: 'released_empty', bufferedMs: 0, droppedMs: 0 })
 
     await agent.stop()
     await cleanup()

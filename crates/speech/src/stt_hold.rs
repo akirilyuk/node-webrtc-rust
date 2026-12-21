@@ -58,6 +58,15 @@ impl Default for BeginSttHoldOptions {
     }
 }
 
+/// Result of [`crate::VoiceAgent::release_stt_hold`]; `outcome` equals `holdOutcome` on `stt_hold_ended`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SttHoldRelease {
+    /// `released_replay` | `released_drop` | `released_empty`.
+    pub outcome: &'static str,
+    pub buffered_ms: u32,
+    pub dropped_ms: u32,
+}
+
 /// Options for [`crate::VoiceAgent::release_stt_hold`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

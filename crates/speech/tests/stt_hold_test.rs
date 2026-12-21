@@ -1429,3 +1429,112 @@ async fn release_without_swap_seed_left_out_later_audio_replaces_nothing() {
     assert_eq!(replayed.replaces_utterance_id, None, "{events:?}");
     agent.stop().await.unwrap();
 }
+
+fn ended_outcome(events: &[SpeechEvent]) -> Option<String> {
+    events
+        .iter()
+        .find(|e| e.kind == SpeechEventKind::SttHoldEnded)
+        .and_then(|e| e.hold_outcome.clone())
+}
+
+#[tokio::test]
+async fn release_with_nothing_held_reports_empty() {
+    let factory = Arc::new(RecordingFactory::default());
+    let agent = start_agent(&factory, ReplayConfig::default()).await;
+    let mut rx = agent.subscribe_events();
+    agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    agent
+        .update_stt_config(stt_config("b", "es"))
+        .await
+        .unwrap();
+    drain(&mut rx);
+    let released = agent
+        .release_stt_hold(ReleaseSttHoldOptions { replay: true })
+        .await
+        .unwrap();
+    assert_eq!(released.outcome, "released_empty");
+    assert_eq!(released.buffered_ms, 0);
+    idle(&agent).await;
+    let events = drain(&mut rx);
+    assert!(finals(&events).is_empty(), "{events:?}");
+    assert_eq!(ended_outcome(&events).as_deref(), Some("released_empty"));
+    assert_eq!(factory.pcm("b").len(), 0);
+    agent.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn hold_begun_in_silence_then_speech_reports_replay() {
+    let factory = Arc::new(RecordingFactory::default());
+    let agent = start_agent(&factory, ReplayConfig::default()).await;
+    let mut rx = agent.subscribe_events();
+    agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    speech(&agent, LEVEL_A, 30).await;
+    close_utterance(&agent).await;
+    agent
+        .update_stt_config(stt_config("b", "es"))
+        .await
+        .unwrap();
+    drain(&mut rx);
+    let released = agent
+        .release_stt_hold(ReleaseSttHoldOptions { replay: true })
+        .await
+        .unwrap();
+    assert_eq!(released.outcome, "released_replay");
+    assert!(released.buffered_ms > 0);
+    idle(&agent).await;
+    let events = drain(&mut rx);
+    let all = finals(&events);
+    assert_eq!(all.len(), 1, "{events:?}");
+    assert_eq!(all[0].replay, Some(true), "{events:?}");
+    assert_eq!(ended_outcome(&events).as_deref(), Some("released_replay"));
+    agent.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn release_without_replay_reports_drop() {
+    let factory = Arc::new(RecordingFactory::default());
+    let agent = start_agent(&factory, ReplayConfig::default()).await;
+    agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    let released = agent
+        .release_stt_hold(ReleaseSttHoldOptions { replay: false })
+        .await
+        .unwrap();
+    assert_eq!(released.outcome, "released_drop");
+    agent.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn release_with_only_a_left_out_seed_reports_empty() {
+    let factory = Arc::new(RecordingFactory::default());
+    let (agent, mut rx, _utterance_id) = closed_utterance_awaiting_final(&factory).await;
+    begin_hold_with_seed(&agent, &mut rx).await;
+    // No swap, nothing new spoken: the seed is left out (the original final is still owed), so
+    // nothing is replayed.
+    let released = agent
+        .release_stt_hold(ReleaseSttHoldOptions { replay: true })
+        .await
+        .unwrap();
+    assert_eq!(released.outcome, "released_empty");
+    assert_eq!(released.buffered_ms, 0);
+    let events = drain(&mut rx);
+    assert_eq!(ended_outcome(&events).as_deref(), Some("released_empty"));
+    factory
+        .ctl
+        .deliver_final
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    idle(&agent).await;
+    let events = drain(&mut rx);
+    let all = finals(&events);
+    assert_eq!(all.len(), 1, "the original's own final: {events:?}");
+    assert_ne!(all[0].replay, Some(true), "{events:?}");
+    agent.stop().await.unwrap();
+}

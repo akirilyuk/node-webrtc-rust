@@ -40,7 +40,7 @@ use crate::stt_actor::{
 };
 use crate::stt_hold::{
     resolved_hold_max_buffer_ms, resolved_replay_max_age_ms, BeginSttHoldOptions,
-    ReleaseSttHoldOptions, SttHold,
+    ReleaseSttHoldOptions, SttHold, SttHoldRelease,
 };
 use crate::stt_pre_roll::{ShortBurstRetainer, SttPreRollBuffer, SHORT_BURST_SEPARATOR_MS};
 use crate::tts_buffer::{ReplyTransition, TtsBuffer};
@@ -1416,7 +1416,10 @@ impl VoiceAgent {
     ///
     /// With `replay: true`, first waits up to `SPEECH_STT_READY_WAIT_MS` (default 15 s) for the new
     /// STT to be ready ([`SttProvider::wait_ready`]) before feeding the held audio.
-    pub async fn release_stt_hold(&self, options: ReleaseSttHoldOptions) -> SpeechResult<()> {
+    pub async fn release_stt_hold(
+        &self,
+        options: ReleaseSttHoldOptions,
+    ) -> SpeechResult<SttHoldRelease> {
         if self.inner.lock().await.stt_hold.is_none() {
             return Err(SpeechError::Internal("no STT hold active".into()));
         }
@@ -1431,8 +1434,17 @@ impl VoiceAgent {
                     hold.buffered_ms(),
                     hold.dropped_ms(),
                 ));
+                return Ok(SttHoldRelease {
+                    outcome: "released_drop",
+                    buffered_ms: hold.buffered_ms(),
+                    dropped_ms: hold.dropped_ms(),
+                });
             }
-            return Ok(());
+            return Ok(SttHoldRelease {
+                outcome: "released_drop",
+                buffered_ms: 0,
+                dropped_ms: 0,
+            });
         }
 
         let stt_configured = self.inner.lock().await.config.stt.is_some();
@@ -1446,9 +1458,10 @@ impl VoiceAgent {
 
         let mut fed_bytes: usize = 0;
         let mut failed = false;
-        let (replaces, dropped_ms, replay_rx) = {
+        let (replaces, dropped_ms, replay_rx, live_open_at_release) = {
             let _step = self.utterance_step.lock().await;
             let mut replay_rx = None;
+            let live_open_at_release;
             let mut seed_skip: Option<usize> = None;
             let mut seed_left_out = false;
             let (replaces, dropped_ms) = loop {
@@ -1473,6 +1486,7 @@ impl VoiceAgent {
                     let live_open =
                         inner.live_flag(|r| r.stream_open) || Self::vad_is_speaking(&inner);
                     let replaces = hold.replaces_utterance_id.clone();
+                    live_open_at_release = live_open;
                     if live_open {
                         // Utterance still open: its final comes from the live path, flagged as replay.
                         // Its partial text is kept: `begin_stt_hold` already cleared the old
@@ -1528,7 +1542,7 @@ impl VoiceAgent {
                     return Err(SpeechError::Stt("stt actor stopped".into()));
                 }
             };
-            (replaces, dropped_ms, replay_rx)
+            (replaces, dropped_ms, replay_rx, live_open_at_release)
         };
         let _ = replaces;
 
@@ -1541,12 +1555,25 @@ impl VoiceAgent {
                 eprintln!("[speech] held replay produced no final within the wait bound");
             }
         }
+        // Nothing was fed and no utterance is open: no replay final will follow. The caller must
+        // not treat this as a successful replay (a seed left out for a pending original also
+        // lands here; that original's final still comes from the old STT).
+        let outcome = if fed_bytes == 0 && !live_open_at_release {
+            "released_empty"
+        } else {
+            "released_replay"
+        };
+        let buffered_ms = crate::stt_hold::pcm_bytes_to_ms(fed_bytes);
         self.emit(SpeechEvent::stt_hold_ended(
-            "released_replay",
-            crate::stt_hold::pcm_bytes_to_ms(fed_bytes),
+            outcome,
+            buffered_ms,
             dropped_ms,
         ));
-        Ok(())
+        Ok(SttHoldRelease {
+            outcome,
+            buffered_ms,
+            dropped_ms,
+        })
     }
 
     /// Bytes at the front of the held audio to leave out when the hold ends: the seed taken from a

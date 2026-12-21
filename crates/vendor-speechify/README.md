@@ -26,7 +26,7 @@ Speechify Homer v1.0 dictation STT (STT only, no TTS in nwr) for `@node-webrtc-r
 | Events    | `dictation.partial` (whole hypothesis, replaces the previous), `dictation.done` (`text`, else `transcript`), `dictation.error` | Documented message shapes.                                                 |
 | Language  | English only: a set language other than `en*` is a config error                                                                | Homer is English only.                                                     |
 
-`finalize_utterance` waits at most 10 s for `dictation.done`. The API reference calls Homer a private beta: a live 403 means the workspace lacks access, not a code fault.
+`finalize_utterance` waits at most 7 s for `dictation.done` (plus up to 3 s to tear the socket down, 10 s in total). The API reference says Speechify Dictation is in private beta: a live 403 means the workspace lacks access, not a code fault.
 
 ## Tests
 

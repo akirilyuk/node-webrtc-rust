@@ -18,8 +18,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 const BOUND: Duration = Duration::from_secs(10);
 const KEY: &str = "test-secret-key";
-/// Per turn: the first half is sent final, the second half non-final, then final at `finalize`.
 const STUCK_SEND_CHUNKS: usize = 32;
+/// Per turn: the first half is sent final, the second half non-final, then final at `finalize`.
 const WORDS: [(&str, &str); 2] = [("Hel", "lo"), ("Wor", "ld")];
 
 #[derive(Default)]

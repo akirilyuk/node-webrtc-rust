@@ -27,6 +27,8 @@ struct Seen {
     /// Connections whose socket is still open on the server side.
     open: usize,
     binary: usize,
+    /// Length of every binary frame, in arrival order.
+    binary_lens: Vec<usize>,
     texts: Vec<String>,
 }
 
@@ -153,8 +155,12 @@ async fn utterance_server(
     let mut audio_seen = false;
     while let Some(Ok(msg)) = ws.next().await {
         match msg {
-            Message::Binary(_) => {
-                seen.lock().unwrap().binary += 1;
+            Message::Binary(data) => {
+                {
+                    let mut seen = seen.lock().unwrap();
+                    seen.binary += 1;
+                    seen.binary_lens.push(data.len());
+                }
                 if !audio_seen {
                     audio_seen = true;
                     ws.send(partial("hel")).await.unwrap();
@@ -255,6 +261,35 @@ async fn partial_then_final_on_input_close() {
         .texts
         .iter()
         .any(|t| t == r#"{"type":"input.close"}"#));
+    provider.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn push_larger_than_256_kib_goes_out_as_two_binary_frames() {
+    let mock = start(|ws, seen, i| utterance_server(ws, seen, i, None)).await;
+    let mut provider = stt(&mock.endpoint, None).unwrap();
+    provider.start().await.unwrap();
+    provider
+        .push_audio(Bytes::from(vec![1u8; 256 * 1024 + 2]))
+        .await
+        .unwrap();
+    assert_eq!(
+        next_transcript(provider.as_mut()).await,
+        SttTranscript::Partial("hel".into())
+    );
+    tokio::time::timeout(BOUND, provider.finalize_utterance())
+        .await
+        .expect("finalize hung")
+        .unwrap();
+    assert_eq!(
+        next_transcript(provider.as_mut()).await,
+        SttTranscript::Final("Hello, world.".into())
+    );
+    {
+        let seen = mock.seen.lock().unwrap();
+        assert_eq!(seen.binary_lens, vec![262_144, 2]);
+        assert_eq!(seen.connections, 1);
+    }
     provider.stop().await.unwrap();
 }
 
@@ -448,7 +483,7 @@ async fn unsolicited_done_emits_its_final_and_the_next_audio_reconnects() {
 }
 
 #[tokio::test]
-async fn done_that_never_arrives_returns_within_ten_seconds_without_a_final() {
+async fn done_that_never_arrives_returns_within_seven_seconds_without_a_final() {
     let mock = start(|mut ws, _seen, _i| async move {
         // Reads everything, never answers input.close.
         while let Some(Ok(_)) = ws.next().await {}
@@ -464,7 +499,7 @@ async fn done_that_never_arrives_returns_within_ten_seconds_without_a_final() {
     provider.finalize_utterance().await.unwrap();
     let waited = started.elapsed();
     assert!(
-        waited >= Duration::from_millis(9500) && waited <= Duration::from_millis(11_500),
+        waited >= Duration::from_millis(6500) && waited <= Duration::from_millis(8500),
         "waited {waited:?}"
     );
     assert!(provider.poll_transcript().await.unwrap().is_none());

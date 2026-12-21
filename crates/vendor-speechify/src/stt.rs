@@ -284,8 +284,10 @@ impl SttProvider for SpeechifyStt {
         self.alive.load(Ordering::SeqCst)
     }
 
+    /// Outer cap the pipeline puts on `finalize_utterance`: the wait for `dictation.done` plus
+    /// the socket teardown must fit inside it.
     fn finalize_wait_ms(&self) -> u64 {
-        FINALIZE_WAIT.as_millis() as u64
+        (FINALIZE_WAIT + DISCONNECT_BOUND).as_millis() as u64
     }
 
     /// Validates the config only; the socket opens on the first `push_audio` of an utterance.

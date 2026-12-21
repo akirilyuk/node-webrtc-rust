@@ -15,8 +15,9 @@ const STREAM_PATH: &str = "/v1/audio/dictation/ws";
 
 /// Bound for the WebSocket connect and for every send (`infra.unbounded-external-wait`).
 pub const WS_BOUND: Duration = Duration::from_secs(10);
-/// Longest wait for `dictation.done` after `input.close`.
-pub const FINALIZE_WAIT: Duration = Duration::from_millis(10_000);
+/// Longest wait for `dictation.done` after `input.close`. Plus `DISCONNECT_BOUND` it must stay
+/// within `finalize_wait_ms` (10 s), the pipeline's outer timeout for an Inline finalize.
+pub const FINALIZE_WAIT: Duration = Duration::from_millis(7_000);
 /// How long `stop` / `finalize` wait for the socket task before aborting it.
 pub const DISCONNECT_BOUND: Duration = Duration::from_secs(3);
 /// Bound for the close frame the task sends when it is told to stop.

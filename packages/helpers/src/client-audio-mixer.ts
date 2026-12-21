@@ -243,8 +243,7 @@ export function clientsShareMixGroup(
  * one-argument sink keeps every counter); `fields` carries the same values structured.
  * Queue-pressure fields: `{ peerId, compressed, concealed, overflowCompressed, decodeErrors,
  * listenerCatchupCompressed, listenerSkipped, listenerRepeated, depth, target }` (counter deltas
- * since the last
- * warning, as numbers; depth and target are current values).
+ * since the last warning, as numbers; depth and target are current values).
  */
 export type ClientMixerWarn = (message: string, fields?: Record<string, unknown>) => void
 

@@ -671,6 +671,43 @@ pub type StopSttActorHook = InboundRunningHook;
 #[doc(hidden)]
 pub type LifecycleWaitHook = Arc<dyn Fn() + Send + Sync>;
 
+/// Longest wait in `stop()` for the finals that wait for their speaker verdict to emit.
+const STOP_FINALS_WAIT_MS: u64 = 500;
+
+/// Undoes a `start()` whose future is dropped after it set the agent running: clears
+/// `running_flag` at once and, still holding the lifecycle lock, stops the STT actor and clears
+/// `running` on a spawned task (bounded like `stop_stt_actor`).
+struct StartRollback<'a> {
+    agent: &'a VoiceAgent,
+    lifecycle: Option<tokio::sync::OwnedMutexGuard<()>>,
+    armed: bool,
+}
+
+impl Drop for StartRollback<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.agent.running_flag.store(false, Ordering::Release);
+        let lifecycle = self.lifecycle.take();
+        let (Some(this), Ok(runtime)) = (
+            self.agent.weak_self.upgrade(),
+            tokio::runtime::Handle::try_current(),
+        ) else {
+            return;
+        };
+        runtime.spawn(async move {
+            let _lifecycle = lifecycle;
+            this.stop_stt_actor().await;
+            let mut inner = this.inner.lock().await;
+            inner.running = false;
+            otel::end_session(&mut inner.otel);
+            drop(inner);
+            voice_debug("VoiceAgent running=false (start dropped)");
+        });
+    }
+}
+
 /// One voice agent session bound to a single peer connection.
 ///
 /// Holds VAD (optional), STT/TTS providers, TTS outbound buffer, and utterance state
@@ -710,6 +747,12 @@ pub struct VoiceAgent {
     /// Test hook: while set, a final that read its verdict waits before settling it.
     speaker_finals_parked: std::sync::atomic::AtomicBool,
     speaker_finals_release: Notify,
+    /// Woken by `stop()`: a final that waits for its verdict emits at once with the verdict it
+    /// has (`unknown` when none), so nothing of the stopped session comes after `stop()`.
+    speaker_finals_stop: Notify,
+    /// Raised by every `stop()` before it wakes `speaker_finals_stop`. A waiting final compares it
+    /// with the value it read when it was spawned, so a wake-up it missed is still seen.
+    speaker_finals_stop_generation: AtomicU64,
     /// Test hook: verdicts the handler has finished applying.
     speaker_verdicts_applied: AtomicU64,
     /// Speaker splits applied / skipped (replay ring overflowed, STT unavailable, ...) / stale
@@ -787,7 +830,7 @@ pub struct VoiceAgent {
     c2_ticker_generation: AtomicU64,
     /// Held for the whole of `start()` and of `stop()`, so the two never interleave: a call made
     /// while the other runs waits for it.
-    lifecycle: tokio::sync::Mutex<()>,
+    lifecycle: Arc<tokio::sync::Mutex<()>>,
     /// True while a `process_inbound_pcm` call is running. The wall-clock ticker skips its C1/C2
     /// checks then: a long call (slow decode inside finalize) is not "PCM stopped".
     inbound_in_flight: AtomicBool,
@@ -975,6 +1018,8 @@ impl VoiceAgent {
             speaker_finals_done: Notify::new(),
             speaker_finals_parked: std::sync::atomic::AtomicBool::new(false),
             speaker_finals_release: Notify::new(),
+            speaker_finals_stop: Notify::new(),
+            speaker_finals_stop_generation: AtomicU64::new(0),
             speaker_verdicts_applied: AtomicU64::new(0),
             speaker_splits: AtomicU64::new(0),
             split_on_speaker_change,
@@ -1013,7 +1058,7 @@ impl VoiceAgent {
             tts_vendor_calls_inflight: Arc::new(AtomicUsize::new(0)),
             weak_self: weak.clone(),
             c2_ticker_generation: AtomicU64::new(0),
-            lifecycle: tokio::sync::Mutex::new(()),
+            lifecycle: Arc::new(tokio::sync::Mutex::new(())),
             inbound_in_flight: AtomicBool::new(false),
             running_flag: AtomicBool::new(false),
             epoch: Instant::now(),
@@ -2234,7 +2279,7 @@ impl VoiceAgent {
     /// waits at most `STT_ACTOR_START_MS` + 1 s (16 s) for the STT provider. If the start fails,
     /// it returns the error and leaves the agent stopped, so the next `start()` can succeed.
     pub async fn start(&self, session_context: Option<VoiceSessionContext>) -> SpeechResult<()> {
-        let _lifecycle = self.lock_lifecycle().await;
+        let lifecycle = self.lock_lifecycle().await;
         {
             let mut inner = self.inner.lock().await;
             if !inner.attached {
@@ -2256,6 +2301,12 @@ impl VoiceAgent {
         }
 
         voice_debug("VoiceAgent running=true");
+        // Rolls this start back if the caller drops the future before it returns.
+        let mut rollback = StartRollback {
+            agent: self,
+            lifecycle: Some(lifecycle),
+            armed: true,
+        };
 
         self.tts_workers_shutdown.store(false, Ordering::SeqCst);
         self.tts_shutdown_unhealthy.store(false, Ordering::SeqCst);
@@ -2263,6 +2314,7 @@ impl VoiceAgent {
         let session_ctx = self.inner.lock().await.otel.session_context.clone();
         if let Err(err) = self.start_stt_actor(session_ctx.clone()).await {
             // Undo what this start set, so the agent is stopped and can be started again.
+            rollback.armed = false;
             self.stop_stt_actor().await;
             let mut inner = self.inner.lock().await;
             inner.running = false;
@@ -2282,6 +2334,7 @@ impl VoiceAgent {
         if let Some(this) = self.weak_self.upgrade() {
             this.start_c2_wall_clock_ticker();
         }
+        rollback.armed = false;
         Ok(())
     }
 
@@ -2496,8 +2549,8 @@ impl VoiceAgent {
 
     /// Takes the lifecycle lock that `start()` and `stop()` hold for their whole run. Calls the
     /// [`LifecycleWaitHook`] first when the other one still runs.
-    async fn lock_lifecycle(&self) -> tokio::sync::MutexGuard<'_, ()> {
-        if let Ok(guard) = self.lifecycle.try_lock() {
+    async fn lock_lifecycle(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        if let Ok(guard) = Arc::clone(&self.lifecycle).try_lock_owned() {
             return guard;
         }
         let hook = self
@@ -2508,7 +2561,7 @@ impl VoiceAgent {
         if let Some(hook) = hook {
             hook();
         }
-        self.lifecycle.lock().await
+        Arc::clone(&self.lifecycle).lock_owned().await
     }
 
     /// Ends the session: cancels TTS, stops the STT actor and resets the utterance state.
@@ -2573,6 +2626,8 @@ impl VoiceAgent {
         }
 
         self.stop_stt_actor().await;
+        // No final starts to wait for its verdict now: the waiting ones emit at once.
+        self.end_waiting_speaker_finals().await;
         {
             // A frame that saw the agent running may still be in its step. Let it finish first, so
             // the reset also ends an utterance that frame opened.
@@ -2583,6 +2638,8 @@ impl VoiceAgent {
             let live = inner.live.take();
             Self::reset_stt_pipeline_state(&mut inner);
             Self::reset_vad_session_state(&mut inner);
+            // A new session must not replay the previous caller's audio.
+            inner.last_replay_snapshot = None;
             if let Some(rec) = live {
                 inner.retain_for_lid(rec);
             }
@@ -2605,6 +2662,32 @@ impl VoiceAgent {
             return Err(SpeechError::TtsShutdownUnhealthy);
         }
         Ok(())
+    }
+
+    /// Wakes the finals that wait for their speaker verdict and waits until they emitted, at most
+    /// `STOP_FINALS_WAIT_MS`.
+    async fn end_waiting_speaker_finals(&self) {
+        self.speaker_finals_stop_generation
+            .fetch_add(1, Ordering::SeqCst);
+        self.speaker_finals_stop.notify_waiters();
+        let bound = std::time::Duration::from_millis(STOP_FINALS_WAIT_MS);
+        let started = tokio::time::Instant::now();
+        loop {
+            let notified = self.speaker_finals_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.speaker_finals_pending.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            let left = bound.saturating_sub(started.elapsed());
+            if left.is_zero() || tokio::time::timeout(left, notified).await.is_err() {
+                eprintln!(
+                    "[speech] stop: {} final(s) waiting for their speaker verdict did not end within {STOP_FINALS_WAIT_MS} ms",
+                    self.speaker_finals_pending.load(Ordering::SeqCst)
+                );
+                return;
+            }
+        }
     }
 
     /// The step lock for the reset in `stop`, or `None` when the step that holds it does not end
@@ -5466,19 +5549,41 @@ impl VoiceAgent {
         self.speaker_finals_pending.fetch_add(1, Ordering::SeqCst);
         // Events produced after this final queue behind its slot (`contract.event-order`).
         let slot = self.event_bus.reserve_slot();
+        let stop_generation = self.speaker_finals_stop_generation.load(Ordering::SeqCst);
         tokio::spawn(async move {
+            let stopped =
+                || this.speaker_finals_stop_generation.load(Ordering::SeqCst) != stop_generation;
             let outcome = match this.speaker_gate.as_ref() {
-                Some(gate) => gate.await_outcome(key).await,
+                Some(gate) => {
+                    let stop = this.speaker_finals_stop.notified();
+                    tokio::pin!(stop);
+                    stop.as_mut().enable();
+                    let now = || gate.settled_outcome(key).unwrap_or(Outcome::Unknown);
+                    if stopped() {
+                        now()
+                    } else {
+                        tokio::select! {
+                            outcome = gate.await_outcome(key) => outcome,
+                            _ = &mut stop => now(),
+                        }
+                    }
+                }
                 None => Outcome::Unknown,
             };
             while this.speaker_finals_parked.load(Ordering::SeqCst) {
                 let released = this.speaker_finals_release.notified();
                 tokio::pin!(released);
                 released.as_mut().enable();
-                if !this.speaker_finals_parked.load(Ordering::SeqCst) {
+                let stop = this.speaker_finals_stop.notified();
+                tokio::pin!(stop);
+                stop.as_mut().enable();
+                if !this.speaker_finals_parked.load(Ordering::SeqCst) || stopped() {
                     break;
                 }
-                released.await;
+                tokio::select! {
+                    _ = released => {}
+                    _ = stop => {}
+                }
             }
             this.emit_final_with_speaker(key, event, record_id, outcome, Some(slot))
                 .await;

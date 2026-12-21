@@ -42,6 +42,10 @@ struct Script {
     partial_after_audio: bool,
     /// The next this many provider `start` calls fail.
     fail_starts: usize,
+    /// Bytes pushed to every provider so far.
+    pushed_bytes: usize,
+    /// Taken by the next provider `start`: it notifies the first, then waits for the second.
+    hold_start: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 struct ScriptedStt {
@@ -55,18 +59,27 @@ impl SttProvider for ScriptedStt {
         "scripted-stop-start"
     }
     async fn start(&mut self) -> SpeechResult<()> {
-        let mut script = self.script.lock().unwrap();
-        if script.fail_starts > 0 {
-            script.fail_starts -= 1;
-            return Err(SpeechError::Stt("scripted start failure".into()));
+        let hold = {
+            let mut script = self.script.lock().unwrap();
+            if script.fail_starts > 0 {
+                script.fail_starts -= 1;
+                return Err(SpeechError::Stt("scripted start failure".into()));
+            }
+            script.hold_start.take()
+        };
+        if let Some((entered, go)) = hold {
+            entered.notify_one();
+            go.notified().await;
         }
         Ok(())
     }
     async fn stop(&mut self) -> SpeechResult<()> {
         Ok(())
     }
-    async fn push_audio(&mut self, _pcm: Bytes) -> SpeechResult<()> {
-        self.script.lock().unwrap().partial_after_audio = false;
+    async fn push_audio(&mut self, pcm: Bytes) -> SpeechResult<()> {
+        let mut script = self.script.lock().unwrap();
+        script.partial_after_audio = false;
+        script.pushed_bytes += pcm.len();
         Ok(())
     }
     async fn poll_transcript(&mut self) -> SpeechResult<Option<SttTranscript>> {
@@ -383,5 +396,105 @@ async fn failed_start_leaves_the_agent_stopped() {
         0,
         "the final did not wait for the playback end"
     );
+    rig.agent.stop().await.unwrap();
+}
+
+impl Rig {
+    /// One turn: speech, then silence until its final is emitted.
+    async fn turn_with_final(&mut self, text: &str) {
+        self.drain();
+        let base = self.log.len();
+        self.script.lock().unwrap().final_on_finalize = Some(text.into());
+        self.feed(&loud_stereo_frame(), 20).await;
+        self.feed(&silent_stereo_frame(), 30).await;
+        assert!(self.agent.wait_stt_idle(Duration::from_secs(10)).await);
+        self.wait_kind_since(base, SpeechEventKind::UserSpeechFinal)
+            .await;
+    }
+
+    fn pushed_bytes(&self) -> usize {
+        self.script.lock().unwrap().pushed_bytes
+    }
+}
+
+fn swapped_stt_config() -> node_webrtc_rust_speech::SttConfig {
+    let mut config = agent_config().stt.unwrap();
+    config.language = Some("de".into());
+    config
+}
+
+/// After `stop()` and `start()` the replay snapshot of the previous session is gone: a replay
+/// returns an error and feeds no audio of the old caller into the new STT stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_after_restart_does_not_replay_the_old_session() {
+    let mut rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    rig.turn_with_final("old words").await;
+    rig.agent.stop().await.unwrap();
+    rig.agent.start(None).await.unwrap();
+
+    let pushed = rig.pushed_bytes();
+    let replay = rig.agent.replay_last_utterance().await;
+    assert!(
+        replay.is_err(),
+        "a replay after a restart has no snapshot: {replay:?}"
+    );
+    assert_eq!(
+        rig.pushed_bytes(),
+        pushed,
+        "the replay fed audio of the old session to the STT provider"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
+/// A replay in the same session (utterance, STT config swap, replay) still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replay_in_the_same_session_still_works() {
+    let mut rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    rig.turn_with_final("same words").await;
+    rig.agent
+        .update_stt_config(swapped_stt_config())
+        .await
+        .unwrap();
+
+    let pushed = rig.pushed_bytes();
+    rig.agent
+        .replay_last_utterance()
+        .await
+        .expect("a replay in the same session");
+    assert!(
+        rig.pushed_bytes() > pushed,
+        "the replay fed the utterance to the STT provider"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
+/// A caller drops the `start()` future while the STT provider still starts. The agent is left
+/// stopped, and the next `start()` succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropped_start_leaves_the_agent_stopped() {
+    let mut rig = attached_rig().await;
+    let (entered, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    rig.script.lock().unwrap().hold_start = Some((Arc::clone(&entered), Arc::clone(&go)));
+
+    let agent = Arc::clone(&rig.agent);
+    let start = tokio::spawn(async move { agent.start(None).await });
+    entered.notified().await;
+    start.abort();
+    assert!(start.await.unwrap_err().is_cancelled());
+    assert!(
+        !rig.agent.is_running(),
+        "a dropped start leaves the agent stopped"
+    );
+    // The provider of the dropped start may finish its start now; it belongs to no session.
+    go.notify_one();
+
+    rig.agent
+        .start(None)
+        .await
+        .expect("a start after a dropped start");
+    assert!(rig.agent.is_running());
+    rig.turn_with_final("words after a dropped start").await;
     rig.agent.stop().await.unwrap();
 }

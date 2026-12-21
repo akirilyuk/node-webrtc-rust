@@ -123,8 +123,8 @@ struct PlayState {
     cur_item: Option<String>,
     /// Played ms of `cur_item` since it was last reported to the log.
     item_played: u32,
-    /// The current output already got its natural-end `done: true` report.
-    done_reported: bool,
+    /// Output index that got its natural-end `done: true` report (cleared when a frame is popped).
+    done_index: Option<u32>,
 }
 
 struct PendingTool {
@@ -509,6 +509,7 @@ impl Inner {
                 let played;
                 let items;
                 let skip_report;
+                let target = output_index.unwrap_or(st.output_index);
                 {
                     let mut q = lk(&self.queue);
                     self.generation.fetch_add(1, Ordering::SeqCst);
@@ -521,9 +522,9 @@ impl Inner {
                     let mut log = lk(&self.log);
                     // The output already got its natural-end done and no item is playing: the
                     // vendor expects exactly one done report per output.
-                    skip_report = ps.done_reported && cur.is_none();
+                    skip_report = cur.is_none() && ps.done_index == Some(target);
                     items = log.agent_interrupt_all(cur.as_deref(), cur_played, now);
-                    ps.done_reported = true;
+                    ps.done_index = Some(target);
                 }
                 st.carry.clear();
                 if let Some(rate) = st.rate {
@@ -536,7 +537,7 @@ impl Inner {
                 self.emit(ev);
                 if !skip_report {
                     let report = PlaybackReport {
-                        output_index: output_index.unwrap_or(st.output_index),
+                        output_index: target,
                         played_ms: played,
                         done: true,
                     };
@@ -723,7 +724,7 @@ impl Inner {
                         cur_index = f.output_index;
                         {
                             let mut ps = lk(&self.play);
-                            ps.done_reported = false;
+                            ps.done_index = None;
                             if f.item_id != ps.cur_item {
                                 if let Some(prev) = ps.cur_item.take() {
                                     let p = ps.item_played;
@@ -759,7 +760,7 @@ impl Inner {
                                 });
                             }
                             ps.item_played = 0;
-                            ps.done_reported = true;
+                            ps.done_index = Some(cur_index);
                         }
                     }
                 }
@@ -905,6 +906,7 @@ impl RealtimeVoiceAgent {
         let inner = &self.inner;
         let mut session = inner.cfg.session.clone();
         session.raw_vendor_events = inner.cfg.raw_vendor_events;
+        session.tool_timeout_ms = Some(inner.cfg.tool_timeout_ms);
         let factory = inner.registry.s2s(session.vendor)?;
         let provider = factory.create(&session)?;
         provider.open(&session).await?;

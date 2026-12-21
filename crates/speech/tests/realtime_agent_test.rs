@@ -745,6 +745,31 @@ async fn v_interrupt_after_stall_drain_without_response_end_sends_one_done() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn v_interrupt_of_unplayed_output_after_natural_end_sends_done() {
+    let h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio_idx(240, 24_000, 0));
+    h.mock.send(response_end());
+    sleep(Duration::from_secs(1)).await;
+    // Output 1 never reaches the writer (text only), then the vendor cancels it.
+    h.mock.send(S2sOutput::AgentTranscript {
+        text: "hi".into(),
+        is_final: false,
+    });
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(1),
+    });
+    sleep(Duration::from_millis(50)).await;
+    let reports = h.mock.reports();
+    for idx in [0u32, 1] {
+        let n = reports
+            .iter()
+            .filter(|r| r.done && r.output_index == idx)
+            .count();
+        assert_eq!(n, 1, "output {idx}: {reports:?}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn v_handler_sourced_submit_is_reported_as_handler() {
     let mut h = harness(MockS2s::new(24_000), |_| {}).await;
     h.mock.send(tool_call("c1"));

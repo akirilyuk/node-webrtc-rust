@@ -113,6 +113,7 @@ pub(crate) fn realtime_config_from_js(
         delegate_model: js.delegate_model,
         user_transcripts: js.user_transcripts.unwrap_or(true),
         raw_vendor_events: js.raw_vendor_events.unwrap_or(false),
+        tool_timeout_ms: None,
     };
     let mut cfg = RealtimeVoiceAgentConfig::new(session);
     if let Some(v) = js.tool_timeout_ms {

@@ -79,6 +79,10 @@ pub struct S2sSessionConfig {
     /// Emit [`S2sOutput::VendorEvent`] for every vendor message (default false).
     #[serde(default)]
     pub raw_vendor_events: bool,
+    /// The agent's tool timeout in ms. Set by `RealtimeVoiceAgent`; vendors with a per-tool
+    /// timeout field (Soniox `timeout_seconds`) derive it from this.
+    #[serde(default)]
+    pub tool_timeout_ms: Option<u64>,
 }
 
 impl std::fmt::Debug for S2sSessionConfig {
@@ -96,6 +100,7 @@ impl std::fmt::Debug for S2sSessionConfig {
             .field("delegate_model", &self.delegate_model)
             .field("user_transcripts", &self.user_transcripts)
             .field("raw_vendor_events", &self.raw_vendor_events)
+            .field("tool_timeout_ms", &self.tool_timeout_ms)
             .finish()
     }
 }
@@ -121,6 +126,7 @@ impl S2sSessionConfig {
             delegate_model: None,
             user_transcripts: true,
             raw_vendor_events: false,
+            tool_timeout_ms: None,
         }
     }
 }

@@ -582,6 +582,12 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       await listener.mic.writeSample(Buffer.alloc(960), 5)
       await waitForVoiceClientActive(pod, ids.speaker)
       await waitForVoiceClientActive(pod, ids.listener)
+      // The mixer's accounting log is off by default (production never records it); the
+      // oracle needs it from before the first burst. Idempotent on the shared graph.
+      expect(
+        host!.getClientMixer()?.setMixAccounting(true),
+        `${caseKey}: native mix accounting`,
+      ).toBe(true)
 
       const mixer = host!.getClientMixer()
       const speakerParticipant = host!.resolveParticipantId(ids.speaker)
@@ -735,6 +741,12 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       await listener.mic.writeSample(Buffer.alloc(960), 5)
       await waitForVoiceClientActive(pod, ids.speaker)
       await waitForVoiceClientActive(pod, ids.listener)
+      // The mixer's accounting log is off by default (production never records it); the
+      // oracle needs it from before the first burst. Idempotent on the shared graph.
+      expect(
+        host!.getClientMixer()?.setMixAccounting(true),
+        `${caseKey}: native mix accounting`,
+      ).toBe(true)
 
       const speakerStats = () =>
         host!.getClientMixer()?.mixStats(host!.resolveParticipantId(ids.speaker)) ?? null

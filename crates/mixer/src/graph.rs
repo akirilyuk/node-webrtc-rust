@@ -92,9 +92,11 @@ struct SourceSlot {
 }
 
 impl SourceSlot {
-    fn new() -> Self {
+    fn new(accounting: bool) -> Self {
+        let mut queue = ElasticFrameQueue::new();
+        queue.set_accounting(accounting);
         Self {
-            queue: ElasticFrameQueue::new(),
+            queue,
             history: VecDeque::with_capacity(HISTORY_TICKS),
             listeners: HashMap::new(),
             listener_catchup_compressed: 0,
@@ -221,6 +223,8 @@ pub struct MixGraph {
     groups: HashMap<String, HashSet<ParticipantId>>,
     /// participant → group_id
     member_group: HashMap<ParticipantId, String>,
+    /// Test accounting on (off by default, see [`Self::set_accounting`]).
+    accounting_enabled: bool,
 }
 
 impl Default for MixGraph {
@@ -243,6 +247,7 @@ impl Default for MixGraph {
             distance_params: DistanceParams::default(),
             groups: HashMap::new(),
             member_group: HashMap::new(),
+            accounting_enabled: false,
         }
     }
 }
@@ -256,7 +261,21 @@ impl MixGraph {
     /// Registers a participant input slot.
     pub fn add_input(&mut self, participant_id: impl Into<ParticipantId>) {
         let id = participant_id.into();
-        self.inputs.entry(id).or_insert_with(SourceSlot::new);
+        let accounting = self.accounting_enabled;
+        self.inputs
+            .entry(id)
+            .or_insert_with(|| SourceSlot::new(accounting));
+    }
+
+    /// Turns the test accounting of [`Self::accounting_log`] on or off for every source, also
+    /// for sources added later. Off by default: production never writes the rings nor tracks
+    /// what each listener heard. Internal, test-only.
+    #[doc(hidden)]
+    pub fn set_accounting(&mut self, enabled: bool) {
+        self.accounting_enabled = enabled;
+        for slot in self.inputs.values_mut() {
+            slot.queue.set_accounting(enabled);
+        }
     }
 
     /// Removes a participant input slot and related mute / pose / group state.
@@ -569,9 +588,10 @@ impl MixGraph {
             self.clock = Some(now);
         }
         let id = participant_id.into();
+        let accounting = self.accounting_enabled;
         self.inputs
             .entry(id)
-            .or_insert_with(SourceSlot::new)
+            .or_insert_with(|| SourceSlot::new(accounting))
             .queue
             .push(frame, now);
     }
@@ -598,7 +618,8 @@ impl MixGraph {
     /// this listener's merges and skips. Bounded rings of
     /// [`crate::elastic::ACCOUNTING_LOG_CAPACITY`] entries each.
     ///
-    /// Internal test accounting for the continuity tests, not a product API.
+    /// Internal test accounting for the continuity tests, not a product API. Empty unless
+    /// [`Self::set_accounting`] turned it on.
     #[doc(hidden)]
     pub fn accounting_log(&self, listener_id: &str, source_id: &str) -> Vec<AccountingEntry> {
         let Some(slot) = self.inputs.get(source_id) else {
@@ -850,9 +871,11 @@ impl MixGraph {
             ListenerStep::Merged { .. } => (1, 0, 0),
             ListenerStep::Skipped { skipped, .. } => (0, skipped, 0),
         };
-        for id in &heard {
-            if let Some(slot) = self.inputs.get_mut(id) {
-                slot.account(listener_id, step);
+        if self.accounting_enabled {
+            for id in &heard {
+                if let Some(slot) = self.inputs.get_mut(id) {
+                    slot.account(listener_id, step);
+                }
             }
         }
         if merged + skipped + repeated > 0 {
@@ -2461,6 +2484,7 @@ mod tests {
     fn accounting_names_every_frame_the_listener_skipped() {
         // As `listener_returning_after_a_history_overrun_jumps_once`: frame k has push seq k.
         let mut graph = MixGraph::new();
+        graph.set_accounting(true);
         graph.add_input("talker");
         graph.set_listener_sources("listener", &["talker".to_string()]);
         graph.set_listener_sources("driver", &["talker".to_string()]);
@@ -2496,8 +2520,35 @@ mod tests {
     }
 
     #[test]
+    fn accounting_off_records_nothing_and_allocates_no_ring() {
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        // Overflow and compress at the queue, then a listener that merges and skips.
+        for k in 0..60u64 {
+            graph.push_frame_at("talker", tone_frame(1, marker_amp(k)), t0());
+        }
+        for slot in 1..=60u64 {
+            graph.render_output("a", t0() + ms(20 * slot));
+            if ![20, 21, 30, 31, 32, 40].contains(&slot) && !(45..55).contains(&slot) {
+                graph.render_output("b", t0() + ms(20 * slot + 7));
+            }
+        }
+        let stats = graph.source_stats("talker").unwrap();
+        assert!(stats.overflow_compressed > 0, "{stats:?}");
+        assert!(stats.compressed > 0, "{stats:?}");
+        assert!(stats.listener_catchup_compressed > 0, "{stats:?}");
+        assert!(stats.listener_skipped > 0, "{stats:?}");
+        assert!(graph.accounting_log("a", "talker").is_empty());
+        assert!(graph.accounting_log("b", "talker").is_empty());
+        let slot = graph.inputs.get("talker").unwrap();
+        assert_eq!(slot.queue.accounting_capacity(), 0, "queue ring allocated");
+        assert!(slot.listeners.is_empty(), "listener accounting allocated");
+    }
+
+    #[test]
     fn accounting_logs_each_listener_merge_as_one_pair() {
         let mut graph = MixGraph::new();
+        graph.set_accounting(true);
         graph.add_input("talker");
         graph.set_listener_sources("listener", &["talker".to_string()]);
         graph.set_listener_sources("driver", &["talker".to_string()]);
@@ -2537,6 +2588,7 @@ mod tests {
     #[test]
     fn accounting_logs_queue_compress_and_overflow_for_every_listener() {
         let mut graph = MixGraph::new();
+        graph.set_accounting(true);
         graph.add_input("talker");
         for k in 0..60u64 {
             graph.push_frame_at("talker", tone_frame(1, marker_amp(k)), t0());
@@ -2563,6 +2615,7 @@ mod tests {
     #[test]
     fn concealment_records_nothing() {
         let mut graph = MixGraph::new();
+        graph.set_accounting(true);
         graph.add_input("talker");
         for slot in 0..20u64 {
             graph.push_frame_at(

@@ -186,7 +186,6 @@ export interface AnalyseOptions {
   listenerSkippedFrames?: number
 }
 
-/** Cumulative per-source mix counters (the numeric fields of `MixStats` the bounds use). */
 /**
  * Indices one output frame can absorb when listener catch-up merges two compressed ticks
  * (pop compression; overflow can stack more).

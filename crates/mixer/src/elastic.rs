@@ -29,7 +29,9 @@
 //! `pushed` before the push). A queue-level merge (slimming or overflow) logs the two merged
 //! frames as one [`AccountingEntry`] pair in a bounded ring ([`ACCOUNTING_LOG_CAPACITY`]); the
 //! mix graph adds the listener-level entries (see `MixGraph::accounting_log`). Internal: used by
-//! the continuity tests to attribute every frame a listener did not hear on its own.
+//! the continuity tests to attribute every frame a listener did not hear on its own. Off unless a
+//! test turns it on ([`ElasticFrameQueue::set_accounting`]): the push seq counter always runs,
+//! the ring is only written while accounting is on.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -158,6 +160,8 @@ struct Queued {
 pub struct ElasticFrameQueue {
     frames: VecDeque<Queued>,
     consumed_hi: Option<u64>,
+    /// Test accounting on (off by default: no ring writes in production).
+    accounting_enabled: bool,
     accounting: VecDeque<AccountingEntry>,
     prefilling: bool,
     prefill_waited: u32,
@@ -190,6 +194,7 @@ impl ElasticFrameQueue {
         Self {
             frames: VecDeque::with_capacity(QUEUE_CAPACITY),
             consumed_hi: None,
+            accounting_enabled: false,
             accounting: VecDeque::new(),
             prefilling: true,
             prefill_waited: 0,
@@ -222,16 +227,18 @@ impl ElasticFrameQueue {
 
         if self.frames.len() >= QUEUE_CAPACITY {
             if let (Some(a), Some(b)) = (self.frames.pop_front(), self.frames.pop_front()) {
-                push_accounting(
-                    &mut self.accounting,
-                    AccountingEntry {
-                        reason: AccountingReason::Overflow,
-                        seqs: AccountingSeqs::Pair {
-                            older: a.hi,
-                            newer: b.lo,
+                if self.accounting_enabled {
+                    push_accounting(
+                        &mut self.accounting,
+                        AccountingEntry {
+                            reason: AccountingReason::Overflow,
+                            seqs: AccountingSeqs::Pair {
+                                older: a.hi,
+                                newer: b.lo,
+                            },
                         },
-                    },
-                );
+                    );
+                }
                 self.frames.push_front(Queued {
                     frame: merge_pair(&a.frame, &b.frame),
                     lo: a.lo,
@@ -287,6 +294,18 @@ impl ElasticFrameQueue {
         self.accounting.iter()
     }
 
+    /// Turns the test accounting ring on or off (off by default). Internal, test-only.
+    #[doc(hidden)]
+    pub fn set_accounting(&mut self, enabled: bool) {
+        self.accounting_enabled = enabled;
+    }
+
+    /// Allocated capacity of the accounting ring (0 while accounting never ran).
+    #[cfg(test)]
+    pub(crate) fn accounting_capacity(&self) -> usize {
+        self.accounting.capacity()
+    }
+
     fn pop_inner(&mut self) -> (Frame, Option<u64>) {
         if self.prefilling {
             if !self.frames.is_empty() {
@@ -322,16 +341,18 @@ impl ElasticFrameQueue {
             Some(second) => {
                 self.compressed += 1;
                 record_mix_frames(MixFrameOutcome::Compressed, 1);
-                push_accounting(
-                    &mut self.accounting,
-                    AccountingEntry {
-                        reason: AccountingReason::Compressed,
-                        seqs: AccountingSeqs::Pair {
-                            older: first.hi,
-                            newer: second.lo,
+                if self.accounting_enabled {
+                    push_accounting(
+                        &mut self.accounting,
+                        AccountingEntry {
+                            reason: AccountingReason::Compressed,
+                            seqs: AccountingSeqs::Pair {
+                                older: first.hi,
+                                newer: second.lo,
+                            },
                         },
-                    },
-                );
+                    );
+                }
                 (merge_pair(&first.frame, &second.frame), second.hi)
             }
             None => (first.frame, first.hi),

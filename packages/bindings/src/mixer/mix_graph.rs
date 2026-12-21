@@ -403,6 +403,17 @@ impl JsMixGraph {
             .map(Into::into))
     }
 
+    /// @internal Test-only, not public API: turns the mix accounting read by
+    /// `__testMixAccountingLog` on or off (off by default; production never records it).
+    #[napi(js_name = "__testSetMixAccounting")]
+    pub fn test_set_mix_accounting(&self, enabled: bool) -> Result<()> {
+        self.inner
+            .lock()
+            .map_err(|_| Error::from_reason("mix graph lock poisoned"))?
+            .set_accounting(enabled);
+        Ok(())
+    }
+
     /// @internal Test-only, not public API: pushed frames of `source_id` that `listener_id`
     /// did not hear on its own (queue merges plus this listener's merges and skips), from
     /// bounded rings. Used by the mix continuity tests to attribute every missing frame.

@@ -74,7 +74,6 @@ export type ClientMixStatus = ClientMixSnapshot & {
   sttEnabled: boolean
 }
 
-/** PCM port used by {@link ClientAudioMixer} (native graph or test mock). */
 /**
  * @internal Test-only: one accounting entry of the native mix graph. `pair`: push seqs `a` and
  * `b` were merged into one frame (at most one may be missing from what was heard); `range`:
@@ -87,6 +86,7 @@ export interface MixAccountingEntry {
   b: number
 }
 
+/** PCM port used by {@link ClientAudioMixer} (native graph or test mock). */
 export interface ClientMixGraph {
   addInput(participantId: string): void
   removeInput(participantId: string): void
@@ -119,6 +119,8 @@ export interface ClientMixGraph {
   clearListenerRoutes?(listener: string): void
   /** Per-source queue counters; `null` when the source is unknown. */
   mixStats?(participantId: string): MixStats | null | undefined
+  /** @internal Test-only: turns the accounting log on or off (native graph only, off by default). */
+  __testSetMixAccounting?(enabled: boolean): void
   /** @internal Test-only accounting log (native graph only). */
   __testMixAccountingLog?(listenerId: string, sourceId: string): MixAccountingEntry[]
   /** Native mix pump (Rust task per listener); absent on mock graphs. */
@@ -450,6 +452,16 @@ export class ClientAudioMixer {
    */
   mixAccountingLog(listenerId: string, peerId: string): MixAccountingEntry[] | null {
     return this.graph.__testMixAccountingLog?.(listenerId, peerId) ?? null
+  }
+
+  /**
+   * @internal Test-only, not public API: turns the native mix accounting on or off (off by
+   * default). Returns `false` on graphs without it.
+   */
+  setMixAccounting(enabled: boolean): boolean {
+    if (!this.graph.__testSetMixAccounting) return false
+    this.graph.__testSetMixAccounting(enabled)
+    return true
   }
 
   /** The mix graph this mixer renders from (native {@link AudioMixGraph} or a test mock). */

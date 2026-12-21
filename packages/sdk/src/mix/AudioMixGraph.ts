@@ -226,6 +226,14 @@ export class AudioMixGraph {
   }
 
   /**
+   * @internal Test-only, not public API: turns the mix accounting read by
+   * {@link AudioMixGraph.__testMixAccountingLog} on or off (off by default).
+   */
+  __testSetMixAccounting(enabled: boolean): void {
+    this.native.__testSetMixAccounting(enabled)
+  }
+
+  /**
    * @internal Test-only, not public API: pushed frames of `sourceId` that `listenerId` did not
    * hear on its own (queue merges plus that listener's merges and skips), from bounded rings.
    * Used by the mix continuity tests to attribute every missing frame.

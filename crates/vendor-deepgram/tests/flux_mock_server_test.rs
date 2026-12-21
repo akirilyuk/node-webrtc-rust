@@ -247,3 +247,50 @@ fn factory_picks_flux_only_for_flux_models() {
         node_webrtc_rust_vendor_deepgram::listen_websocket_url("flux-general-en", None).is_err()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ping_between_turn_updates_does_not_end_the_reader() {
+    let (mut stt, mut ws, _) = start("flux-general-en-v1.5", None).await;
+    send(&mut ws, turn("Update", "hel")).await;
+    let seen = collect(stt.as_mut(), |s| !s.is_empty()).await;
+    assert!(matches!(
+        &seen[0],
+        SttOutput::Transcript(SttTranscript::Partial(t)) if t == "hel"
+    ));
+
+    // A non-text frame mid-turn must be skipped, not end the reader.
+    ws.send(Message::Ping(Bytes::from_static(b"keepalive")))
+        .await
+        .unwrap();
+    assert!(stt.stream_alive());
+
+    stt.request_finalize().await.unwrap();
+    assert_eq!(read_text(&mut ws).await, r#"{"type":"ForceEndTurn"}"#);
+    send(&mut ws, turn("EndOfTurn", "hello")).await;
+    let after = collect(stt.as_mut(), has_done).await;
+    assert!(
+        after.iter().any(|o| matches!(
+            o,
+            SttOutput::Transcript(SttTranscript::Final(t)) if t == "hello"
+        )),
+        "{after:?}"
+    );
+    assert!(stt.stream_alive(), "a Ping must not end the reader");
+
+    // A second turn works on the same socket.
+    send(&mut ws, turn("Update", "wor")).await;
+    ws.send(Message::Ping(Bytes::new())).await.unwrap();
+    stt.request_finalize().await.unwrap();
+    assert_eq!(read_text(&mut ws).await, r#"{"type":"ForceEndTurn"}"#);
+    send(&mut ws, turn("EndOfTurn", "world")).await;
+    let second = collect(stt.as_mut(), has_done).await;
+    assert!(
+        second.iter().any(|o| matches!(
+            o,
+            SttOutput::Transcript(SttTranscript::Final(t)) if t == "world"
+        )),
+        "{second:?}"
+    );
+    assert!(stt.stream_alive());
+    stt.stop().await.unwrap();
+}

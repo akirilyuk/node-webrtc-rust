@@ -161,13 +161,14 @@ export interface JsDistanceParams {
  */
 export interface JsMixAccountingEntry {
   /**
-   * `merged` (late listener merge), `skipped` (listener jump), `compressed` (queue slimming)
-   * or `overflow` (queue at capacity).
+   * `merged` (late listener merge), `skipped` (listener jump), `compressed` (queue slimming),
+   * `overflow` (queue at capacity) or `concealed` (a concealment frame, not a lost frame).
    */
   reason: string
   /**
    * `pair`: `a` and `b` were merged into one frame, at most one of them may be missing from
-   * what was heard. `range`: every push seq in `a..=b` was not heard.
+   * what was heard. `range`: every push seq in `a..=b` was not heard. `concealed`: a
+   * concealment frame played after push seq `a` (`a == b`; -1 before the first frame).
    */
   kind: string
   /** Push seq (0-based, the source's `pushed` count before that frame). */
@@ -832,6 +833,11 @@ export declare class JsMixGraph {
   renderOutput(listenerId: string, atMs?: number | undefined | null): Buffer
   /** Queue counters and depth/target for one source, or `null` when it is not registered. */
   mixStats(participantId: string): JsMixStats | null
+  /**
+   * @internal Test-only, not public API: turns the mix accounting read by
+   * `__testMixAccountingLog` on or off (off by default; production never records it).
+   */
+  __testSetMixAccounting(enabled: boolean): void
   /**
    * @internal Test-only, not public API: pushed frames of `source_id` that `listener_id`
    * did not hear on its own (queue merges plus this listener's merges and skips), from

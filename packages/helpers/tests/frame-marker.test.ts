@@ -323,6 +323,129 @@ describe('frame-marker helper', () => {
     const pair = (reason: string, a: number, b: number) => ({ reason, kind: 'pair', a, b })
     const range = (a: number, b: number) => ({ reason: 'skipped', kind: 'range', a, b })
 
+    const concealed = (after: number) => ({
+      reason: 'concealed',
+      kind: 'concealed',
+      a: after,
+      b: after,
+    })
+    const cap = { capStandIns: true }
+    /** Markers 0..19 of a burst with `standIns` unknown frames in place of the indices `missing`. */
+    const withUnknown = (missing: number[], standIns: DetectedIndex[]): DetectedIndex[] => [
+      ...all().filter((i) => i < missing[0]!),
+      ...standIns,
+      ...all().filter((i) => i > missing[missing.length - 1]!),
+    ]
+
+    it('stand-in cap: one stand-in per concealment inside the gap, one over is lost', () => {
+      // A concealment after seq 106 (marker 6) plays in the gap 6..8.
+      const one = withUnknown([7], ['ambiguous'])
+      expect(attributeMissing(one, 20, 100, [concealed(106)], cap).lost).toEqual([])
+      expect(attributeMissing(one, 20, 100, [concealed(106)], cap).standInsUsed).toBe(1)
+      const two = withUnknown([7, 8], ['ambiguous', 'silence'])
+      expect(attributeMissing(two, 20, 100, [concealed(106)], cap).lost).toEqual([
+        { indices: [7, 8], standIns: 1 },
+      ])
+      // Without the cap the analyser's tolerance alone accepts both.
+      expect(attributeMissing(two, 20, 100, [concealed(106)]).lost).toEqual([])
+    })
+
+    it('stand-in cap: a concealment outside every gap counts for nothing', () => {
+      const one = withUnknown([7], ['ambiguous'])
+      for (const after of [99, 112]) {
+        expect(attributeMissing(one, 20, 100, [concealed(after)], cap).lost).toEqual([
+          { indices: [7], standIns: 0 },
+        ])
+      }
+    })
+
+    it('stand-in cap: a skip landing and an undecoded (stacked) merge each allow one stand-in', () => {
+      // Skip of 105..106, the landing frame (marker 7) undecodable.
+      const skip = withUnknown([5, 6, 7], ['ambiguous'])
+      expect(attributeMissing(skip, 20, 100, [range(105, 106)], cap).lost).toEqual([])
+      // Stacked merges over 107..110 in one ambiguous frame: one output frame, one stand-in.
+      const log = [
+        pair('compressed', 107, 108),
+        pair('compressed', 109, 110),
+        pair('merged', 108, 109),
+      ]
+      const stacked = withUnknown([7, 8, 9, 10], ['ambiguous'])
+      expect(attributeMissing(stacked, 20, 100, log, cap).lost).toEqual([])
+    })
+
+    it('stand-in cap: a pair of one seq covers that seq and adds no stand-in', () => {
+      // Seq 107 merged with concealment (a == b): the pair covers 7, nothing stands in for 8.
+      const two = withUnknown([7, 8], ['ambiguous'])
+      expect(attributeMissing(two, 20, 100, [pair('merged', 107, 107)], cap).lost).toEqual([
+        { indices: [7, 8], standIns: 0 },
+      ])
+      expect(
+        attributeMissing(withUnknown([7], []), 20, 100, [pair('merged', 107, 107)], cap).lost,
+      ).toEqual([])
+    })
+
+    it('stand-in cap: an unused allowance of one gap is not spent in another', () => {
+      // Gap 2..4 has a concealment and no missing index; gap 9..11 has none.
+      const seq: DetectedIndex[] = [
+        0,
+        1,
+        2,
+        'ambiguous',
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        'ambiguous',
+        ...all().slice(10),
+      ]
+      expect(attributeMissing(seq, 20, 100, [concealed(102)], cap).lost).toEqual([
+        { indices: [9], standIns: 0 },
+      ])
+      expect(attributeMissing(seq, 20, 100, [concealed(108)], cap).lost).toEqual([])
+    })
+
+    it('stand-in cap: the onset allowance applies to the first gap only', () => {
+      const lead: DetectedIndex[] = ['silence', 'ambiguous', ...all().slice(1)]
+      expect(attributeMissing(lead, 20, 100, [], cap).lost).toEqual([])
+      expect(attributeMissing(withUnknown([7], ['ambiguous']), 20, 100, [], cap).lost).toEqual([
+        { indices: [7], standIns: 0 },
+      ])
+    })
+
+    it('stand-in cap: a merge pair lends one smear stand-in within 2 seqs, in any gap', () => {
+      // Pair 107/108 heard as 108 (explains 7); 10 heard alone but ambiguous, 2 seqs from 108,
+      // in the next gap (the smear crosses heard markers 8 and 9).
+      const near: DetectedIndex[] = [...all().slice(0, 7), 8, 9, 'ambiguous', ...all().slice(11)]
+      expect(attributeMissing(near, 20, 100, [pair('compressed', 107, 108)], cap).lost).toEqual([])
+      // 3 seqs away: no smear.
+      const far: DetectedIndex[] = [...all().slice(0, 7), 8, 9, 10, 'ambiguous', ...all().slice(12)]
+      expect(attributeMissing(far, 20, 100, [pair('compressed', 107, 108)], cap).lost).toEqual([
+        { indices: [11], standIns: 0 },
+      ])
+      // A pair of one seq is no cross-fade of two frames: no smear.
+      expect(attributeMissing(near, 20, 100, [pair('merged', 107, 107)], cap).lost).toEqual([
+        { indices: [10], standIns: 0 },
+      ])
+    })
+
+    it("stand-in cap: one pair's smear is used once", () => {
+      // 9 and 10 both ambiguous next to pair 107/108: one smear stand-in, one index left.
+      const two: DetectedIndex[] = [
+        ...all().slice(0, 7),
+        8,
+        'ambiguous',
+        'ambiguous',
+        ...all().slice(11),
+      ]
+      expect(attributeMissing(two, 20, 100, [pair('compressed', 107, 108)], cap).lost).toEqual([
+        { indices: [9, 10], standIns: 1 },
+      ])
+      // Without the cap the analyser's tolerance alone accepts both.
+      expect(attributeMissing(two, 20, 100, [pair('compressed', 107, 108)]).lost).toEqual([])
+    })
+
     it('a complete burst has nothing to attribute', () => {
       const r = attributeMissing(all(), 20, 100, [])
       expect(r.lost).toEqual([])

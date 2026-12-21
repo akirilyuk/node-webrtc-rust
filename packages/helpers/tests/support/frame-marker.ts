@@ -283,7 +283,10 @@ export function analyseSequence(
 /** One entry of the native mix accounting log (`AudioMixGraph.__testMixAccountingLog`). */
 export interface AccountingEntryLike {
   reason: string
-  /** `pair`: `a` and `b` merged into one frame; `range`: every seq in `a..=b` was not heard. */
+  /**
+   * `pair`: `a` and `b` merged into one frame; `range`: every seq in `a..=b` was not heard;
+   * `concealed`: a concealment frame played after seq `a` (-1 before the first frame).
+   */
   kind: string
   a: number
   b: number
@@ -299,6 +302,16 @@ export interface Attribution {
   lost: Array<{ indices: number[]; standIns: number }>
   /** Heard markers that the log names as skipped (a test bug or a wrong log). */
   heardInSkipped: number[]
+  /** Unknown frames (ambiguous / interior silence) that stood in for a missing index. */
+  standInsUsed: number
+  /**
+   * Gaps that used stand-ins: how many, and every unknown frame of the gap with its distance
+   * (in detected frames) from the first and the last heard marker of the burst.
+   */
+  standInGaps: Array<{
+    used: number
+    frames: Array<{ kind: 'ambiguous' | 'silence'; fromStart: number; fromEnd: number }>
+  }>
 }
 
 /**
@@ -311,17 +324,44 @@ export interface Attribution {
  * either side of a cross-fade through Opus). Merges stack: a listener catch-up of two
  * queue-slimmed ticks is three pairs over four seqs in one output frame, so pairs are matched to
  * missing indices (each pair to at most one index of its own) rather than judged one by one.
- * Per gap between two heard markers the analyser's tolerance applies unchanged: each ambiguous
- * or interior-silent frame stands in for one missing index. Whatever is left is lost.
+ * Per gap between two heard markers each ambiguous or interior-silent frame stands in for one
+ * missing index, as in `analyseSequence`. With `opts.capStandIns` each gap may use only as many
+ * stand-ins as it has causes for an undecodable frame of its own (an unused allowance of one gap
+ * is never spent in another), so a stand-in cannot absorb a real loss:
+ * - a concealment whose position (`concealed` entry: after seq `a`) lies inside the gap,
+ *   between the heard markers that bound it (a concealment outside every gap counts for nothing);
+ * - a skip landing: one `range` entry touching the gap;
+ * - a merged output frame decoded as neither side: `pair` entries with both seqs in the burst's
+ *   window and neither heard, joined when they share a seq (stacked merges are one output frame),
+ *   with a seq among the gap's missing indices. A merge decoded as one side leaves no unknown
+ *   frame, and a pair of one seq (`a == b`, merged with concealment or silence) covers its seq
+ *   and adds nothing;
+ * - Opus onset: {@link ONSET_STAND_INS} in the first gap (frames before the first heard marker);
+ * - Opus smear: each merge pair of two seqs lends one stand-in, used once, to one missing index
+ *   within {@link SMEAR_DISTANCE} seqs of either side, in any gap (the smear can cross a heard
+ *   marker).
+ * Measured on 396 clean and stalled bursts (plan 2026-12-21, chunk 5c). Whatever is left is lost.
  */
+/** Stand-ins for the Opus onset: frames before the first heard marker of a burst. */
+export const ONSET_STAND_INS = 1
+/**
+ * Opus smear: a frame heard alone next to a cross-fade can decode as ambiguous. Each merge pair
+ * of two seqs lends one stand-in to one missing index at most this many seqs from either side.
+ */
+export const SMEAR_DISTANCE = 2
+
 export function attributeMissing(
   detected: readonly DetectedIndex[],
   sent: number,
   base: number,
   log: readonly AccountingEntryLike[],
+  opts: { capStandIns?: boolean } = {},
 ): Attribution {
   const heardSet = new Set<number>()
   for (const d of detected) if (typeof d === 'number' && d < sent) heardSet.add(d)
+  // Discontinuities that can leave an undecodable frame (see the doc comment above).
+  const inWindow = (seq: number) => seq >= base && seq < base + sent
+  const unheard = (seq: number) => inWindow(seq) && !heardSet.has(seq - base)
   const skipped = new Set<number>()
   const pairs: Array<[number, number]> = []
   for (const e of log) {
@@ -335,37 +375,67 @@ export function attributeMissing(
   }
   // Gaps between heard markers, with the unknown frames inside each (stand-ins). Unknown frames
   // before the first marker count only when ambiguous (silence there is the stream not started).
-  const gaps: Array<{ missing: number[]; unknown: number }> = []
+  type UnknownFrame = { kind: 'ambiguous' | 'silence'; pos: number }
+  // `lo`/`hi`: marker indices bounding the gap (heard markers, or the burst's ends).
+  const gaps: Array<{
+    missing: number[]
+    unknown: number
+    frames: UnknownFrame[]
+    lo: number
+    hi: number
+  }> = []
   let prev = -1
   let unknown = 0
+  let frames: UnknownFrame[] = []
+  let firstMarkerPos = -1
   let lastMarkerPos = -1
   detected.forEach((d, pos) => {
-    if (typeof d === 'number' && d < sent) lastMarkerPos = pos
+    if (typeof d === 'number' && d < sent) {
+      if (firstMarkerPos < 0) firstMarkerPos = pos
+      lastMarkerPos = pos
+    }
   })
   detected.forEach((d, pos) => {
     if (pos > lastMarkerPos) {
-      if (d === 'ambiguous') unknown++
+      if (d === 'ambiguous') {
+        unknown++
+        frames.push({ kind: d, pos })
+      }
       return
     }
     if (d === 'ambiguous' || (d === 'silence' && prev >= 0)) {
       unknown++
+      frames.push({ kind: d, pos })
       return
     }
     if (typeof d !== 'number' || d >= sent) return
     if (d > prev) {
       const missing: number[] = []
       for (let i = prev + 1; i < d; i++) if (!heardSet.has(i)) missing.push(i)
-      gaps.push({ missing, unknown })
+      gaps.push({ missing, unknown, frames, lo: Math.max(prev, 0), hi: d })
       prev = d
     }
     unknown = 0
+    frames = []
   })
   const tail: number[] = []
   for (let i = prev + 1; i < sent; i++) if (!heardSet.has(i)) tail.push(i)
-  gaps.push({ missing: tail, unknown })
+  gaps.push({ missing: tail, unknown, frames, lo: Math.max(prev, 0), hi: sent })
+  // Concealments played inside a gap: after marker `lo` (or later) and before marker `hi`.
+  const undecodedFrames = mergedFrameSeqs(log, unheard)
 
   const accounted: number[] = []
   const lost: Attribution['lost'] = []
+  let standInsUsed = 0
+  const standInGaps: Attribution['standInGaps'] = []
+  // Per gap: what the gap's own causes allow, and what is left for the smear of nearby merges.
+  const judged: Array<{
+    g: (typeof gaps)[number]
+    rest: number[]
+    unexplained: number[]
+    needed: number
+    own: number
+  }> = []
   for (const g of gaps) {
     const rest: number[] = []
     for (const i of g.missing) {
@@ -373,8 +443,51 @@ export function attributeMissing(
       else rest.push(i)
     }
     if (rest.length === 0) continue
-    const matched = matchPairs(rest, pairs)
-    if (rest.length - matched > g.unknown) lost.push({ indices: rest, standIns: g.unknown })
+    const byPair = matchPairs(rest, pairs)
+    const unexplained = rest.filter((_, k) => !byPair[k])
+    const needed = unexplained.length
+    const inGap = (i: number) => i >= g.lo && i < g.hi
+    const allowance =
+      (g === gaps[0] ? ONSET_STAND_INS : 0) +
+      log.filter((e) => e.kind === 'concealed' && inGap(e.a - base)).length +
+      log.filter((e) => e.kind === 'range' && e.a - base <= g.hi && e.b - base >= g.lo).length +
+      undecodedFrames.filter((seqs) => seqs.some((x) => rest.includes(x - base))).length
+    const own = opts.capStandIns ? Math.min(g.unknown, allowance) : g.unknown
+    judged.push({ g, rest, unexplained, needed, own })
+  }
+  // Opus smear: each merge pair of two seqs lends one stand-in to one index no pair explains,
+  // within SMEAR_DISTANCE seqs of either side, in any gap; each pair and each index once.
+  const smearPairs = pairs.filter(([a, b]) => a !== b)
+  const smearIdx: Array<{ k: number; i: number }> = []
+  for (const [k, j] of judged.entries()) {
+    if (j.needed > j.own && j.g.unknown > j.own)
+      for (const i of j.unexplained) smearIdx.push({ k, i })
+  }
+  const smeared = opts.capStandIns
+    ? matchSlots(
+        smearIdx.map(({ i }) =>
+          smearPairs.flatMap(([a, b], p) =>
+            Math.abs(i - a) <= SMEAR_DISTANCE || Math.abs(i - b) <= SMEAR_DISTANCE ? [p] : [],
+          ),
+        ),
+      )
+    : []
+  for (const [k, j] of judged.entries()) {
+    const lent = smearIdx.filter((x, n) => x.k === k && smeared[n]).length
+    const usable = Math.min(j.g.unknown, j.own + lent)
+    const used = Math.min(j.needed, usable)
+    if (used > 0) {
+      standInsUsed += used
+      standInGaps.push({
+        used,
+        frames: j.g.frames.map((f) => ({
+          kind: f.kind,
+          fromStart: f.pos - firstMarkerPos,
+          fromEnd: lastMarkerPos - f.pos,
+        })),
+      })
+    }
+    if (j.needed > usable) lost.push({ indices: j.rest, standIns: usable })
   }
   const heardInSkipped = [...heardSet].filter((i) => skipped.has(i)).sort((x, y) => x - y)
   return {
@@ -382,17 +495,45 @@ export function attributeMissing(
     accounted: accounted.sort((x, y) => x - y),
     lost,
     heardInSkipped,
+    standInsUsed,
+    standInGaps,
   }
 }
 
 /**
- * Maximum matching of missing indices to pair entries that contain them (each pair hides one
- * frame, so it explains at most one index). Augmenting paths (Kuhn); sizes are a few hundred.
+ * Output frames made by merges of which neither side was heard: pairs of two seqs, both unheard,
+ * joined into one frame when they share a seq (union-find over seqs). Returns each frame's seqs.
  */
-function matchPairs(missing: readonly number[], pairs: ReadonlyArray<[number, number]>): number {
-  const candidates = missing.map((i) =>
-    pairs.flatMap(([a, b], k) => (a === i || b === i ? [k] : [])),
-  )
+function mergedFrameSeqs(
+  log: readonly AccountingEntryLike[],
+  unheard: (seq: number) => boolean,
+): number[][] {
+  const parent = new Map<number, number>()
+  const find = (x: number): number => {
+    let r = x
+    while (parent.get(r) !== r) r = parent.get(r)!
+    parent.set(x, r)
+    return r
+  }
+  for (const e of log) {
+    // A pair with one seq (merged with concealment or silence) is covered by the pair alone.
+    if (e.kind !== 'pair' || e.a === e.b || !unheard(e.a) || !unheard(e.b)) continue
+    for (const x of [e.a, e.b]) if (!parent.has(x)) parent.set(x, x)
+    parent.set(find(e.a), find(e.b))
+  }
+  const groups = new Map<number, number[]>()
+  for (const x of parent.keys()) {
+    const r = find(x)
+    groups.set(r, [...(groups.get(r) ?? []), x])
+  }
+  return [...groups.values()]
+}
+
+/**
+ * Maximum matching of slots to candidates (`candidates[s]`: candidate ids for slot `s`, each id
+ * used once). Returns, per slot, whether it was matched. Augmenting paths (Kuhn).
+ */
+function matchSlots(candidates: readonly number[][]): boolean[] {
   const owner = new Map<number, number>()
   const tryAssign = (m: number, seen: Set<number>): boolean => {
     for (const k of candidates[m]!) {
@@ -406,7 +547,18 @@ function matchPairs(missing: readonly number[], pairs: ReadonlyArray<[number, nu
     }
     return false
   }
-  let matched = 0
-  for (let m = 0; m < missing.length; m++) if (tryAssign(m, new Set())) matched++
+  for (let m = 0; m < candidates.length; m++) tryAssign(m, new Set())
+  const matched = candidates.map(() => false)
+  for (const m of owner.values()) matched[m] = true
   return matched
+}
+
+/**
+ * Maximum matching of missing indices to pair entries that contain them (each pair hides one
+ * frame, so it explains at most one index). Augmenting paths (Kuhn); sizes are a few hundred.
+ */
+function matchPairs(missing: readonly number[], pairs: ReadonlyArray<[number, number]>): boolean[] {
+  return matchSlots(
+    missing.map((i) => pairs.flatMap(([a, b], k) => (a === i || b === i ? [k] : []))),
+  )
 }

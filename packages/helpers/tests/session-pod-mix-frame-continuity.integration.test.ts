@@ -473,7 +473,9 @@ function accountBurst(
     sent: MARKED_FRAMES,
     pushed: (totals?.pushed ?? base.pushed) - base.pushed,
     log: entries,
-    attribution: attributeMissing(detected, MARKED_FRAMES, base.pushed, entries),
+    attribution: attributeMissing(detected, MARKED_FRAMES, base.pushed, entries, {
+      capStandIns: true,
+    }),
   }
 }
 
@@ -495,6 +497,19 @@ function accountBurst(
  *   was heard; otherwise, within its gap, an ambiguous or interior-silent frame (a cross-fade,
  *   a faded concealment) stands in for one missing index, as in `analyseSequence`, and a pair
  *   with both sides missing then accounts for one of them. Anything left is a loss.
+ * - Stand-ins are capped (plan 2026-12-21, chunk 5c): an undecodable frame needs a cause. A gap
+ *   may use one stand-in per concealment the mixer logged inside it, per skip landing (range
+ *   entry) touching it, per merged output frame decoded as neither side (pairs of two seqs,
+ *   both unheard, stacked merges joined into one frame), and the first gap one for the Opus
+ *   onset; each merge pair of two seqs also lends one stand-in (Opus smear) to one index no pair
+ *   explains within 2 seqs of it, in any gap. Measured on 396 clean and stalled bursts,
+ *   standInsUsed exceeds `concealed + 2` by up to 47 (backlog drains through merges), so a cap
+ *   on concealments alone does not fit. Residual: a gap can hold own allowance its frames did
+ *   not need (an edge concealment, a stacked merge its pairs already explain), so a loss placed
+ *   right next to a stand-in run can still be absorbed: on the recorded batches 357/378 and
+ *   364/376 (clean) and 940/948 and 943/966 (stalled) of such loss5 injections and 344/348,
+ *   348/348, 384/386 and 364/364 of loss10 are caught; every loss5, loss10 and replay elsewhere
+ *   is caught (follow-up: lend smear and count edge concealments only after own allowance).
  * - heardInSkipped == []: a heard marker named as skipped is a wrong log (a test bug).
  * - pushed >= sent: the oracle assumes nothing is lost before the mixer pushes (loopback). Fewer
  *   pushes is a transport loss, reported as such.
@@ -697,7 +712,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       if (process.env.MIX_FC_DUMP) {
         console.log(`SEQ ${caseKey} ${JSON.stringify(recorder.detected)}`)
         console.log(
-          `ACCT ${caseKey} ${JSON.stringify({ base: base!.pushed, merged: mergedFrames(totals) - mergedFrames(base), catchup: (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed, skipped: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped, sent: burst.sent, pushed: burst.pushed, concealed: totals?.concealed, listenerRepeated: totals?.listenerRepeated, log: burst.log })}`,
+          `ACCT ${caseKey} ${JSON.stringify({ base: base!.pushed, merged: mergedFrames(totals) - mergedFrames(base), catchup: (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed, skipped: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped, sent: burst.sent, pushed: burst.pushed, concealed: totals?.concealed, listenerRepeated: totals?.listenerRepeated, concealedBurst: (totals?.concealed ?? 0) - base!.concealed, standInsUsed: burst.attribution.standInsUsed, standInGaps: burst.attribution.standInGaps, log: burst.log })}`,
         )
       }
       console.log(
@@ -836,7 +851,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           if (process.env.MIX_FC_DUMP) {
             console.log(`SEQ ${caseKey}-burst${burst} ${JSON.stringify(detected)}`)
             console.log(
-              `ACCT ${caseKey}-burst${burst} ${JSON.stringify({ base: base!.pushed, merged: mergedFrames(totals) - mergedFrames(base), catchup: (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed, skipped: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped, sent: accounting.sent, pushed: accounting.pushed, concealed: totals?.concealed, listenerRepeated: totals?.listenerRepeated, log: accounting.log })}`,
+              `ACCT ${caseKey}-burst${burst} ${JSON.stringify({ base: base!.pushed, merged: mergedFrames(totals) - mergedFrames(base), catchup: (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed, skipped: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped, sent: accounting.sent, pushed: accounting.pushed, concealed: totals?.concealed, listenerRepeated: totals?.listenerRepeated, concealedBurst: (totals?.concealed ?? 0) - base!.concealed, standInsUsed: accounting.attribution.standInsUsed, standInGaps: accounting.attribution.standInGaps, log: accounting.log })}`,
             )
           }
           results.push({ seq, burst: accounting, totals, firstFrameMs })

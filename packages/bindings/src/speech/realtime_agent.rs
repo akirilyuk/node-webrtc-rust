@@ -309,17 +309,37 @@ pub(crate) async fn forward_realtime_events(
 }
 
 /// The writer cannot change once the session runs.
-fn check_attach_allowed(started: bool) -> Result<()> {
-    if started {
+fn check_attach_allowed(starting: bool, started: bool) -> Result<()> {
+    if starting || started {
         return Err(Error::from_reason("attach before start"));
     }
     Ok(())
+}
+
+/// Waits for the next event. When `ended()` fires on a timeout slice, the queue is drained once
+/// more first, so an event that arrived just before the check (the final `closed`) is returned
+/// and only the following call yields `None`.
+async fn next_event(
+    rx: &mut mpsc::UnboundedReceiver<RealtimeEvent>,
+    slice: Duration,
+    ended: impl Fn() -> bool,
+) -> Option<RealtimeEvent> {
+    loop {
+        if let Ok(event) = tokio::time::timeout(slice, rx.recv()).await {
+            return event;
+        }
+        if ended() {
+            return rx.try_recv().ok();
+        }
+    }
 }
 
 /// Speech-to-speech session for one peer connection.
 #[napi]
 pub struct JsRealtimeVoiceAgent {
     inner: Arc<RealtimeVoiceAgent>,
+    /// Set first thing in `start`, so an `attach` that races a slow start is rejected too.
+    starting: AtomicBool,
     started: AtomicBool,
     stopped: AtomicBool,
     /// Events forwarded from the broadcast bus; drained by `pull_event`.
@@ -356,6 +376,7 @@ impl JsRealtimeVoiceAgent {
         let (events_tx, events_rx) = mpsc::unbounded_channel();
         Ok(Self {
             inner,
+            starting: AtomicBool::new(false),
             started: AtomicBool::new(false),
             stopped: AtomicBool::new(false),
             events_rx: Arc::new(tokio::sync::Mutex::new(events_rx)),
@@ -368,7 +389,10 @@ impl JsRealtimeVoiceAgent {
     /// Attaches the outbound local audio track the agent speaks into.
     #[napi]
     pub fn attach(&self, outbound_track: &JsLocalAudioTrack) -> Result<()> {
-        check_attach_allowed(self.started.load(Ordering::SeqCst))?;
+        check_attach_allowed(
+            self.starting.load(Ordering::SeqCst),
+            self.started.load(Ordering::SeqCst),
+        )?;
         let outbound = outbound_track.inner();
         // Live Arc so `setWriteSampleTee` after attach still receives agent frames.
         let write_tee = outbound_track.write_tee_handle();
@@ -402,6 +426,7 @@ impl JsRealtimeVoiceAgent {
 
     #[napi]
     pub async fn start(&self) -> Result<()> {
+        self.starting.store(true, Ordering::SeqCst);
         self.stopped.store(false, Ordering::SeqCst);
         // Spawned here (not in the constructor, which may run outside the runtime).
         let init = self.forwarder_init.lock().ok().and_then(|mut g| g.take());
@@ -493,17 +518,13 @@ impl JsRealtimeVoiceAgent {
     #[napi]
     pub async fn pull_event(&self) -> Result<Option<JsRealtimeEvent>> {
         let mut rx = self.events_rx.lock().await;
-        loop {
-            match tokio::time::timeout(PULL_SLICE, rx.recv()).await {
-                Ok(Some(ev)) => return Ok(Some(realtime_event_to_js(ev))),
-                Ok(None) => return Ok(None),
-                Err(_) => {}
-            }
+        let ended = || {
             let started = self.started.load(Ordering::SeqCst);
-            if self.stopped.load(Ordering::SeqCst) || (started && !self.inner.is_running()) {
-                return Ok(None);
-            }
-        }
+            self.stopped.load(Ordering::SeqCst) || (started && !self.inner.is_running())
+        };
+        Ok(next_event(&mut rx, PULL_SLICE, ended)
+            .await
+            .map(realtime_event_to_js))
     }
 
     #[napi]
@@ -654,11 +675,35 @@ mod tests {
 
     #[test]
     fn attach_after_start_is_an_error() {
-        let Err(err) = check_attach_allowed(true) else {
+        let Err(err) = check_attach_allowed(false, true) else {
             panic!("attach after start must fail");
         };
         assert!(err.reason.contains("attach before start"));
-        assert!(check_attach_allowed(false).is_ok());
+        assert!(check_attach_allowed(false, false).is_ok());
+    }
+
+    #[test]
+    fn attach_while_start_is_in_flight_is_an_error() {
+        let Err(err) = check_attach_allowed(true, false) else {
+            panic!("attach while starting must fail");
+        };
+        assert!(err.reason.contains("attach before start"));
+    }
+
+    #[tokio::test]
+    async fn queued_closed_is_returned_before_the_end_check_yields_none() {
+        use node_webrtc_rust_speech::RealtimeEventKind;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        // The event lands right before the end check runs.
+        let ended = || {
+            tx.send(RealtimeEvent::new(RealtimeEventKind::Closed))
+                .unwrap();
+            true
+        };
+        let first = next_event(&mut rx, Duration::from_millis(10), ended).await;
+        assert_eq!(first.map(|e| e.kind), Some(RealtimeEventKind::Closed));
+        let second = next_event(&mut rx, Duration::from_millis(10), || true).await;
+        assert!(second.is_none());
     }
 
     #[test]

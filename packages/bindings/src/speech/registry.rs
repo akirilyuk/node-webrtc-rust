@@ -23,6 +23,7 @@ use node_webrtc_rust_vendor_mock::MockFactory;
 use node_webrtc_rust_vendor_openai::OpenAiFactory;
 use node_webrtc_rust_vendor_s2s_fishaudio::FishAudioS2sFactory;
 use node_webrtc_rust_vendor_s2s_gemini::GeminiS2sFactory;
+use node_webrtc_rust_vendor_s2s_meta::MetaS2sFactory;
 use node_webrtc_rust_vendor_s2s_openai::OpenAiS2sFactory;
 use node_webrtc_rust_vendor_sherpa_onnx::SherpaFactory;
 use node_webrtc_rust_vendor_soniox::SonioxFactory;
@@ -83,6 +84,7 @@ pub fn default_vendor_registry() -> Arc<VendorRegistry> {
     registry.register_s2s(S2sVendor::Openai, Arc::new(OpenAiS2sFactory));
     registry.register_s2s(S2sVendor::Fishaudio, Arc::new(FishAudioS2sFactory));
     registry.register_s2s(S2sVendor::Gemini, Arc::new(GeminiS2sFactory));
+    registry.register_s2s(S2sVendor::Meta, Arc::new(MetaS2sFactory));
 
     Arc::new(registry)
 }

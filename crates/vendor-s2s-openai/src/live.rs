@@ -7,8 +7,10 @@
 //! Live has no user-speech, cancel, truncate or response-end event, so this adapter emits no
 //! `Interrupted` and no `ResponseEnd` (`emits_response_end()` is `false`). Barge-in is handled
 //! by the server; the agent ends an item when its playback drains. Live streams output audio for
-//! the whole session, digital silence included, so all-zero `session.output_audio.delta` chunks
-//! are dropped here; otherwise the playback queue never drains.
+//! the whole session, digital silence included. All-zero `session.output_audio.delta` chunks are
+//! forwarded for up to `HANGOVER_MS` after the last voiced chunk (so a pause inside an answer
+//! keeps one speaking span) and dropped after that until the next voiced chunk; otherwise the
+//! playback queue never drains.
 //!
 //! Function tools: nwr always sends `delegation.type:"responses"`, because the default client
 //! delegation expects the client to answer delegation requests with commentary. The server then
@@ -42,6 +44,8 @@ use crate::ws::{closed_error, connect, vendor_error, ws_base, CLOSE_BOUND, SEND_
 const NAME: &str = "openai";
 const CMD_QUEUE: usize = 256;
 const INPUT_RATE: u32 = 24000;
+/// Digital silence forwarded after the last voiced output chunk before silence is dropped.
+const HANGOVER_MS: u32 = 600;
 
 /// `wss://api.openai.com/v1/live/sessions` (no query string); `endpoint` replaces the host.
 fn live_url(endpoint: Option<&str>) -> String {
@@ -200,6 +204,9 @@ struct ReaderState {
     ready: Option<oneshot::Sender<Result<(), String>>>,
     raw: bool,
     user_transcripts: bool,
+    /// Digital silence received since the last voiced output chunk. Starts past the hangover,
+    /// so the silence Live streams before the first answer is dropped.
+    silent_ms: u32,
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -266,12 +273,12 @@ fn send_response_create(st: &ReaderState) {
     spawn_deferred_send(NAME, st.cmd_tx.clone(), st.out_tx.clone(), create);
 }
 
-/// Maps one server event to ordered outputs.
 /// True when every s16le sample is zero (an empty delta counts as silence).
 fn is_digital_silence(pcm: &[u8]) -> bool {
     pcm.iter().all(|b| *b == 0)
 }
 
+/// Maps one server event to ordered outputs.
 fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutput> {
     let mut out = Vec::new();
     if st.raw {
@@ -284,15 +291,25 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
             }
         }
         "session.output_audio.delta" => match B64.decode(str_of(v, "delta")) {
-            // Live streams output audio for the whole session, digital silence included, so a
-            // silent delta is dropped: otherwise the playback queue never drains and the agent
-            // never reaches `AgentSpeakingEnd` (Live has no response-end event).
-            Ok(pcm) if is_digital_silence(&pcm) => {}
-            Ok(pcm) => out.push(S2sOutput::Audio {
-                pcm: Bytes::from(pcm),
-                sample_rate: INPUT_RATE,
-                output_index: None,
-            }),
+            // Live streams output audio for the whole session, digital silence included. Silence
+            // is forwarded for `HANGOVER_MS` after voiced audio (a pause inside an answer) and
+            // dropped after that: otherwise the playback queue never drains and the agent never
+            // reaches `AgentSpeakingEnd` (Live has no response-end event).
+            Ok(pcm) => {
+                if is_digital_silence(&pcm) {
+                    let ms = (pcm.len() as u64 / 2 * 1000 / u64::from(INPUT_RATE)) as u32;
+                    st.silent_ms = st.silent_ms.saturating_add(ms);
+                } else {
+                    st.silent_ms = 0;
+                }
+                if st.silent_ms <= HANGOVER_MS {
+                    out.push(S2sOutput::Audio {
+                        pcm: Bytes::from(pcm),
+                        sample_rate: INPUT_RATE,
+                        output_index: None,
+                    });
+                }
+            }
             Err(_) => out.push(S2sOutput::Error {
                 code: None,
                 message: "undecodable audio delta".into(),
@@ -491,6 +508,7 @@ impl S2sProvider for LiveSession {
             ready: Some(ready_tx),
             raw: cfg.raw_vendor_events,
             user_transcripts: cfg.user_transcripts,
+            silent_ms: HANGOVER_MS + 1,
         };
         let reader = tokio::spawn(reader_task(stream, shared.clone(), out_tx, st));
         let writer = tokio::spawn(writer_task(sink, cmd_rx, shared.clone()));

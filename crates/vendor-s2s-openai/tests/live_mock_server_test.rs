@@ -1,7 +1,8 @@
 //! Local mock OpenAI Live server. Guards the handshake (URL, bearer), the exact `session.start`
 //! body, two turns across a server Ping, the absence of interruption events, the delegated
 //! tool-result flow, an error event mid-response, `session.closed`, a bounded `close()`, a 401,
-//! and `AgentSpeakingEnd` while Live keeps streaming silent output audio.
+//! `AgentSpeakingEnd` while Live keeps streaming silent output audio, and one speaking span
+//! across a pause inside an answer.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ use std::time::{Duration, Instant};
 use futures_util::{SinkExt, StreamExt};
 use node_webrtc_rust_speech::error::SpeechError;
 use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceAgentConfig};
+use node_webrtc_rust_speech::realtime_conversation::ConversationItem;
 use node_webrtc_rust_speech::realtime_events::RealtimeEventKind;
 use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{
@@ -727,26 +729,37 @@ async fn upgrade_401_is_an_error_without_the_key() {
 /// 100 ms of 24 kHz mono s16le.
 const DELTA_100MS: usize = 4800;
 
-/// Live streams `session.output_audio.delta` for the whole session, digital silence included
-/// (seen live: 60 s of deltas for 4 s of speech). The adapter must drop silent deltas so the
-/// agent's playback queue drains and `AgentSpeakingEnd` fires while silence keeps streaming.
-#[tokio::test]
-async fn silent_output_audio_is_dropped_so_agent_speaking_ends_while_live_keeps_streaming() {
-    let mock = start(|mut ws| async move {
-        handshake(&mut ws).await;
-        let silent = vec![0u8; DELTA_100MS];
-        let voiced: Vec<u8> = (0..DELTA_100MS / 2)
-            .flat_map(|i| (((i % 48) as i16 - 24) * 400).to_le_bytes())
-            .collect();
-        // 0.5 s silence, 0.5 s speech, then silence for 4 s, all at real-time pace.
-        let plan = std::iter::repeat_n(&silent, 5)
-            .chain(std::iter::repeat_n(&voiced, 5))
-            .chain(std::iter::repeat_n(&silent, 40));
-        for chunk in plan {
-            send(&mut ws, audio(chunk)).await;
-            tokio::time::sleep(Duration::from_millis(100)).await;
+/// What a `RealtimeVoiceAgent` did while the mock streamed a delta plan.
+struct Outcome {
+    starts: u32,
+    /// First `AgentSpeakingStart`, from the end of `start()` (about when the mock answered
+    /// `session.started` and began streaming).
+    first_start_at: Option<Duration>,
+    ends: u32,
+    ended_at: Option<Duration>,
+    frames: u32,
+    voiced: u32,
+    agent_items: u32,
+}
+
+/// Streams `plan` (true = voiced 100 ms delta, false = all-zero 100 ms delta) at real-time
+/// pace into a real `RealtimeVoiceAgent`, listening until 1 s after the last
+/// `AgentSpeakingEnd` (silence keeps streaming) or 6 s.
+async fn run_agent(plan: Vec<bool>) -> Outcome {
+    let mock = start(move |mut ws| {
+        let plan = plan.clone();
+        async move {
+            handshake(&mut ws).await;
+            let silent = vec![0u8; DELTA_100MS];
+            let voiced: Vec<u8> = (0..DELTA_100MS / 2)
+                .flat_map(|i| (((i % 48) as i16 - 24) * 400).to_le_bytes())
+                .collect();
+            for v in plan {
+                send(&mut ws, audio(if v { &voiced } else { &silent })).await;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
     })
     .await;
     let mut registry = VendorRegistry::new();
@@ -768,10 +781,10 @@ async fn silent_output_audio_is_dropped_so_agent_speaking_ends_while_live_keeps_
     let mut events = agent.subscribe_events();
     agent.start().await.unwrap();
     let started = Instant::now();
-    let mut starts = 0;
+    let (mut starts, mut ends, mut agent_items) = (0, 0, 0);
     let mut ended_at = None;
-    // Listen until 1 s after the end (silence keeps streaming) to catch a second span.
-    while started.elapsed() < Duration::from_secs(4)
+    let mut first_start_at = None;
+    while started.elapsed() < Duration::from_secs(6)
         && ended_at.is_none_or(|t: Duration| started.elapsed() < t + Duration::from_secs(1))
     {
         let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), events.recv()).await
@@ -779,24 +792,96 @@ async fn silent_output_audio_is_dropped_so_agent_speaking_ends_while_live_keeps_
             continue;
         };
         match ev.kind {
-            RealtimeEventKind::AgentSpeakingStart => starts += 1,
-            RealtimeEventKind::AgentSpeakingEnd => ended_at = Some(started.elapsed()),
+            RealtimeEventKind::AgentSpeakingStart => {
+                starts += 1;
+                first_start_at.get_or_insert(started.elapsed());
+            }
+            RealtimeEventKind::AgentSpeakingEnd => {
+                ends += 1;
+                ended_at = Some(started.elapsed());
+            }
+            RealtimeEventKind::ConversationItem
+                if matches!(ev.item, Some(ConversationItem::Agent { .. })) =>
+            {
+                agent_items += 1
+            }
             _ => {}
         }
     }
     agent.stop().await.unwrap();
     let (frames, voiced) = *written.lock().unwrap();
-    let ended_at = ended_at.expect("no AgentSpeakingEnd while Live streamed silence");
-    assert_eq!(starts, 1, "one speaking span");
-    // Speech arrives at 0.5–1.0 s; the end follows the 250 ms post-speech silence, well before
-    // the mock's silence stops at 5 s.
+    Outcome {
+        starts,
+        first_start_at,
+        ends,
+        ended_at,
+        frames,
+        voiced,
+        agent_items,
+    }
+}
+
+/// Live streams `session.output_audio.delta` for the whole session, digital silence included
+/// (seen live: 60 s of deltas for 4 s of speech). The adapter must stop forwarding silence after
+/// the hangover so the agent's playback queue drains and `AgentSpeakingEnd` fires while silence
+/// keeps streaming.
+#[tokio::test]
+async fn silent_output_audio_is_dropped_so_agent_speaking_ends_while_live_keeps_streaming() {
+    // 0.5 s silence, 0.5 s speech, then silence for 4 s.
+    let plan = [vec![false; 5], vec![true; 5], vec![false; 40]].concat();
+    let o = run_agent(plan).await;
+    let ended_at = o
+        .ended_at
+        .expect("no AgentSpeakingEnd while Live streamed silence");
+    assert_eq!((o.starts, o.ends), (1, 1), "one speaking span");
+    // The silence streamed before the answer is dropped (the hangover starts expired), so the
+    // span starts with the first voiced delta at 0.5 s, not with the leading silence.
+    let first_start = o.first_start_at.expect("no AgentSpeakingStart");
+    assert!(
+        first_start >= Duration::from_millis(400),
+        "AgentSpeakingStart at {first_start:?}, before the first voiced delta"
+    );
+    // Speech arrives at 0.5–1.0 s; the end follows the 600 ms hangover and the 250 ms
+    // post-speech silence, well before the mock's silence stops at 5 s.
     assert!(
         ended_at < Duration::from_millis(2500),
         "ended at {ended_at:?}"
     );
     // 500 ms of speech is 25 frames of 20 ms; the resampler tail may touch one or two more.
-    assert!((25..=27).contains(&voiced), "voiced frames {voiced}");
-    // Speech, gap fill between real-time deltas and the 250 ms post-speech silence stay well
-    // under 1.5 s; playing the streamed silence would write over 150 frames by now.
-    assert!(frames < 75, "silent deltas were played: {frames} frames");
+    assert!((25..=27).contains(&o.voiced), "voiced frames {}", o.voiced);
+    // Speech, the hangover, gap fill and the post-speech silence stay under 2 s; playing the
+    // streamed silence would write over 200 frames by now.
+    assert!(
+        o.frames < 100,
+        "silent deltas were played: {} frames",
+        o.frames
+    );
+}
+
+/// A 500 ms pause inside an answer is under the 600 ms hangover, so the answer stays one
+/// speaking span and one agent conversation item.
+///
+/// Why 500 ms and not 400 ms: with silence dropped (hangover 0) the agent's drain after the last
+/// voiced delta is longer than the pause itself. Its output pump flushes the resampler carry only
+/// after `next_output` has been idle for 250 ms; that padded tail frame reaches the writer about
+/// 250 ms after the last delta and restarts the 250 ms post-speech silence. The writer reaches
+/// `AgentSpeakingEnd` only ~520 ms after the last voiced delta arrived, and the next one arrives
+/// 100 ms + pause later, so a 400 ms pause never splits even without the hangover. 500 ms splits
+/// at hangover 0 (the guard) and does not split at 600 (the fix).
+#[tokio::test]
+async fn pause_inside_an_answer_keeps_one_speaking_span() {
+    // 0.5 s leading silence, 0.5 s speech, 0.5 s silence, 0.5 s speech, then silence for 4 s.
+    let plan = [
+        vec![false; 5],
+        vec![true; 5],
+        vec![false; 5],
+        vec![true; 5],
+        vec![false; 40],
+    ]
+    .concat();
+    let o = run_agent(plan).await;
+    assert!(o.ended_at.is_some(), "no AgentSpeakingEnd");
+    assert_eq!((o.starts, o.ends), (1, 1), "one speaking span");
+    assert_eq!(o.agent_items, 1, "one agent conversation item");
+    assert!((50..=54).contains(&o.voiced), "voiced frames {}", o.voiced);
 }

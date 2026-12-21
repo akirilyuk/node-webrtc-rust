@@ -1993,4 +1993,115 @@ mod tests {
             .collect();
         assert_eq!(heard, expected, "one frame per slot, none repeated");
     }
+
+    /// Every counter that may account for a frame a listener hears again (or never hears).
+    fn repeat_counters(graph: &MixGraph) -> [u64; 6] {
+        let s = graph.source_stats("talker").unwrap();
+        [
+            s.played,
+            s.concealed,
+            s.compressed,
+            s.overflow_compressed,
+            s.listener_catchup_compressed,
+            s.listener_skipped,
+        ]
+    }
+
+    /// Renders `listener` at `now` and records an uncounted repeat: the output is the
+    /// listener's previous (non-silent) output again and no counter moved.
+    fn render_checked(
+        graph: &mut MixGraph,
+        listener: &str,
+        now: Instant,
+        last: &mut HashMap<String, i16>,
+        repeats: &mut Vec<String>,
+    ) {
+        let before = repeat_counters(graph);
+        let sample = first_sample(&graph.render_output(listener, now));
+        let after = repeat_counters(graph);
+        let prev = last.insert(listener.to_string(), sample);
+        if sample != 0 && prev == Some(sample) && before == after {
+            repeats.push(format!(
+                "{listener} at +{} ms repeated {sample}",
+                now.duration_since(t0()).as_millis()
+            ));
+        }
+    }
+
+    #[test]
+    #[ignore = "reproduces the uncounted repeat; fixed in the next commit"]
+    fn a_second_render_in_the_same_tick_is_not_an_uncounted_repeat() {
+        // Distinct sample per tick: a frame heard twice shows as the same sample twice.
+        let value = |k: u64| 1_000 + 10 * k as i16;
+
+        // (a) One listener renders twice at the same `now`.
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        let mut last = HashMap::new();
+        let mut same_now = Vec::new();
+        for k in 0..10u64 {
+            let at = t0() + ms(20 * k);
+            graph.push_frame_at("talker", tone_frame(1, value(k)), at);
+            render_checked(&mut graph, "listener", at, &mut last, &mut same_now);
+        }
+        assert_ne!(
+            last["listener"], 0,
+            "the talker is heard before the second render"
+        );
+        render_checked(
+            &mut graph,
+            "listener",
+            t0() + ms(180),
+            &mut last,
+            &mut same_now,
+        );
+
+        // (b) Bunched renders after a stall, as the native mix pump writes them
+        // (`PumpScheduler::plan_tick`: the newest four due slots at their own slot times).
+        // Two listeners on one graph: "l" on the 20 ms grid, "s" 14 ms later. A 300 ms stall
+        // resets the media clock (more than MAX_CATCHUP_TICKS behind); "s" runs its burst
+        // first, then "l" runs its burst.
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        for l in ["s", "l"] {
+            graph.set_listener_sources(l, &["talker".to_string()]);
+        }
+        let mut last = HashMap::new();
+        let mut bunched = Vec::new();
+        for k in 0..20u64 {
+            let at = t0() + ms(20 * k);
+            graph.push_frame_at("talker", tone_frame(1, value(k)), at);
+            render_checked(&mut graph, "l", at, &mut last, &mut bunched);
+            render_checked(&mut graph, "s", at + ms(14), &mut last, &mut bunched);
+        }
+        // Stall: slots 20..=35 fall due at once; the sender's frames arrive bunched.
+        let resume = t0() + ms(20 * 35 + 15);
+        for k in 20..36u64 {
+            graph.push_frame_at("talker", tone_frame(1, value(k)), resume);
+        }
+        for k in 32..36u64 {
+            render_checked(
+                &mut graph,
+                "s",
+                t0() + ms(20 * k + 14),
+                &mut last,
+                &mut bunched,
+            );
+        }
+        for k in 32..36u64 {
+            render_checked(&mut graph, "l", t0() + ms(20 * k), &mut last, &mut bunched);
+        }
+        for k in 36..44u64 {
+            let at = t0() + ms(20 * k);
+            graph.push_frame_at("talker", tone_frame(1, value(k)), at);
+            render_checked(&mut graph, "l", at, &mut last, &mut bunched);
+            render_checked(&mut graph, "s", at + ms(14), &mut last, &mut bunched);
+        }
+
+        assert!(
+            same_now.is_empty() && bunched.is_empty(),
+            "uncounted repeats: same now {same_now:?}, bunched after a stall {bunched:?}"
+        );
+    }
 }

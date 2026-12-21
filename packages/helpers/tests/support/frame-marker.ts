@@ -305,6 +305,12 @@ export interface Attribution {
   /** Unknown frames (ambiguous / interior silence) that stood in for a missing index. */
   standInsUsed: number
   /**
+   * With `capStandIns`: ambiguous frames before the first heard marker beyond the one
+   * post-mixer onset frame ({@link ONSET_INSERTED_FRAMES}) and beyond what the first gap's own
+   * causes used as stand-ins. Not 0 is an unexplained frame at the burst start.
+   */
+  onsetExcess: number
+  /**
    * Gaps that used stand-ins: how many, and every unknown frame of the gap with its distance
    * (in detected frames) from the first and the last heard marker of the burst.
    */
@@ -336,14 +342,21 @@ export interface Attribution {
  *   with a seq among the gap's missing indices. A merge decoded as one side leaves no unknown
  *   frame, and a pair of one seq (`a == b`, merged with concealment or silence) covers its seq
  *   and adds nothing;
- * - Opus onset: {@link ONSET_STAND_INS} in the first gap (frames before the first heard marker);
+ * - Opus onset: none. The first gap (frames before the first heard marker) holds up to
+ *   {@link ONSET_INSERTED_FRAMES} frame inserted after the mixer at the talkspurt start; that
+ *   frame stands in for nothing, so a missing onset marker needs a logged cause like any other
+ *   (an extra unknown frame there is reported as `onsetExcess`);
  * - Opus smear: each merge pair of two seqs lends one stand-in, used once, to one missing index
  *   within {@link SMEAR_DISTANCE} seqs of either side, in any gap (the smear can cross a heard
  *   marker).
  * Measured on 396 clean and stalled bursts (plan 2026-12-21, chunk 5c). Whatever is left is lost.
  */
-/** Stand-ins for the Opus onset: frames before the first heard marker of a burst. */
-export const ONSET_STAND_INS = 1
+/**
+ * Frames inserted after the mixer at a burst start (an ambiguous frame before marker 0, never
+ * in the pump's pre-encoder output): measured 30/30 in plan 2026-12-21 chunk 5e, and exactly
+ * one per burst start in 22/22 runs of chunk 5f. It stands in for no missing marker.
+ */
+export const ONSET_INSERTED_FRAMES = 1
 /**
  * Opus smear: a frame heard alone next to a cross-fade can decode as ambiguous. Each merge pair
  * of two seqs lends one stand-in to one missing index at most this many seqs from either side.
@@ -428,6 +441,14 @@ export function attributeMissing(
   const lost: Attribution['lost'] = []
   let standInsUsed = 0
   const standInGaps: Attribution['standInGaps'] = []
+  // Unknown frames of a gap that may stand in: under the cap, the first gap's post-mixer onset
+  // frame stands in for nothing.
+  const onsetInserted = (g: (typeof gaps)[number]) =>
+    opts.capStandIns && g === gaps[0] && firstMarkerPos >= 0
+      ? Math.min(g.unknown, ONSET_INSERTED_FRAMES)
+      : 0
+  const avail = (g: (typeof gaps)[number]) => g.unknown - onsetInserted(g)
+  let firstGapUsed = 0
   // Per gap: what the gap's own causes allow, and what is left for the smear of nearby merges.
   const judged: Array<{
     g: (typeof gaps)[number]
@@ -448,11 +469,10 @@ export function attributeMissing(
     const needed = unexplained.length
     const inGap = (i: number) => i >= g.lo && i < g.hi
     const allowance =
-      (g === gaps[0] ? ONSET_STAND_INS : 0) +
       log.filter((e) => e.kind === 'concealed' && inGap(e.a - base)).length +
       log.filter((e) => e.kind === 'range' && e.a - base <= g.hi && e.b - base >= g.lo).length +
       undecodedFrames.filter((seqs) => seqs.some((x) => rest.includes(x - base))).length
-    const own = opts.capStandIns ? Math.min(g.unknown, allowance) : g.unknown
+    const own = opts.capStandIns ? Math.min(avail(g), allowance) : g.unknown
     judged.push({ g, rest, unexplained, needed, own })
   }
   // Opus smear: each merge pair of two seqs lends one stand-in to one index no pair explains,
@@ -460,7 +480,7 @@ export function attributeMissing(
   const smearPairs = pairs.filter(([a, b]) => a !== b)
   const smearIdx: Array<{ k: number; i: number }> = []
   for (const [k, j] of judged.entries()) {
-    if (j.needed > j.own && j.g.unknown > j.own)
+    if (j.needed > j.own && avail(j.g) > j.own)
       for (const i of j.unexplained) smearIdx.push({ k, i })
   }
   const smeared = opts.capStandIns
@@ -474,8 +494,9 @@ export function attributeMissing(
     : []
   for (const [k, j] of judged.entries()) {
     const lent = smearIdx.filter((x, n) => x.k === k && smeared[n]).length
-    const usable = Math.min(j.g.unknown, j.own + lent)
+    const usable = Math.min(avail(j.g), j.own + lent)
     const used = Math.min(j.needed, usable)
+    if (j.g === gaps[0]) firstGapUsed = used
     if (used > 0) {
       standInsUsed += used
       standInGaps.push({
@@ -490,6 +511,9 @@ export function attributeMissing(
     if (j.needed > usable) lost.push({ indices: j.rest, standIns: usable })
   }
   const heardInSkipped = [...heardSet].filter((i) => skipped.has(i)).sort((x, y) => x - y)
+  const g0 = gaps[0]
+  const onsetExcess =
+    opts.capStandIns && g0 && firstMarkerPos >= 0 ? Math.max(0, avail(g0) - firstGapUsed) : 0
   return {
     heard: [...heardSet].sort((x, y) => x - y),
     accounted: accounted.sort((x, y) => x - y),
@@ -497,6 +521,7 @@ export function attributeMissing(
     heardInSkipped,
     standInsUsed,
     standInGaps,
+    onsetExcess,
   }
 }
 

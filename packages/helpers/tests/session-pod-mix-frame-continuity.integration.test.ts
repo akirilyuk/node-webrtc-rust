@@ -538,9 +538,9 @@ function accountBurst(
  * - Stand-ins are capped (plan 2026-12-21, chunk 5c): an undecodable frame needs a cause. A gap
  *   may use one stand-in per concealment the mixer logged inside it, per skip landing (range
  *   entry) touching it, per merged output frame decoded as neither side (pairs of two seqs,
- *   both unheard, stacked merges joined into one frame), and the first gap one for the Opus
- *   onset; each merge pair of two seqs also lends one stand-in (Opus smear) to one index no pair
- *   explains within 2 seqs of it, in any gap. Measured on 396 clean and stalled bursts,
+ *   both unheard, stacked merges joined into one frame); each merge pair of two seqs also
+ *   lends one stand-in (Opus smear) to one index no pair explains within 2 seqs of it, in any
+ *   gap. Measured on 396 clean and stalled bursts,
  *   standInsUsed exceeds `concealed + 2` by up to 47 (backlog drains through merges), so a cap
  *   on concealments alone does not fit. Residual: a gap can hold own allowance its frames did
  *   not need (an edge concealment, a stacked merge its pairs already explain), so a loss placed
@@ -548,6 +548,11 @@ function accountBurst(
  *   364/376 (clean) and 940/948 and 943/966 (stalled) of such loss5 injections and 344/348,
  *   348/348, 384/386 and 364/364 of loss10 are caught; every loss5, loss10 and replay elsewhere
  *   is caught (follow-up: lend smear and count edge concealments only after own allowance).
+ * - Burst start (chunk 5f): the frames before the first heard marker hold exactly the one frame
+ *   inserted after the mixer at the talkspurt start (an ambiguous frame, never in the pump's
+ *   pre-encoder output). It stands in for nothing, so a missing onset marker needs a logged
+ *   cause, and any further unknown frame there fails as `onsetExcess`. Each burst waits for the
+ *   listener pump's first render, so no onset tick is popped before the listener joins.
  * - heardInSkipped == []: a heard marker named as skipped is a wrong log (a test bug).
  * - pushed >= sent: the oracle assumes nothing is lost before the mixer pushes (loopback). Fewer
  *   pushes is a transport loss, reported as such.
@@ -569,6 +574,7 @@ function expectContinuous({ seq, burst, totals }: CaseResult): void {
   )
   expect(burst.attribution.lost, `frames lost without a counted reason: ${detail}`).toEqual([])
   expect(burst.attribution.heardInSkipped, `heard markers logged as skipped: ${detail}`).toEqual([])
+  expect(burst.attribution.onsetExcess, `unexplained frames at the burst start: ${detail}`).toBe(0)
   expect(seq.reordered, detail).toBe(0)
   expect(seq.span, detail).toBeLessThanOrEqual(burst.sent - 1)
   expect(totals, detail).not.toBeNull()

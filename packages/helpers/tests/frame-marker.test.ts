@@ -406,12 +406,29 @@ describe('frame-marker helper', () => {
       expect(attributeMissing(seq, 20, 100, [concealed(108)], cap).lost).toEqual([])
     })
 
-    it('stand-in cap: the onset allowance applies to the first gap only', () => {
+    it('stand-in cap: one post-mixer onset frame before marker 0 is allowed', () => {
+      const one: DetectedIndex[] = ['silence', 'ambiguous', ...all()]
+      const at = attributeMissing(one, 20, 100, [], cap)
+      expect(at.lost).toEqual([])
+      expect(at.onsetExcess).toBe(0)
+      expect(at.standInsUsed).toBe(0)
+    })
+
+    it('stand-in cap: two unknown frames before marker 0 are one too many', () => {
+      const two: DetectedIndex[] = ['silence', 'ambiguous', 'ambiguous', ...all()]
+      const at = attributeMissing(two, 20, 100, [], cap)
+      expect(at.lost).toEqual([])
+      expect(at.onsetExcess).toBe(1)
+    })
+
+    it('stand-in cap: the onset frame stands in for no missing onset marker', () => {
+      // The c5e/c5f shape: marker 0 never heard, one ambiguous frame before marker 1.
       const lead: DetectedIndex[] = ['silence', 'ambiguous', ...all().slice(1)]
-      expect(attributeMissing(lead, 20, 100, [], cap).lost).toEqual([])
-      expect(attributeMissing(withUnknown([7], ['ambiguous']), 20, 100, [], cap).lost).toEqual([
-        { indices: [7], standIns: 0 },
-      ])
+      const at = attributeMissing(lead, 20, 100, [], cap)
+      expect(at.lost).toEqual([{ indices: [0], standIns: 0 }])
+      expect(at.onsetExcess).toBe(0)
+      // Without the cap nothing changes: the analyser's tolerance accepts it.
+      expect(attributeMissing(lead, 20, 100, []).lost).toEqual([])
     })
 
     it('stand-in cap: a merge pair lends one smear stand-in within 2 seqs, in any gap', () => {

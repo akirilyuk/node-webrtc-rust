@@ -19,6 +19,7 @@ use tokio_tungstenite::tungstenite::Message;
 const BOUND: Duration = Duration::from_secs(10);
 const KEY: &str = "test-secret-key";
 /// Per turn: the first half is sent final, the second half non-final, then final at `finalize`.
+const STUCK_SEND_CHUNKS: usize = 32;
 const WORDS: [(&str, &str); 2] = [("Hel", "lo"), ("Wor", "ld")];
 
 #[derive(Default)]
@@ -371,6 +372,108 @@ async fn stop_returns_and_leaves_the_stream_dead_even_when_the_server_never_answ
         .expect("stop hung")
         .unwrap();
     assert!(!provider.stream_alive());
+}
+
+#[tokio::test]
+async fn stop_aborts_a_task_stuck_in_a_send_and_leaves_the_stream_dead() {
+    // The server never reads, so the socket buffers fill and the task blocks in `send_bounded`.
+    let mock = start(|ws, _seen| async move {
+        let _ws = ws;
+        std::future::pending::<()>().await;
+    })
+    .await;
+    let mut provider = stt(&mock.endpoint, None);
+    provider.start().await.unwrap();
+    for _ in 0..STUCK_SEND_CHUNKS {
+        provider
+            .push_audio(Bytes::from(vec![1u8; 2_097_144]))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let started = Instant::now();
+    tokio::time::timeout(BOUND, provider.stop())
+        .await
+        .expect("stop hung")
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_secs(3),
+        "stop did not hit the abort branch: {:?}",
+        started.elapsed()
+    );
+    assert!(!provider.stream_alive());
+}
+
+#[tokio::test]
+async fn finalize_without_fin_is_closed_after_five_seconds() {
+    let mock = start(|mut ws, seen| async move {
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(text) = msg {
+                seen.lock().unwrap().texts.push(text.to_string());
+            }
+        }
+    })
+    .await;
+    let mut provider = stt(&mock.endpoint, None);
+    provider.start().await.unwrap();
+    provider
+        .push_audio(Bytes::from_static(&[1u8; 640]))
+        .await
+        .unwrap();
+    provider.request_finalize().await.unwrap();
+    wait_text(&mock, |t| t == r#"{"type":"finalize"}"#).await;
+    assert_eq!(provider.poll_output().await.unwrap(), None);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(5001)).await;
+    assert_eq!(
+        provider.poll_output().await.unwrap(),
+        Some(SttOutput::FinalizeDone)
+    );
+    provider.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn socket_close_mid_finalize_reports_closed_and_answers_marker() {
+    let mock = start(|mut ws, _seen| async move {
+        while let Some(Ok(msg)) = ws.next().await {
+            if matches!(&msg, Message::Text(t) if t.contains("finalize")) {
+                ws.send(tokens(&[("Hel", true)])).await.unwrap();
+                break;
+            }
+        }
+        let _ = ws.close(None).await;
+    })
+    .await;
+    let mut provider = stt(&mock.endpoint, None);
+    provider.start().await.unwrap();
+    provider
+        .push_audio(Bytes::from_static(&[1u8; 640]))
+        .await
+        .unwrap();
+    provider.request_finalize().await.unwrap();
+    let err = tokio::time::timeout(BOUND, async {
+        loop {
+            match provider.poll_output().await {
+                Err(err) => return err,
+                Ok(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+            }
+        }
+    })
+    .await
+    .expect("the close was never reported");
+    match err {
+        SpeechError::Vendor { message, .. } => {
+            assert!(message.contains("soniox stt websocket closed"), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(next_output(provider.as_mut()).await, final_("Hel"));
+    assert_eq!(
+        next_output(provider.as_mut()).await,
+        SttOutput::FinalizeDone
+    );
+    assert!(!provider.stream_alive());
+    assert!(provider.request_finalize().await.is_err());
 }
 
 #[test]

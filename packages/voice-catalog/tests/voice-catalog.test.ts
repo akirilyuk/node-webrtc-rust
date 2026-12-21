@@ -15,7 +15,14 @@ import {
   customerTtsProviderIds,
   defaultSttTransport,
   defaultTtsTransport,
+  defaultS2sDelegateModel,
+  defaultS2sModel,
+  defaultS2sVoice,
   getVendor,
+  s2sModels,
+  s2sVendorIds,
+  s2sVoiceIds,
+  s2sVoicesForModel,
   googleTtsVoices,
   sttModelAllowlist,
   sttTransports,
@@ -47,6 +54,8 @@ const EXPECTED_VENDOR_IDS = [
   'azure',
   'aws',
   'local-sherpa',
+  'gemini',
+  'meta',
   'mock',
 ] as const
 
@@ -60,6 +69,60 @@ describe('voice catalog vendors', () => {
     expect(customerTtsProviderIds()).not.toContain('mock')
     expect(customerSttProviderIds().length).toBeGreaterThan(0)
     expect(customerTtsProviderIds().length).toBeGreaterThan(0)
+  })
+})
+
+describe('speech-to-speech catalog entries', () => {
+  test('lists the five s2s vendors', () => {
+    expect(s2sVendorIds().sort()).toEqual(['fishaudio', 'gemini', 'meta', 'openai', 'soniox'])
+  })
+
+  test('s2s-only vendors are absent from the STT/TTS provider lists', () => {
+    for (const id of ['gemini', 'meta']) {
+      expect(customerSttProviderIds()).not.toContain(id)
+      expect(customerTtsProviderIds()).not.toContain(id)
+      expect(sttModelAllowlist(id)).toEqual([])
+      expect(ttsModelAllowlist(id)).toEqual([])
+    }
+  })
+
+  test('openai models, defaults and voices', () => {
+    expect(s2sModels('openai')).toEqual([
+      'gpt-live-1.2',
+      'gpt-live-1.1',
+      'gpt-realtime-2.1',
+      'gpt-realtime-2.1-mini',
+    ])
+    expect(defaultS2sModel('openai')).toBe('gpt-live-1.2')
+    expect(defaultS2sVoice('openai')).toBe('marin')
+    expect(defaultS2sDelegateModel('openai')).toBe('gpt-6.3-astra')
+    expect(s2sVoiceIds('openai')).toBe('listed')
+    expect(s2sVoicesForModel('openai', 'gpt-live-1.2')).toHaveLength(48)
+    expect(s2sVoicesForModel('openai', 'gpt-live-1.1')).toHaveLength(48)
+    expect(s2sVoicesForModel('openai', 'gpt-realtime-2.1')).toHaveLength(10)
+    expect(s2sVoicesForModel('openai', 'gpt-realtime-2.1-mini')).toContain('cedar')
+    expect(s2sVoicesForModel('openai', 'unknown')).toEqual([])
+  })
+
+  test('other vendors', () => {
+    expect(s2sModels('fishaudio')).toEqual(['realtime-1-mini'])
+    expect(defaultS2sVoice('fishaudio')).toBe('2321552f1b0d4120b89e59a108bfa9d7')
+    expect(s2sModels('gemini')).toEqual(['gemini-live-1', 'gemini-live-duplex-1'])
+    expect(defaultS2sModel('gemini')).toBe('gemini-live-1')
+    expect(defaultS2sVoice('gemini')).toBeUndefined()
+    expect(s2sModels('meta')).toEqual(['muse-realtime-voice-1.0'])
+    expect(defaultS2sVoice('meta')).toBe('jade')
+    expect(defaultS2sDelegateModel('meta')).toBe('muse-ember-1.1')
+    expect(s2sModels('soniox')).toEqual(['omnio-v1'])
+    expect(defaultS2sVoice('soniox')).toBeUndefined()
+    expect(s2sVoiceIds('soniox')).toBe('open')
+  })
+
+  test('a vendor without s2s returns empty values', () => {
+    expect(s2sModels('deepgram')).toEqual([])
+    expect(s2sModels('no-such-vendor')).toEqual([])
+    expect(defaultS2sModel('deepgram')).toBeUndefined()
+    expect(s2sVendorIds()).not.toContain('deepgram')
   })
 })
 

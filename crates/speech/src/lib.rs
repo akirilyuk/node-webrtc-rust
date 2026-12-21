@@ -60,6 +60,7 @@ pub mod otel;
 pub mod pcm;
 pub mod pipeline;
 pub mod registry;
+pub mod s2s;
 pub mod session_recorder;
 #[doc(hidden)]
 pub mod speaker_gate;
@@ -104,6 +105,10 @@ pub use pipeline::{
     TtsProvider, TtsSynthesis, VendorFactory, DEFAULT_STT_FINALIZE_WAIT_MS,
 };
 pub use registry::VendorRegistry;
+pub use s2s::{
+    PlaybackReport, S2sAudioFormat, S2sFactory, S2sOutput, S2sProvider, S2sSessionConfig, S2sTool,
+    S2sVendor,
+};
 pub use session_recorder::{
     encode_pcm16le_wav, is_nearly_silent_mono, mix_stereo_timeline, pcm_to_mono_s16,
     resolve_media_clock_offset_ms, serialize_speech_turns_by_wall_time, MediaClockState,

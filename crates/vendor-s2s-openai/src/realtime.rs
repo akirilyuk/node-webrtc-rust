@@ -81,12 +81,21 @@ enum Command {
     Close,
 }
 
+/// Assistant audio item received so far.
+#[derive(Clone)]
+struct AudioItem {
+    item_id: String,
+    content_index: i64,
+    /// Received audio duration (24 kHz s16 mono: bytes / 48).
+    received_ms: u64,
+}
+
 #[derive(Default)]
 struct Truncate {
-    /// Newest assistant audio item `(item_id, content_index)`.
-    last_item: Option<(String, i64)>,
-    /// Item that was playing when the server cancelled the response.
-    interrupted: Option<(String, i64)>,
+    /// Newest assistant audio item, until the agent reports it played (done).
+    last_item: Option<AudioItem>,
+    /// Item snapshot taken when the user started speaking over it.
+    interrupted: Option<AudioItem>,
 }
 
 struct Shared {
@@ -94,6 +103,11 @@ struct Shared {
     stop: Notify,
     fail: Mutex<Option<String>>,
     pending_calls: Mutex<HashSet<String>>,
+    /// A response is in progress (between its first event and `response.done`).
+    response_open: AtomicBool,
+    /// All tool results are in but the response is still open: send `response.create` at its
+    /// `response.done`.
+    create_due: AtomicBool,
     truncate: Mutex<Truncate>,
 }
 
@@ -234,7 +248,7 @@ fn redact(v: &Value) -> String {
 }
 
 struct ReaderState {
-    response_active: bool,
+    cmd_tx: mpsc::Sender<Command>,
     last_output_index: Option<u32>,
     ready: Option<oneshot::Sender<()>>,
     raw: bool,
@@ -267,26 +281,36 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
                 });
                 return out;
             };
-            st.response_active = true;
+            shared.response_open.store(true, Ordering::SeqCst);
             let idx = v
                 .get("output_index")
                 .and_then(Value::as_u64)
                 .map(|n| n as u32);
             st.last_output_index = idx;
             let content = v.get("content_index").and_then(Value::as_i64).unwrap_or(0);
-            shared
-                .truncate
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last_item = Some((str_of(v, "item_id").to_string(), content));
+            let item_id = str_of(v, "item_id");
+            let ms = pcm.len() as u64 / 48;
+            let mut t = shared.truncate.lock().unwrap_or_else(|e| e.into_inner());
+            match t.last_item.as_mut() {
+                Some(item) if item.item_id == item_id => item.received_ms += ms,
+                _ => {
+                    t.last_item = Some(AudioItem {
+                        item_id: item_id.to_string(),
+                        content_index: content,
+                        received_ms: ms,
+                    })
+                }
+            }
+            drop(t);
             out.push(S2sOutput::Audio {
                 pcm: Bytes::from(pcm),
                 sample_rate: 24000,
                 output_index: idx,
             });
         }
+        "response.created" => shared.response_open.store(true, Ordering::SeqCst),
         "response.output_audio_transcript.delta" => {
-            st.response_active = true;
+            shared.response_open.store(true, Ordering::SeqCst);
             out.push(S2sOutput::AgentTranscript {
                 text: str_of(v, "delta").to_string(),
                 is_final: false,
@@ -309,18 +333,23 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
             })
         }
         "input_audio_buffer.speech_started" => {
-            if st.response_active {
-                st.response_active = false;
-                if st.truncate_on_interrupt {
-                    let mut t = shared.truncate.lock().unwrap_or_else(|e| e.into_inner());
-                    t.interrupted = t.last_item.clone();
+            // Audio of the last item may still be playing after `response.done`, so this is not
+            // gated on an open response. Once interrupted, further speech_started is ignored
+            // until the agent's playback report arrives.
+            let mut t = shared.truncate.lock().unwrap_or_else(|e| e.into_inner());
+            if t.interrupted.is_none() {
+                if let Some(item) = t.last_item.clone() {
+                    if st.truncate_on_interrupt {
+                        t.interrupted = Some(item);
+                    }
+                    out.push(S2sOutput::Interrupted {
+                        output_index: st.last_output_index,
+                    });
                 }
-                out.push(S2sOutput::Interrupted {
-                    output_index: st.last_output_index,
-                });
             }
         }
         "response.function_call_arguments.done" => {
+            shared.response_open.store(true, Ordering::SeqCst);
             let call_id = str_of(v, "call_id").to_string();
             shared
                 .pending_calls
@@ -334,7 +363,7 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
             });
         }
         "response.done" => {
-            st.response_active = false;
+            shared.response_open.store(false, Ordering::SeqCst);
             let resp = v.get("response").unwrap_or(&Value::Null);
             let status = resp
                 .get("status")
@@ -346,6 +375,23 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
                 out.push(S2sOutput::Usage {
                     json: usage.to_string(),
                 });
+            }
+            let none_pending = shared
+                .pending_calls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty();
+            if none_pending && shared.create_due.swap(false, Ordering::SeqCst) {
+                let create = json!({"type": "response.create"}).to_string();
+                match st.cmd_tx.try_send(Command::Text(create)) {
+                    Ok(()) => s2s_debug("openai", "send", "response.create", ""),
+                    Err(mpsc::error::TrySendError::Full(_)) => out.push(S2sOutput::Error {
+                        code: None,
+                        message: "openai s2s send stalled".into(),
+                        fatal: false,
+                    }),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {}
+                }
             }
         }
         "error" => {
@@ -484,13 +530,15 @@ impl S2sProvider for RealtimeGaSession {
             stop: Notify::new(),
             fail: Mutex::new(None),
             pending_calls: Mutex::new(HashSet::new()),
+            response_open: AtomicBool::new(false),
+            create_due: AtomicBool::new(false),
             truncate: Mutex::new(Truncate::default()),
         });
         let (cmd_tx, cmd_rx) = mpsc::channel(CMD_QUEUE);
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let st = ReaderState {
-            response_active: false,
+            cmd_tx: cmd_tx.clone(),
             last_output_index: None,
             ready: Some(ready_tx),
             raw: cfg.raw_vendor_events,
@@ -576,29 +624,46 @@ impl S2sProvider for RealtimeGaSession {
             (p.remove(call_id), p.is_empty())
         };
         if removed && none_left && self.profile.send_response_create_after_tool {
-            self.send_json(&inner, json!({"type": "response.create"}))
-                .await?;
+            let shared = &inner.shared;
+            let mut send_now = !shared.response_open.load(Ordering::SeqCst);
+            if !send_now {
+                shared.create_due.store(true, Ordering::SeqCst);
+                // `response.done` may have landed between the check and the store.
+                send_now = !shared.response_open.load(Ordering::SeqCst)
+                    && shared.create_due.swap(false, Ordering::SeqCst);
+            }
+            if send_now {
+                self.send_json(&inner, json!({"type": "response.create"}))
+                    .await?;
+            }
         }
         Ok(())
     }
 
     async fn report_playback(&self, r: PlaybackReport) -> SpeechResult<()> {
-        if !r.done || !self.profile.truncate_on_interrupt {
+        if !r.done {
             return Ok(());
         }
         let inner = self.inner()?;
-        let item = inner
-            .shared
-            .truncate
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .interrupted
-            .take();
-        let Some((item_id, content_index)) = item else {
-            return Ok(());
+        let item = {
+            let mut t = inner
+                .shared
+                .truncate
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let interrupted = t.interrupted.take();
+            match &interrupted {
+                // Keep a newer item that arrived after the interruption.
+                Some(i) if t.last_item.as_ref().is_some_and(|l| l.item_id != i.item_id) => {}
+                _ => t.last_item = None,
+            }
+            interrupted
         };
-        let v = json!({"type": "conversation.item.truncate", "item_id": item_id,
-            "content_index": content_index, "audio_end_ms": r.played_ms});
+        let Some(item) = item else { return Ok(()) };
+        // The server errors when `audio_end_ms` exceeds the audio it sent.
+        let end = u64::from(r.played_ms).min(item.received_ms);
+        let v = json!({"type": "conversation.item.truncate", "item_id": item.item_id,
+            "content_index": item.content_index, "audio_end_ms": end});
         self.send_json(&inner, v).await
     }
 

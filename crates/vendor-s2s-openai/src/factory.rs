@@ -35,6 +35,17 @@ impl S2sFactory for OpenAiS2sFactory {
                 "unsupported openai s2s model: {model}"
             )));
         }
+        if let Some(v) = cfg.voice.as_deref().filter(|v| !v.is_empty()) {
+            if let Some(list) =
+                node_webrtc_rust_voice_catalog::s2s_voices_for_model("openai", &model)
+            {
+                if !list.contains(&v) {
+                    return Err(SpeechError::Config(format!(
+                        "unknown openai s2s voice {v} for model {model}"
+                    )));
+                }
+            }
+        }
         let key = match cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
             Some(k) => k.to_string(),
             None => std::env::var("OPENAI_API_KEY")

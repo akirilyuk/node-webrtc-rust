@@ -294,7 +294,7 @@ async fn speech_started_mid_response_interrupts_and_truncates_after_playback_rep
             send(&mut ws, json!({"type": "input_audio_buffer.speech_started",
                                  "item_id": "u0", "audio_start_ms": 5}))
                 .await;
-            send(&mut ws, audio("item_1", 0, &[9, 9])).await;
+            send(&mut ws, audio("item_1", 0, &vec![9u8; 400 * 48])).await;
             send(&mut ws, json!({"type": "input_audio_buffer.speech_started",
                                  "item_id": "u1", "audio_start_ms": 900}))
                 .await;
@@ -306,7 +306,7 @@ async fn speech_started_mid_response_interrupts_and_truncates_after_playback_rep
     })
     .await;
     let p = open(&cfg(&mock.endpoint)).await;
-    assert_eq!(next(&p).await, audio_out(&[9, 9], 0));
+    assert_eq!(next(&p).await, audio_out(&vec![9u8; 400 * 48], 0));
     assert_eq!(
         next(&p).await,
         S2sOutput::Interrupted {
@@ -518,4 +518,262 @@ fn factory_rejects_unknown_live_and_non_openai_models() {
     assert!(OpenAiS2sFactory.create(&c).is_ok());
     c.vendor = S2sVendor::Gemini;
     assert!(OpenAiS2sFactory.create(&c).is_err());
+}
+
+async fn no_frame(ws: &mut Ws, ms: u64) -> bool {
+    tokio::time::timeout(Duration::from_millis(ms), ws.next())
+        .await
+        .is_err()
+}
+
+#[test]
+fn factory_validates_voice_against_catalog() {
+    let mut c = S2sSessionConfig::new(S2sVendor::Openai);
+    c.api_key = Some(KEY.into());
+    c.model = Some(MODEL.into());
+    c.voice = Some("aabha".into());
+    assert!(matches!(
+        OpenAiS2sFactory.create(&c),
+        Err(SpeechError::Config(_))
+    ));
+    c.voice = Some("marin".into());
+    assert!(OpenAiS2sFactory.create(&c).is_ok());
+    c.voice = None;
+    assert!(OpenAiS2sFactory.create(&c).is_ok());
+}
+
+fn call(id: &str) -> Value {
+    json!({"type": "response.function_call_arguments.done", "item_id": format!("fc_{id}"),
+           "call_id": id, "name": "lookup", "arguments": "{}", "output_index": 0,
+           "response_id": "r1"})
+}
+
+fn output_frame(id: &str) -> Value {
+    json!({"type": "conversation.item.create", "item": {
+        "type": "function_call_output", "call_id": id, "output": "ok"}})
+}
+
+#[tokio::test]
+async fn tool_result_before_response_done_defers_response_create() {
+    let log: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let early: Arc<Mutex<Option<bool>>> = Arc::default();
+    let (l, e) = (log.clone(), early.clone());
+    let mock = start(move |mut ws| {
+        let (l, e) = (l.clone(), e.clone());
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, call("call_1")).await;
+            let f = recv(&mut ws).await;
+            l.lock().unwrap().push(f);
+            let r = no_frame(&mut ws, 200).await;
+            *e.lock().unwrap() = Some(r);
+            send(&mut ws, done("completed")).await;
+            let f = recv(&mut ws).await;
+            l.lock().unwrap().push(f);
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    p.submit_tool_result("call_1", "ok", false).await.unwrap();
+    let started = Instant::now();
+    while log.lock().unwrap().len() < 2 {
+        assert!(started.elapsed() < BOUND, "frames not seen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        *early.lock().unwrap(),
+        Some(true),
+        "response.create sent early"
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![output_frame("call_1"), json!({"type": "response.create"})]
+    );
+}
+
+#[tokio::test]
+async fn two_parallel_calls_send_one_response_create() {
+    let log: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let early: Arc<Mutex<Option<bool>>> = Arc::default();
+    let late: Arc<Mutex<Option<bool>>> = Arc::default();
+    let (l, e, la) = (log.clone(), early.clone(), late.clone());
+    let mock = start(move |mut ws| {
+        let (l, e, la) = (l.clone(), e.clone(), la.clone());
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, call("call_1")).await;
+            send(&mut ws, call("call_2")).await;
+            let f = recv(&mut ws).await;
+            l.lock().unwrap().push(f);
+            let f = recv(&mut ws).await;
+            l.lock().unwrap().push(f);
+            let r = no_frame(&mut ws, 200).await;
+            *e.lock().unwrap() = Some(r);
+            send(&mut ws, done("completed")).await;
+            let f = recv(&mut ws).await;
+            l.lock().unwrap().push(f);
+            let r = no_frame(&mut ws, 300).await;
+            *la.lock().unwrap() = Some(r);
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    for _ in 0..2 {
+        assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    }
+    p.submit_tool_result("call_1", "ok", false).await.unwrap();
+    p.submit_tool_result("call_2", "ok", false).await.unwrap();
+    let started = Instant::now();
+    while late.lock().unwrap().is_none() {
+        assert!(started.elapsed() < BOUND, "frames not seen");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(*early.lock().unwrap(), Some(true));
+    assert_eq!(*late.lock().unwrap(), Some(true), "second response.create");
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            output_frame("call_1"),
+            output_frame("call_2"),
+            json!({"type": "response.create"})
+        ]
+    );
+}
+
+/// Server sends `chunks` audio deltas of 200 ms for `item_1`, optionally `response.done`, then
+/// `speech_started`; stores the next client frame (if any within 500 ms).
+async fn barge_in_server(chunks: usize, with_done: bool, got: Arc<Mutex<Option<Value>>>) -> Mock {
+    start(move |mut ws| {
+        let got = got.clone();
+        async move {
+            handshake(&mut ws).await;
+            for _ in 0..chunks {
+                send(&mut ws, audio("item_1", 0, &vec![3u8; 200 * 48])).await;
+            }
+            if with_done {
+                send(&mut ws, done("completed")).await;
+            }
+            send(
+                &mut ws,
+                json!({"type": "input_audio_buffer.speech_started",
+                                 "item_id": "u1", "audio_start_ms": 900}),
+            )
+            .await;
+            if let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_millis(1500), ws.next()).await
+            {
+                *got.lock().unwrap() = Some(serde_json::from_str(t.as_str()).unwrap());
+            }
+        }
+    })
+    .await
+}
+
+async fn wait_some(got: &Arc<Mutex<Option<Value>>>) -> Value {
+    let started = Instant::now();
+    loop {
+        if let Some(v) = got.lock().unwrap().clone() {
+            return v;
+        }
+        assert!(started.elapsed() < BOUND, "truncate not seen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn truncate_frame(end: u64) -> Value {
+    json!({"type": "conversation.item.truncate", "item_id": "item_1",
+           "content_index": 0, "audio_end_ms": end})
+}
+
+#[tokio::test]
+async fn barge_in_after_response_done_interrupts_and_truncates() {
+    let got: Arc<Mutex<Option<Value>>> = Arc::default();
+    let mock = barge_in_server(2, true, got.clone()).await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert!(matches!(next(&p).await, S2sOutput::Audio { .. }));
+    assert!(matches!(next(&p).await, S2sOutput::Audio { .. }));
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::ResponseEnd {
+            status: "completed".into()
+        }
+    );
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Interrupted {
+            output_index: Some(0)
+        }
+    );
+    p.report_playback(PlaybackReport {
+        output_index: 0,
+        played_ms: 300,
+        done: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(wait_some(&got).await, truncate_frame(300));
+}
+
+#[tokio::test]
+async fn truncate_is_clamped_to_received_audio() {
+    let got: Arc<Mutex<Option<Value>>> = Arc::default();
+    let mock = barge_in_server(1, true, got.clone()).await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert!(matches!(next(&p).await, S2sOutput::Audio { .. }));
+    assert!(matches!(next(&p).await, S2sOutput::ResponseEnd { .. }));
+    assert!(matches!(next(&p).await, S2sOutput::Interrupted { .. }));
+    p.report_playback(PlaybackReport {
+        output_index: 0,
+        played_ms: 220,
+        done: true,
+    })
+    .await
+    .unwrap();
+    assert_eq!(wait_some(&got).await, truncate_frame(200));
+}
+
+#[tokio::test]
+async fn natural_end_report_sends_no_truncate() {
+    let got: Arc<Mutex<Option<Value>>> = Arc::default();
+    let g = got.clone();
+    let mock = start(move |mut ws| {
+        let g = g.clone();
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, audio("item_1", 0, &vec![3u8; 200 * 48])).await;
+            send(&mut ws, done("completed")).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            send(
+                &mut ws,
+                json!({"type": "input_audio_buffer.speech_started",
+                                 "item_id": "u1", "audio_start_ms": 900}),
+            )
+            .await;
+            if let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_millis(500), ws.next()).await
+            {
+                *g.lock().unwrap() = Some(serde_json::from_str(t.as_str()).unwrap());
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert!(matches!(next(&p).await, S2sOutput::Audio { .. }));
+    assert!(matches!(next(&p).await, S2sOutput::ResponseEnd { .. }));
+    p.report_playback(PlaybackReport {
+        output_index: 0,
+        played_ms: 200,
+        done: true,
+    })
+    .await
+    .unwrap();
+    // Playback already finished: a later speech_started interrupts nothing.
+    assert!(p
+        .next_output(Duration::from_millis(1200))
+        .await
+        .unwrap()
+        .is_none());
+    assert!(got.lock().unwrap().is_none());
 }

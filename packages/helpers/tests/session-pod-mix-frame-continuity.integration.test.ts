@@ -854,9 +854,19 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       try {
         for (let h = 1; h <= listenerHolds; h++) {
           const at = h * LISTENER_HOLD_EVERY_MS
+          // Resume only once this hold's pause took effect: the native pause sends its command
+          // from an async task, the resume synchronously, so a stall that fires both timers in
+          // one tick delivered Resume first and left the pump paused for good (c5f/batch3
+          // stall-4 and stall-5: the listener stopped at heardHi 119, written 60 and 48).
+          let paused: Promise<void> = Promise.resolve()
           holdTimers.push(
-            setTimeout(() => void mixer!.pauseAllMixPumps(), at),
-            setTimeout(() => mixer!.resumeAllMixPumps(), at + LISTENER_HOLD_MS),
+            setTimeout(() => {
+              paused = mixer!.pauseAllMixPumps()
+            }, at),
+            setTimeout(
+              () => void paused.then(() => mixer!.resumeAllMixPumps()),
+              at + LISTENER_HOLD_MS,
+            ),
           )
         }
         const sending = sendMarkedFrames(speaker.mic, pattern, stallHooks)

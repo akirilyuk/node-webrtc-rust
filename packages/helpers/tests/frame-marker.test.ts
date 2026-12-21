@@ -507,6 +507,16 @@ describe('frame-marker helper', () => {
       expect(attributeMissing(all([5, 6]), 20, 100, [range(105, 107)]).heardInSkipped).toEqual([7])
     })
 
+    it('a skip landing on a concealment of its last seq: the faded copy heard is not a wrong log', () => {
+      // Skip 105..107, then a concealment after 107 plays 107 faded (detected as 7).
+      const log = [range(105, 107), concealed(107)]
+      expect(attributeMissing(all([5, 6]), 20, 100, log).heardInSkipped).toEqual([])
+      // Without that concealment, hearing 7 still contradicts the log.
+      expect(
+        attributeMissing(all([5, 6]), 20, 100, [range(105, 107), concealed(104)]).heardInSkipped,
+      ).toEqual([7])
+    })
+
     it('a pair covers the missing side when the other side was heard, either side', () => {
       expect(attributeMissing(all([8]), 20, 100, [pair('merged', 107, 108)]).lost).toEqual([])
       expect(attributeMissing(all([7]), 20, 100, [pair('compressed', 107, 108)]).lost).toEqual([])

@@ -511,7 +511,12 @@ export function attributeMissing(
     }
     if (j.needed > usable) lost.push({ indices: j.rest, standIns: usable })
   }
-  const heardInSkipped = [...heardSet].filter((i) => skipped.has(i)).sort((x, y) => x - y)
+  // A concealment after seq `a` replays frame `a` faded: a skip landing on a concealment tick
+  // names `a` as skipped while its faded copy is heard (exact at the tee, c5f/batch3 clean9).
+  const concealedCopies = new Set(log.filter((e) => e.kind === 'concealed').map((e) => e.a - base))
+  const heardInSkipped = [...heardSet]
+    .filter((i) => skipped.has(i) && !concealedCopies.has(i))
+    .sort((x, y) => x - y)
   const g0 = gaps[0]
   // Frames of the first gap a logged event explains even when they stand in for nothing: a
   // concealment played there, a skip landing touching it, a merge (cross-fade) with a seq in it.

@@ -33,6 +33,7 @@ node-webrtc-rust-vendor-mistral = { path = "../../crates/vendor-mistral", featur
 node-webrtc-rust-vendor-inworld = { path = "../../crates/vendor-inworld", features = ["live"] }
 node-webrtc-rust-vendor-s2s-openai = { path = "../../crates/vendor-s2s-openai" }
 node-webrtc-rust-vendor-s2s-fishaudio = { path = "../../crates/vendor-s2s-fishaudio" }
+node-webrtc-rust-vendor-s2s-gemini = { path = "../../crates/vendor-s2s-gemini" }
 node-webrtc-rust-vendor-soniox = { path = "../../crates/vendor-soniox", features = ["live"] }
 node-webrtc-rust-vendor-speechify = { path = "../../crates/vendor-speechify", features = ["live"] }
 node-webrtc-rust-vendor-gradium = { path = "../../crates/vendor-gradium", features = ["live"] }

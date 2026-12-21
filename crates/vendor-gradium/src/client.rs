@@ -117,6 +117,10 @@ impl GradiumClient {
         let _ = tokio::time::timeout(CANCEL_POLL, ws.send(Message::Close(None))).await;
         let stereo = result?;
         if stereo.is_empty() {
+            // Cancelled before any audio (barge-in): not a failed reply.
+            if sink.is_some_and(TtsProgressiveSink::is_cancelled) {
+                return Ok(Vec::new());
+            }
             return Err(vendor_err("gradium returned no audio"));
         }
         Ok(vec![chunk(stereo)])

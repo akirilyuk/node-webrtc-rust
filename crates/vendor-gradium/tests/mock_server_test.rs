@@ -459,3 +459,45 @@ async fn server_that_never_sends_ready_errors_within_the_bound() {
         .to_string();
     assert!(err.contains("ready timed out after 10000 ms"), "{err}");
 }
+
+/// A barge-in while waiting for `ready` (no audio yet) is an empty Ok, not a failed reply, and
+/// the socket is closed.
+#[tokio::test]
+async fn cancel_before_ready_is_ok_and_empty() {
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let closed_tx = Arc::new(Mutex::new(Some(closed_tx)));
+    let mock = start(move |mut ws, seen, index| {
+        let closed_tx = closed_tx.clone();
+        async move {
+            read_text(&mut ws, &seen, index).await;
+            // Never sends ready; waits for the client to close the socket.
+            while let Some(Ok(msg)) = ws.next().await {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+            }
+            if let Some(tx) = closed_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+        }
+    })
+    .await;
+    let provider = tts(&mock.endpoint, Some("voice-1"), None).unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sink = TtsProgressiveSink::new(tx, cancel.clone());
+    let task =
+        tokio::spawn(async move { provider.synthesize_progressive("Hello", Some(sink)).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let chunks = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("cancel returns promptly")
+        .unwrap()
+        .expect("cancel before audio is not an error");
+    assert_eq!(total_ms(&chunks), 0);
+    tokio::time::timeout(Duration::from_secs(2), closed_rx)
+        .await
+        .expect("mock saw the close")
+        .unwrap();
+}

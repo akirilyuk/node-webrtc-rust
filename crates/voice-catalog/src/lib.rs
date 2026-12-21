@@ -381,6 +381,22 @@ mod tests {
     }
 
     #[test]
+    fn elevenlabs_lists_v4_tts_and_scribe_v3_live() {
+        let stt = stt_models("elevenlabs").unwrap();
+        assert!(stt.contains(&"scribe_v3_live"));
+        assert!(stt.contains(&"scribe_v2_realtime"));
+        let tts = tts_models("elevenlabs").unwrap();
+        for id in ["eleven_v4", "eleven_v4_turbo"] {
+            assert!(tts.contains(&id), "missing {id}");
+        }
+        assert_eq!(default_stt_model("elevenlabs"), Some("scribe_v2_realtime"));
+        assert_eq!(
+            default_tts_model("elevenlabs"),
+            Some("eleven_multilingual_v2")
+        );
+    }
+
+    #[test]
     fn mistral_catalog_entry() {
         assert_eq!(default_tts_model("mistral"), Some("voxtral-mini-tts-3-0"));
         assert_eq!(default_tts_voice("mistral"), Some("voice_478"));

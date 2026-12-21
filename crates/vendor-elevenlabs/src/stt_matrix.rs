@@ -202,6 +202,13 @@ mod tests {
     }
 
     #[test]
+    fn scribe_v3_live_is_allowed_and_named_in_the_url() {
+        assert!(validate_stt_model("scribe_v3_live").is_ok());
+        let url = realtime_websocket_url("scribe_v3_live", None).unwrap();
+        assert!(url.contains("model_id=scribe_v3_live"), "{url}");
+    }
+
+    #[test]
     fn server_messages_are_classified() {
         assert_eq!(
             parse_server_message(r#"{"message_type":"partial_transcript","text":" hel "}"#),

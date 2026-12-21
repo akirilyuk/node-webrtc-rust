@@ -271,7 +271,10 @@ describe('crate-aligned allowlist snapshots', () => {
   })
 
   test('elevenlabs STT model', () => {
-    expect(sttModelAllowlist('elevenlabs')).toEqual(['scribe_v2_realtime'])
+    expect(sttModelAllowlist('elevenlabs')).toEqual(['scribe_v2_realtime', 'scribe_v3_live'])
+    expect(ttsModelAllowlist('elevenlabs')).toEqual(
+      expect.arrayContaining(['eleven_v4', 'eleven_v4_turbo']),
+    )
   })
 
   test('every vendor has home URL', () => {

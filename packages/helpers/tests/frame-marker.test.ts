@@ -525,6 +525,11 @@ describe('frame-marker helper', () => {
       ).toEqual([7])
     })
 
+    it('a concealed seq inside (not at the end of) a skip range is still a wrong log', () => {
+      const log = [range(105, 107), concealed(106)]
+      expect(attributeMissing(all([5, 7]), 20, 100, log).heardInSkipped).toEqual([6])
+    })
+
     it('a pair covers the missing side when the other side was heard, either side', () => {
       expect(attributeMissing(all([8]), 20, 100, [pair('merged', 107, 108)]).lost).toEqual([])
       expect(attributeMissing(all([7]), 20, 100, [pair('compressed', 107, 108)]).lost).toEqual([])

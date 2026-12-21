@@ -520,9 +520,14 @@ export function attributeMissing(
   }
   // A concealment after seq `a` replays frame `a` faded: a skip landing on a concealment tick
   // names `a` as skipped while its faded copy is heard (exact at the tee, c5f/batch3 clean9).
-  const concealedCopies = new Set(log.filter((e) => e.kind === 'concealed').map((e) => e.a - base))
+  // Only a skip range that ends at `a` with a concealment after `a` lands this way.
+  const landedCopies = new Set(
+    log
+      .filter((e) => e.kind === 'range' && log.some((c) => c.kind === 'concealed' && c.a === e.b))
+      .map((e) => e.b - base),
+  )
   const heardInSkipped = [...heardSet]
-    .filter((i) => skipped.has(i) && !concealedCopies.has(i))
+    .filter((i) => skipped.has(i) && !landedCopies.has(i))
     .sort((x, y) => x - y)
   const g0 = gaps[0]
   // Frames of the first gap a logged event explains even when they stand in for nothing: a

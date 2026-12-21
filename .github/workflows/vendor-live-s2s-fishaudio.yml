@@ -22,6 +22,8 @@ on:
   pull_request:
     paths:
       - 'crates/vendor-s2s-fishaudio/**'
+      - 'crates/vendor-s2s-openai/src/**'
+      - 'crates/vendor-s2s-openai/Cargo.toml'
       - 'crates/speech/src/s2s.rs'
       - 'crates/speech/src/realtime_agent.rs'
       - 'crates/vendor-live-support/src/**'

@@ -481,6 +481,56 @@ async fn two_delegations_one_response_create_after_all_calls() {
     );
 }
 
+#[tokio::test]
+async fn stale_create_due_does_not_send_a_second_response_create() {
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let g = got.clone();
+    let mock = start(move |mut ws| {
+        let g = g.clone();
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, nested("d1", "response.created")).await;
+            send(&mut ws, call_event("d1", "c1")).await;
+            // c1 is answered while d1 is open: create_due is set.
+            let first = recv(&mut ws).await;
+            g.lock().unwrap().push(first);
+            send(&mut ws, nested("d2", "response.created")).await;
+            send(&mut ws, call_event("d2", "c2")).await;
+            // d1 completes while c2 is pending: nothing is sent.
+            send(&mut ws, nested("d1", "response.completed")).await;
+            send(&mut ws, nested("d2", "response.completed")).await;
+            let mut d3_sent = false;
+            while let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_millis(1500), ws.next()).await
+            {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                let is_create = v["type"] == "response.create";
+                g.lock().unwrap().push(v);
+                if is_create && !d3_sent {
+                    d3_sent = true;
+                    send(&mut ws, nested("d3", "response.created")).await;
+                    send(&mut ws, nested("d3", "response.completed")).await;
+                }
+            }
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    p.submit_tool_result("c1", "a", false).await.unwrap();
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    p.submit_tool_result("c2", "b", false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let creates = got
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|v| v["type"] == "response.create")
+        .count();
+    assert_eq!(creates, 1, "frames: {:?}", got.lock().unwrap());
+}
+
 async fn no_frame(ws: &mut Ws, ms: u64) -> bool {
     tokio::time::timeout(Duration::from_millis(ms), ws.next())
         .await

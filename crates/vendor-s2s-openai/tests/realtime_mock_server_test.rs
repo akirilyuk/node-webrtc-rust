@@ -922,3 +922,83 @@ async fn natural_done_keeps_item_still_playing() {
         ]
     );
 }
+
+#[tokio::test]
+async fn parallel_calls_split_by_response_done_send_one_response_create() {
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let g = got.clone();
+    let mock = start(move |mut ws| {
+        let g = g.clone();
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, call("call_a")).await;
+            // A is answered while the response is open.
+            let first = recv(&mut ws).await;
+            g.lock().unwrap().push(first);
+            send(&mut ws, call("call_b")).await;
+            send(&mut ws, done("completed")).await;
+            while let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_millis(1500), ws.next()).await
+            {
+                let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                let is_create = v["type"] == "response.create";
+                g.lock().unwrap().push(v);
+                if is_create {
+                    send(&mut ws, audio("item_x", 0, &[1, 2, 3, 4])).await;
+                    send(&mut ws, done("completed")).await;
+                }
+            }
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    p.submit_tool_result("call_a", "a", false).await.unwrap();
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    assert!(matches!(next(&p).await, S2sOutput::ResponseEnd { .. }));
+    p.submit_tool_result("call_b", "b", false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(2200)).await;
+    let creates = got
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|v| v["type"] == "response.create")
+        .count();
+    assert_eq!(creates, 1, "frames: {:?}", got.lock().unwrap());
+}
+
+#[tokio::test]
+async fn natural_done_within_tolerance_pops_the_item() {
+    let mock = start(move |mut ws| async move {
+        handshake(&mut ws).await;
+        send(&mut ws, audio("item_1", 0, &vec![3u8; 400 * 48])).await;
+        send(&mut ws, done("completed")).await;
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        send(
+            &mut ws,
+            json!({"type": "input_audio_buffer.speech_started",
+                   "item_id": "u1", "audio_start_ms": 900}),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert!(matches!(next(&p).await, S2sOutput::Audio { .. }));
+    assert!(matches!(next(&p).await, S2sOutput::ResponseEnd { .. }));
+    // 390 of 400 ms: a rounding shortfall still counts as fully played.
+    p.report_playback(PlaybackReport {
+        output_index: 0,
+        played_ms: 390,
+        done: true,
+    })
+    .await
+    .unwrap();
+    assert!(
+        p.next_output(Duration::from_millis(1200))
+            .await
+            .unwrap()
+            .is_none(),
+        "speech_started with nothing playing must not interrupt"
+    );
+}

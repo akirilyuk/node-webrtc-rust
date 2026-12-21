@@ -153,7 +153,8 @@ async fn handshake_url_bearer_and_session_update_bodies() {
     })
     .await;
 
-    let c = cfg(&mock.endpoint);
+    let mut c = cfg(&mock.endpoint);
+    c.user_transcripts = false;
     let p1 = open(&c).await;
     assert!(p1.needs_continuous_input());
     assert_eq!(p1.input_format().sample_rate, 24000);
@@ -167,8 +168,11 @@ async fn handshake_url_bearer_and_session_update_bodies() {
         parameters: json!({"type": "object", "properties": {"q": {"type": "string"}}}),
     }];
     let _p2 = open(&full).await;
+    let mut no_lang = cfg(&mock.endpoint);
+    no_lang.user_transcripts = true;
+    let _p3 = open(&no_lang).await;
     let started = Instant::now();
-    while updates.lock().unwrap().len() < 2 {
+    while updates.lock().unwrap().len() < 3 {
         assert!(started.elapsed() < BOUND, "updates not seen");
         tokio::time::sleep(Duration::from_millis(5)).await;
     }

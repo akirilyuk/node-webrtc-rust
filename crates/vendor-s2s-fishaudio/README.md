@@ -23,7 +23,7 @@ never turns the OpenAI run red).
 - Voice: 32 lowercase hex characters (`audio.output.voice`), omitted when unset (the server
   default applies).
 - `fish.language` is sent only when a language is set. With `userTranscripts` and a language,
-  `audio.input.transcription` is `{"language": <lang>}`; without a language it is omitted.
+  `audio.input.transcription` is `{"language": <lang>}`, or `{}` without a language.
 - Input is streamed continuously (silence included), 24 kHz PCM.
 - Barge-in: `input_audio_buffer.speech_started` gives one `Interrupted`; the server cancels, and
   `response.done` with status `cancelled` gives `ResponseEnd("cancelled")`. No client event is

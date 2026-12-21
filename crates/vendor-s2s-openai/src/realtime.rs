@@ -48,7 +48,7 @@ pub struct RealtimeGaProfile {
     /// Extra fields merged into the `session` object of `session.update`.
     pub extra_session: Map<String, Value>,
     /// `audio.input.transcription.model` (OpenAI `gpt-transcribe`). `None` sends only the
-    /// language (Fish), and nothing when no language is set.
+    /// language (Fish), as `{}` when no language is set.
     pub transcription_model: Option<&'static str>,
     /// The provider needs a continuous input stream (silence included).
     pub needs_continuous_input: bool,
@@ -122,14 +122,18 @@ fn truncate_target(items: &[AudioItem], played_ms: u64) -> Option<(AudioItem, u6
     None
 }
 
-/// Pops the front items that `played_ms` of cumulative playback fully covers.
+/// Rounding slack when deciding that an item was fully played.
+const PLAYED_TOLERANCE_MS: u64 = 20;
+
+/// Pops the front items that `played_ms` of cumulative playback fully covers (within
+/// `PLAYED_TOLERANCE_MS`, so a rounding shortfall does not leave a stale item behind).
 fn pop_played(items: &mut VecDeque<AudioItem>, played_ms: u64) {
     let mut left = played_ms;
     while let Some(front) = items.front() {
-        if front.received_ms > left {
+        if front.received_ms > left + PLAYED_TOLERANCE_MS {
             break;
         }
-        left -= front.received_ms;
+        left = left.saturating_sub(front.received_ms);
         items.pop_front();
     }
 }
@@ -234,10 +238,13 @@ fn session_update(profile: &RealtimeGaProfile, cfg: &S2sSessionConfig) -> Value 
                 }
                 input.insert("transcription".into(), Value::Object(t));
             }
+            // Fish: the object takes one optional field, `language`; `{}` turns transcripts on.
             None => {
-                if let Some(lang) = lang {
-                    input.insert("transcription".into(), json!({"language": lang}));
-                }
+                let t = match lang {
+                    Some(lang) => json!({"language": lang}),
+                    None => json!({}),
+                };
+                input.insert("transcription".into(), t);
             }
         }
     }
@@ -700,6 +707,8 @@ impl S2sProvider for RealtimeGaSession {
                     && shared.create_due.swap(false, Ordering::SeqCst);
             }
             if send_now {
+                // A stale due flag (set by an earlier, split answer) must not fire again.
+                shared.create_due.store(false, Ordering::SeqCst);
                 self.send_json(&inner, json!({"type": "response.create"}))
                     .await?;
             }

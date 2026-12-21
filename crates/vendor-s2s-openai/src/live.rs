@@ -588,6 +588,8 @@ impl S2sProvider for LiveSession {
                 c.create_due = true;
                 false
             } else {
+                // Clear a stale due flag: this response.create covers it.
+                c.create_due = false;
                 true
             }
         };

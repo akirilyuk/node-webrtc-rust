@@ -433,6 +433,54 @@ async fn response_create_waits_for_the_open_response_to_end() {
     assert_eq!(got.lock().unwrap()[1], json!({"type": "response.create"}));
 }
 
+#[tokio::test]
+async fn two_delegations_one_response_create_after_all_calls() {
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let g = got.clone();
+    let mock = start(move |mut ws| {
+        let g = g.clone();
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, nested("d1", "response.created")).await;
+            send(&mut ws, call_event("d1", "call_1")).await;
+            send(&mut ws, nested("d1", "response.completed")).await;
+            send(&mut ws, nested("d2", "response.created")).await;
+            send(&mut ws, call_event("d2", "call_2")).await;
+            send(&mut ws, nested("d2", "response.completed")).await;
+            while let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_millis(800), ws.next()).await
+            {
+                g.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(t.as_str()).unwrap());
+            }
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    p.submit_tool_result("call_1", "a", false).await.unwrap();
+    // call_2 is still pending in the other delegation: no response.create yet.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    p.submit_tool_result("call_2", "b", false).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let types: Vec<String> = got
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|v| v["type"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "response.item.create",
+            "response.item.create",
+            "response.create"
+        ]
+    );
+}
+
 async fn no_frame(ws: &mut Ws, ms: u64) -> bool {
     tokio::time::timeout(Duration::from_millis(ms), ws.next())
         .await

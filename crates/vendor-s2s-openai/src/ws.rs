@@ -30,6 +30,7 @@ pub(crate) async fn connect(
     url: &str,
     auth_header: &str,
     key: &str,
+    status_message: fn(u16) -> Option<&'static str>,
 ) -> SpeechResult<WsStream> {
     let mut request = url
         .into_client_request()
@@ -46,7 +47,10 @@ pub(crate) async fn connect(
         Err(_) => Err(vendor_error(vendor, "websocket connect timed out")),
         Ok(Err(WsError::Http(resp))) => Err(vendor_error(
             vendor,
-            format!("websocket upgrade rejected with status {}", resp.status()),
+            match status_message(resp.status().as_u16()) {
+                Some(m) => m.to_string(),
+                None => format!("websocket upgrade rejected with status {}", resp.status()),
+            },
         )),
         Ok(Err(e)) => Err(vendor_error(
             vendor,

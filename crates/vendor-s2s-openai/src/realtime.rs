@@ -47,6 +47,17 @@ pub struct RealtimeGaProfile {
     pub truncate_on_interrupt: bool,
     /// Extra fields merged into the `session` object of `session.update`.
     pub extra_session: Map<String, Value>,
+    /// `audio.input.transcription.model` (OpenAI `gpt-transcribe`). `None` sends only the
+    /// language (Fish), and nothing when no language is set.
+    pub transcription_model: Option<&'static str>,
+    /// The provider needs a continuous input stream (silence included).
+    pub needs_continuous_input: bool,
+    /// Maps an HTTP status at the websocket upgrade to a message.
+    pub status_message: fn(u16) -> Option<&'static str>,
+}
+
+fn no_status_message(_: u16) -> Option<&'static str> {
+    None
 }
 
 fn any_voice(_: &str) -> SpeechResult<()> {
@@ -66,6 +77,9 @@ pub fn openai_profile(model: &str, endpoint: Option<&str>) -> RealtimeGaProfile 
         send_response_create_after_tool: true,
         truncate_on_interrupt: true,
         extra_session: Map::new(),
+        transcription_model: Some("gpt-transcribe"),
+        needs_continuous_input: false,
+        status_message: no_status_message,
     }
 }
 
@@ -106,6 +120,18 @@ fn truncate_target(items: &[AudioItem], played_ms: u64) -> Option<(AudioItem, u6
         return Some((item.clone(), left.min(item.received_ms)));
     }
     None
+}
+
+/// Pops the front items that `played_ms` of cumulative playback fully covers.
+fn pop_played(items: &mut VecDeque<AudioItem>, played_ms: u64) {
+    let mut left = played_ms;
+    while let Some(front) = items.front() {
+        if front.received_ms > left {
+            break;
+        }
+        left -= front.received_ms;
+        items.pop_front();
+    }
 }
 
 struct Shared {
@@ -198,12 +224,22 @@ fn session_update(profile: &RealtimeGaProfile, cfg: &S2sSessionConfig) -> Value 
         json!({"type": "audio/pcm", "rate": profile.input_rate}),
     );
     if cfg.user_transcripts {
-        let mut t = Map::new();
-        t.insert("model".into(), json!("gpt-transcribe"));
-        if let Some(lang) = cfg.language.as_deref().filter(|l| !l.is_empty()) {
-            t.insert("languages".into(), json!([lang]));
+        let lang = cfg.language.as_deref().filter(|l| !l.is_empty());
+        match profile.transcription_model {
+            Some(model) => {
+                let mut t = Map::new();
+                t.insert("model".into(), json!(model));
+                if let Some(lang) = lang {
+                    t.insert("languages".into(), json!([lang]));
+                }
+                input.insert("transcription".into(), Value::Object(t));
+            }
+            None => {
+                if let Some(lang) = lang {
+                    input.insert("transcription".into(), json!({"language": lang}));
+                }
+            }
         }
-        input.insert("transcription".into(), Value::Object(t));
     }
     input.insert(
         "turn_detection".into(),
@@ -262,13 +298,37 @@ pub(crate) fn redact(v: &Value) -> String {
     v.to_string()
 }
 
+/// Sends a reader-originated command (never dropped on a full queue): a task waits up to
+/// `SEND_BOUND`, and a stalled queue ends the session with a fatal `send_stalled` error, since the
+/// backend would otherwise wait for the message forever.
+pub(crate) fn spawn_deferred_send(
+    vendor: &'static str,
+    cmd_tx: mpsc::Sender<Command>,
+    out_tx: mpsc::UnboundedSender<S2sOutput>,
+    text: String,
+) {
+    tokio::spawn(async move {
+        match cmd_tx.send_timeout(Command::Text(text), SEND_BOUND).await {
+            Ok(()) => {}
+            Err(mpsc::error::SendTimeoutError::Timeout(_)) => {
+                let _ = out_tx.send(S2sOutput::Error {
+                    code: Some("send_stalled".into()),
+                    message: format!("{vendor} s2s send stalled"),
+                    fatal: true,
+                });
+            }
+            Err(mpsc::error::SendTimeoutError::Closed(_)) => {}
+        }
+    });
+}
+
 struct ReaderState {
     vendor_name: &'static str,
     cmd_tx: mpsc::Sender<Command>,
+    out_tx: mpsc::UnboundedSender<S2sOutput>,
     last_output_index: Option<u32>,
     ready: Option<oneshot::Sender<()>>,
     raw: bool,
-    truncate_on_interrupt: bool,
 }
 
 fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
@@ -352,9 +412,9 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
             // until the agent's playback report arrives.
             let mut t = shared.truncate.lock().unwrap_or_else(|e| e.into_inner());
             if t.interrupted.is_none() && !t.items.is_empty() {
-                if st.truncate_on_interrupt {
-                    t.interrupted = Some(t.items.iter().map(|i| i.item_id.clone()).collect());
-                }
+                // Marked even when the vendor ignores truncate, so one item gives one
+                // Interrupted; only the truncate send is gated (in `report_playback`).
+                t.interrupted = Some(t.items.iter().map(|i| i.item_id.clone()).collect());
                 out.push(S2sOutput::Interrupted {
                     output_index: st.last_output_index,
                 });
@@ -395,15 +455,8 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
                 .is_empty();
             if none_pending && shared.create_due.swap(false, Ordering::SeqCst) {
                 let create = json!({"type": "response.create"}).to_string();
-                match st.cmd_tx.try_send(Command::Text(create)) {
-                    Ok(()) => s2s_debug(st.vendor_name, "send", "response.create", ""),
-                    Err(mpsc::error::TrySendError::Full(_)) => out.push(S2sOutput::Error {
-                        code: None,
-                        message: format!("{} s2s send stalled", st.vendor_name),
-                        fatal: false,
-                    }),
-                    Err(mpsc::error::TrySendError::Closed(_)) => {}
-                }
+                s2s_debug(st.vendor_name, "send", "response.create", "");
+                spawn_deferred_send(st.vendor_name, st.cmd_tx.clone(), st.out_tx.clone(), create);
             }
         }
         "error" => {
@@ -534,6 +587,7 @@ impl S2sProvider for RealtimeGaSession {
             &self.profile.url,
             self.profile.auth_header,
             &self.api_key,
+            self.profile.status_message,
         )
         .await?;
         let (sink, stream) = ws.split();
@@ -552,10 +606,10 @@ impl S2sProvider for RealtimeGaSession {
         let st = ReaderState {
             vendor_name: name,
             cmd_tx: cmd_tx.clone(),
+            out_tx: out_tx.clone(),
             last_output_index: None,
             ready: Some(ready_tx),
             raw: cfg.raw_vendor_events,
-            truncate_on_interrupt: self.profile.truncate_on_interrupt,
         };
         let reader = tokio::spawn(reader_task(name, stream, shared.clone(), out_tx, st));
         let writer = tokio::spawn(writer_task(name, sink, cmd_rx, shared.clone()));
@@ -594,7 +648,7 @@ impl S2sProvider for RealtimeGaSession {
     }
 
     fn needs_continuous_input(&self) -> bool {
-        false
+        self.profile.needs_continuous_input
     }
 
     async fn push_audio(&self, pcm: Bytes) -> SpeechResult<()> {
@@ -677,9 +731,10 @@ impl S2sProvider for RealtimeGaSession {
                     t.items.retain(|i| !ids.contains(&i.item_id));
                     truncate_target(&queued, u64::from(r.played_ms))
                 }
-                // Natural end (or a vendor that does not truncate): everything was played.
+                // Natural end: pop only the items that `played_ms` fully covers; an item still
+                // playing stays (a later barge-in truncates it).
                 None => {
-                    t.items.clear();
+                    pop_played(&mut t.items, u64::from(r.played_ms));
                     None
                 }
             }
@@ -687,6 +742,9 @@ impl S2sProvider for RealtimeGaSession {
         let Some((item, end)) = target else {
             return Ok(());
         };
+        if !self.profile.truncate_on_interrupt {
+            return Ok(());
+        }
         let v = json!({"type": "conversation.item.truncate", "item_id": item.item_id,
             "content_index": item.content_index, "audio_end_ms": end});
         self.send_json(&inner, v).await

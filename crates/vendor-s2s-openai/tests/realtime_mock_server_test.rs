@@ -852,3 +852,73 @@ async fn truncate_targets_playing_item_when_next_response_arrived() {
         ]
     );
 }
+
+#[tokio::test]
+async fn natural_done_keeps_item_still_playing() {
+    let got: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let g = got.clone();
+    let mock = start(move |mut ws| {
+        let g = g.clone();
+        async move {
+            handshake(&mut ws).await;
+            send(&mut ws, audio("item_1", 0, &vec![3u8; 400 * 48])).await;
+            send(&mut ws, done("completed")).await;
+            send(&mut ws, audio("item_2", 0, &vec![4u8; 400 * 48])).await;
+            send(&mut ws, done("completed")).await;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            send(
+                &mut ws,
+                json!({"type": "input_audio_buffer.speech_started",
+                       "item_id": "u1", "audio_start_ms": 900}),
+            )
+            .await;
+            while let Ok(Some(Ok(Message::Text(t)))) =
+                tokio::time::timeout(Duration::from_millis(1200), ws.next()).await
+            {
+                g.lock()
+                    .unwrap()
+                    .push(serde_json::from_str(t.as_str()).unwrap());
+            }
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint)).await;
+    for _ in 0..4 {
+        next(&p).await;
+    }
+    // Natural done after 400 ms played: item_1 is fully played, item_2 still plays.
+    p.report_playback(PlaybackReport {
+        output_index: 0,
+        played_ms: 400,
+        done: true,
+    })
+    .await
+    .unwrap();
+    loop {
+        if matches!(next(&p).await, S2sOutput::Interrupted { .. }) {
+            break;
+        }
+    }
+    p.report_playback(PlaybackReport {
+        output_index: 0,
+        played_ms: 100,
+        done: true,
+    })
+    .await
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let truncates: Vec<Value> = got
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|f| f["type"] == "conversation.item.truncate")
+        .cloned()
+        .collect();
+    assert_eq!(
+        truncates,
+        vec![
+            json!({"type": "conversation.item.truncate", "item_id": "item_2",
+                    "content_index": 0, "audio_end_ms": 100})
+        ]
+    );
+}

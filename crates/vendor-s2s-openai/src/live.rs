@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::realtime::{redact, Command, DEFAULT_ENDPOINT};
+use crate::realtime::{redact, spawn_deferred_send, Command, DEFAULT_ENDPOINT};
 use crate::ws::{closed_error, connect, vendor_error, ws_base, CLOSE_BOUND, SEND_BOUND, WS_BOUND};
 
 const NAME: &str = "openai";
@@ -55,15 +55,28 @@ struct Delegation {
     calls: HashSet<String>,
     /// Nested `response.created` seen and no terminal lifecycle event yet.
     response_open: bool,
-    /// All results are in but the response is still open: send `response.create` when it ends.
-    create_due: bool,
 }
 
 #[derive(Default)]
 struct Calls {
     by_delegation: HashMap<String, Delegation>,
-    /// call id -> delegation id.
+    /// call id -> delegation id. Its size is the number of pending calls across all delegations.
     owner: HashMap<String, String>,
+    /// All results are in but a response is still open: send one `response.create` when the
+    /// last open response ends.
+    create_due: bool,
+}
+
+impl Calls {
+    /// Drops delegations with no open call whose response has ended.
+    fn prune(&mut self) {
+        self.by_delegation
+            .retain(|_, d| d.response_open || !d.calls.is_empty());
+    }
+
+    fn any_response_open(&self) -> bool {
+        self.by_delegation.values().any(|d| d.response_open)
+    }
 }
 
 struct Shared {
@@ -181,6 +194,7 @@ fn session_start(model: &str, delegate_model: &str, cfg: &S2sSessionConfig) -> V
 
 struct ReaderState {
     cmd_tx: mpsc::Sender<Command>,
+    out_tx: mpsc::UnboundedSender<S2sOutput>,
     ready: Option<oneshot::Sender<Result<(), String>>>,
     raw: bool,
     user_transcripts: bool,
@@ -230,33 +244,24 @@ fn handle_response_event(
         "response.completed" | "response.failed" | "response.incomplete" => {
             let due = {
                 let mut c = shared.calls.lock().unwrap_or_else(|e| e.into_inner());
-                match c.by_delegation.get_mut(delegation_id) {
-                    Some(d) => {
-                        d.response_open = false;
-                        d.calls.is_empty() && std::mem::take(&mut d.create_due)
-                    }
-                    None => false,
+                if let Some(d) = c.by_delegation.get_mut(delegation_id) {
+                    d.response_open = false;
                 }
+                c.prune();
+                c.owner.is_empty() && !c.any_response_open() && std::mem::take(&mut c.create_due)
             };
             if due {
-                send_response_create(st, out);
+                send_response_create(st);
             }
         }
         _ => {}
     }
 }
 
-fn send_response_create(st: &ReaderState, out: &mut Vec<S2sOutput>) {
+fn send_response_create(st: &ReaderState) {
     let create = json!({"type": "response.create"}).to_string();
-    match st.cmd_tx.try_send(Command::Text(create)) {
-        Ok(()) => s2s_debug(NAME, "send", "response.create", ""),
-        Err(mpsc::error::TrySendError::Full(_)) => out.push(S2sOutput::Error {
-            code: None,
-            message: format!("{NAME} s2s send stalled"),
-            fatal: false,
-        }),
-        Err(mpsc::error::TrySendError::Closed(_)) => {}
-    }
+    s2s_debug(NAME, "send", "response.create", "");
+    spawn_deferred_send(NAME, st.cmd_tx.clone(), st.out_tx.clone(), create);
 }
 
 /// Maps one server event to ordered outputs.
@@ -457,7 +462,7 @@ impl S2sProvider for LiveSession {
                 format!("{NAME} s2s session already open"),
             ));
         }
-        let ws = connect(NAME, &self.url, "authorization", &self.api_key).await?;
+        let ws = connect(NAME, &self.url, "authorization", &self.api_key, |_| None).await?;
         let (sink, stream) = ws.split();
         let shared = Arc::new(Shared {
             alive: AtomicBool::new(true),
@@ -471,6 +476,7 @@ impl S2sProvider for LiveSession {
         let (ready_tx, ready_rx) = oneshot::channel();
         let st = ReaderState {
             cmd_tx: cmd_tx.clone(),
+            out_tx: out_tx.clone(),
             ready: Some(ready_tx),
             raw: cfg.raw_vendor_events,
             user_transcripts: cfg.user_transcripts,
@@ -571,12 +577,15 @@ impl S2sProvider for LiveSession {
             let Some(delegation_id) = c.owner.remove(call_id) else {
                 return Ok(());
             };
-            let d = c.by_delegation.entry(delegation_id).or_default();
-            d.calls.remove(call_id);
-            if !d.calls.is_empty() {
+            if let Some(d) = c.by_delegation.get_mut(&delegation_id) {
+                d.calls.remove(call_id);
+            }
+            c.prune();
+            // One `response.create` after every pending call (all delegations) has a result.
+            if !c.owner.is_empty() {
                 false
-            } else if d.response_open {
-                d.create_due = true;
+            } else if c.any_response_open() {
+                c.create_due = true;
                 false
             } else {
                 true

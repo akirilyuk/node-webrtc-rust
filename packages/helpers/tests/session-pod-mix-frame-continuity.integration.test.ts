@@ -663,6 +663,35 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
             host!.resolveParticipantId(ids.listener),
             host!.resolveParticipantId(ids.speaker),
           ) ?? null
+      // Diagnosis aid (MIX_FC_DUMP only): the native pump's write tee on the listener's PC
+      // outbound sees each mixed frame before the Opus encoder, so `TEE` vs `SEQ` tells a mixer
+      // loss from a loss after the mixer (encoder, transport, receive).
+      const teeDetected: DetectedIndex[] = []
+      const teeT0 = performance.now()
+      const teeTimes: number[] = []
+      const listenerOutbound = process.env.MIX_FC_DUMP
+        ? (
+            mixer as unknown as {
+              peers?: Map<string, { pcOutbound?: LocalAudioTrack }>
+            }
+          ).peers?.get(host!.resolveParticipantId(ids.listener))?.pcOutbound
+        : undefined
+      listenerOutbound?.setWriteSampleTee((data: Buffer) => {
+        teeTimes.push(Math.round(performance.now() - teeT0))
+        for (let off = 0; off + FRAME_BYTES <= data.length; off += FRAME_BYTES) {
+          teeDetected.push(detectIndex(data.subarray(off, off + FRAME_BYTES)))
+        }
+      })
+      const pumpWritten = () =>
+        (
+          mixer as unknown as {
+            graph?: { nativePumpStats?(id: string): { framesWritten: number } | null }
+          }
+        ).graph?.nativePumpStats?.(host!.resolveParticipantId(ids.listener))?.framesWritten ?? -1
+      const teeWritten0 = listenerOutbound ? pumpWritten() : -1
+      if (process.env.MIX_FC_DUMP && !listenerOutbound) {
+        console.log(`TEE ${caseKey} unavailable (no native pump outbound for the listener)`)
+      }
       const recorder = startListenerRecorder(listener.agentAudio)
       const base = speakerStats()
       expect(base, `${caseKey}: speaker stats before the burst`).toBeTruthy()
@@ -692,6 +721,14 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
         holdTimers.forEach(clearTimeout)
         if (listenerHolds > 0) mixer!.resumeAllMixPumps()
         await recorder.stop()
+        const teeWritten1 = listenerOutbound ? pumpWritten() : -1
+        const teeSeenAtStop = teeDetected.length
+        listenerOutbound?.setWriteSampleTee(null)
+        if (listenerOutbound) {
+          console.log(
+            `TEEMETA ${caseKey} ${JSON.stringify({ written: teeWritten1 - teeWritten0, seen: teeSeenAtStop })}`,
+          )
+        }
         if (process.env.MIX_FC_DUMP) {
           const counts = new Map<string, number>()
           for (const d of recorder.detected) counts.set(String(d), (counts.get(String(d)) ?? 0) + 1)
@@ -711,6 +748,10 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       // Machine-readable lines for aggregating repeated runs (and the evidence injector).
       if (process.env.MIX_FC_DUMP) {
         console.log(`SEQ ${caseKey} ${JSON.stringify(recorder.detected)}`)
+        if (listenerOutbound) {
+          console.log(`TEE ${caseKey} ${JSON.stringify(teeDetected)}`)
+          console.log(`TEETIMES ${caseKey} ${JSON.stringify(teeTimes)}`)
+        }
         console.log(
           `ACCT ${caseKey} ${JSON.stringify({ base: base!.pushed, merged: mergedFrames(totals) - mergedFrames(base), catchup: (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed, skipped: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped, sent: burst.sent, pushed: burst.pushed, concealed: totals?.concealed, listenerRepeated: totals?.listenerRepeated, concealedBurst: (totals?.concealed ?? 0) - base!.concealed, standInsUsed: burst.attribution.standInsUsed, standInGaps: burst.attribution.standInGaps, log: burst.log })}`,
         )

@@ -112,6 +112,9 @@ pub struct SttHold {
     /// STT actor generation (swap counter) when the hold began. Results of that generation
     /// are old-model results and are ignored while the hold is active.
     pub gen_at_begin: u64,
+    /// The seed is the audio of an utterance that had already closed (its vendor final was still
+    /// pending) when the hold began, not of an open one.
+    pub seeded_from_closed: bool,
     ever_had_audio: bool,
 }
 
@@ -126,6 +129,7 @@ impl SttHold {
             first_closed: false,
             finalize_seen: false,
             gen_at_begin: 0,
+            seeded_from_closed: false,
             ever_had_audio: false,
         };
         if let Some(seed) = seed {

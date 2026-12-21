@@ -12,7 +12,9 @@ use node_webrtc_rust_speech::config::{
     SttConfig, SttVendor, TtsConfig, TtsVendor, VadConfig, VoiceAgentConfig,
 };
 use node_webrtc_rust_speech::events::{SpeechEvent, SpeechEventKind};
-use node_webrtc_rust_speech::pipeline::{SttProvider, SttTranscript, TtsProvider, VendorFactory};
+use node_webrtc_rust_speech::pipeline::{
+    FinalizeMode, SttOutput, SttProvider, SttTranscript, TtsProvider, VendorFactory,
+};
 use node_webrtc_rust_speech::stt_hold::{
     BeginSttHoldOptions, ReleaseSttHoldOptions, ReplayConfig, SttHoldMode,
 };
@@ -228,6 +230,63 @@ impl SttProvider for LateStt {
     }
 }
 
+/// Deferred-finalize backend: after `request_finalize` the final (`"hola"`) and the finalize
+/// marker only arrive once the test sets `ctl.deliver_final` (one final per request); until then the closing utterance
+/// stays open on the vendor side (the vendor final is "still in flight").
+struct DeferredStt {
+    ctl: Arc<Ctl>,
+    /// `request_finalize` calls not answered yet.
+    pending: u32,
+    final_sent: bool,
+}
+
+#[async_trait]
+impl SttProvider for DeferredStt {
+    fn vendor_name(&self) -> &'static str {
+        "deferred"
+    }
+    async fn start(&mut self) -> node_webrtc_rust_speech::SpeechResult<()> {
+        Ok(())
+    }
+    async fn stop(&mut self) -> node_webrtc_rust_speech::SpeechResult<()> {
+        Ok(())
+    }
+    async fn push_audio(&mut self, _pcm: Bytes) -> node_webrtc_rust_speech::SpeechResult<()> {
+        Ok(())
+    }
+    async fn poll_transcript(
+        &mut self,
+    ) -> node_webrtc_rust_speech::SpeechResult<Option<SttTranscript>> {
+        Ok(None)
+    }
+    fn finalize_mode(&self) -> FinalizeMode {
+        FinalizeMode::Deferred
+    }
+    async fn request_finalize(&mut self) -> node_webrtc_rust_speech::SpeechResult<()> {
+        self.pending += 1;
+        Ok(())
+    }
+    async fn poll_output(&mut self) -> node_webrtc_rust_speech::SpeechResult<Option<SttOutput>> {
+        if self.pending == 0
+            || !self
+                .ctl
+                .deliver_final
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Ok(None);
+        }
+        if !self.final_sent {
+            self.final_sent = true;
+            return Ok(Some(SttOutput::Transcript(SttTranscript::Final(
+                "hola".into(),
+            ))));
+        }
+        self.final_sent = false;
+        self.pending -= 1;
+        Ok(Some(SttOutput::FinalizeDone))
+    }
+}
+
 #[derive(Default)]
 struct RecordingFactory {
     by_tag: Mutex<HashMap<String, Pcm>>,
@@ -262,6 +321,13 @@ impl VendorFactory for SharedFactory {
         if tag == "late" {
             return Ok(Box::new(LateStt {
                 ctl: Arc::clone(&self.0.ctl),
+            }));
+        }
+        if tag == "deferred" {
+            return Ok(Box::new(DeferredStt {
+                ctl: Arc::clone(&self.0.ctl),
+                pending: 0,
+                final_sent: false,
             }));
         }
         if tag == "nofinal" {
@@ -981,4 +1047,174 @@ async fn stale_replay_context_does_not_flag_later_utterance() {
     assert_eq!(all.len(), 1, "{events:?}");
     assert_eq!(all[0].text.as_deref(), Some("hola"));
     assert_eq!(all[0].replay, None, "{events:?}");
+}
+
+/// Old STT is the `deferred` backend (its final only arrives when the test sets
+/// `ctl.deliver_final`). One utterance is spoken and closed; the vendor final is still pending.
+/// Returns the agent, its event receiver and the closed utterance's id.
+async fn closed_utterance_awaiting_final(
+    factory: &Arc<RecordingFactory>,
+) -> (Arc<VoiceAgent>, Receiver<SpeechEvent>, String) {
+    // A long finalize timeout keeps the forced close from ending the utterance on its own.
+    let agent = start_agent_with(factory, ReplayConfig::default(), Some(60_000), true).await;
+    agent
+        .update_stt_config(stt_config("deferred", "en"))
+        .await
+        .unwrap();
+    let mut rx = agent.subscribe_events();
+    speech(&agent, LEVEL_A, 25).await;
+    // Like `close_utterance` without `idle`: the STT actor's barrier would wait for the
+    // outstanding finalize, which is exactly what stays pending here.
+    sleep(Duration::from_millis(50)).await;
+    for _ in 0..80 {
+        agent
+            .process_inbound_pcm(Bytes::from(vec![0_u8; 3840]), 20)
+            .await
+            .unwrap();
+    }
+    sleep(Duration::from_millis(400)).await;
+    let events = drain(&mut rx);
+    let utterance_id = events
+        .iter()
+        .find(|e| e.kind == SpeechEventKind::UserSpeakingStart)
+        .and_then(|e| e.utterance_id.clone())
+        .expect("speaking start");
+    assert!(
+        finals(&events).is_empty(),
+        "vendor final must still be pending: {events:?}"
+    );
+    (agent, rx, utterance_id)
+}
+
+#[tokio::test]
+async fn hold_after_close_before_final_replays_closed_utterance() {
+    let factory = Arc::new(RecordingFactory::default());
+    let (agent, mut rx, utterance_id) = closed_utterance_awaiting_final(&factory).await;
+
+    agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    let started = drain(&mut rx);
+    let hold_started = started
+        .iter()
+        .find(|e| e.kind == SpeechEventKind::SttHoldStarted)
+        .expect("stt_hold_started");
+    assert!(
+        hold_started.buffered_ms.unwrap_or(0) > 0,
+        "hold must take over the closing utterance's audio: {started:?}"
+    );
+    // The old model's final lands while held: it must be ignored.
+    factory
+        .ctl
+        .deliver_final
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    idle(&agent).await;
+
+    agent
+        .update_stt_config(stt_config("b", "es"))
+        .await
+        .unwrap();
+    agent
+        .release_stt_hold(ReleaseSttHoldOptions { replay: true })
+        .await
+        .unwrap();
+    idle(&agent).await;
+
+    let events = drain(&mut rx);
+    let all = finals(&events);
+    assert_eq!(all.len(), 1, "{events:?}");
+    assert_eq!(all[0].replay, Some(true), "{events:?}");
+    assert_eq!(
+        all[0].replaces_utterance_id.as_deref(),
+        Some(utterance_id.as_str())
+    );
+    assert_eq!(all[0].text.as_deref(), Some("final-b"), "{events:?}");
+    let fed = levels(&factory.pcm("b"));
+    let spoken = fed.iter().filter(|l| near(**l, LEVEL_A)).count();
+    assert!(spoken >= 20, "new STT receives the spoken frames: {fed:?}");
+    assert!(
+        fed.iter().all(|l| !near(*l, LEVEL_B) && !near(*l, LEVEL_C)),
+        "only the closed utterance's audio: {fed:?}"
+    );
+    agent.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn hold_after_closed_final_seeds_nothing() {
+    let factory = Arc::new(RecordingFactory::default());
+    let (agent, mut rx, _utterance_id) = closed_utterance_awaiting_final(&factory).await;
+    factory
+        .ctl
+        .deliver_final
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..5 {
+        agent
+            .process_inbound_pcm(Bytes::from(vec![0_u8; 3840]), 20)
+            .await
+            .unwrap();
+    }
+    sleep(Duration::from_millis(300)).await;
+    idle(&agent).await;
+    let before = drain(&mut rx);
+    assert_eq!(finals(&before).len(), 1, "{before:?}");
+
+    agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    agent
+        .update_stt_config(stt_config("b", "es"))
+        .await
+        .unwrap();
+    agent
+        .release_stt_hold(ReleaseSttHoldOptions { replay: true })
+        .await
+        .unwrap();
+    idle(&agent).await;
+    let events = drain(&mut rx);
+    let hold_started = events
+        .iter()
+        .find(|e| e.kind == SpeechEventKind::SttHoldStarted)
+        .expect("stt_hold_started");
+    assert_eq!(hold_started.buffered_ms, Some(0), "{events:?}");
+    assert!(finals(&events).is_empty(), "{events:?}");
+    agent.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_after_close_before_final_finalizes_on_old_stt() {
+    let factory = Arc::new(RecordingFactory::default());
+    let (agent, mut rx, utterance_id) = closed_utterance_awaiting_final(&factory).await;
+    agent
+        .begin_stt_hold(BeginSttHoldOptions::default())
+        .await
+        .unwrap();
+    drain(&mut rx);
+    // The old STT answers the original finalize while held (ignored), then answers the
+    // finalize of the re-fed audio after the cancel.
+    factory
+        .ctl
+        .deliver_final
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    sleep(Duration::from_millis(300)).await;
+    agent.cancel_stt_hold().await.unwrap();
+    idle(&agent).await;
+
+    let events = drain(&mut rx);
+    let all = finals(&events);
+    assert_eq!(all.len(), 1, "{events:?}");
+    assert_eq!(all[0].text.as_deref(), Some("hola"));
+    assert_eq!(
+        all[0].replaces_utterance_id.as_deref(),
+        Some(utterance_id.as_str()),
+        "{events:?}"
+    );
+    let ended = events
+        .iter()
+        .find(|e| e.kind == SpeechEventKind::SttHoldEnded)
+        .expect("stt_hold_ended");
+    assert_eq!(ended.hold_outcome.as_deref(), Some("cancelled"));
+    assert!(ended.buffered_ms.unwrap_or(0) > 0, "{events:?}");
+    agent.stop().await.unwrap();
 }

@@ -1343,12 +1343,34 @@ impl VoiceAgent {
                 return Err(SpeechError::Internal("STT hold already active".into()));
             }
             let open_utterance = inner.utterance_replay_buffer.is_active();
-            let seed = if open_utterance {
+            let mut seed = if open_utterance {
                 inner.utterance_replay_buffer.snapshot_pcm()
             } else {
                 None
             };
+            // The decision can land after the utterance closed but before the old STT's final:
+            // the old model's result is ignored while held, so the hold takes over that
+            // utterance's audio (its snapshot, committed at the close) and replays it.
+            let mut seeded_from_closed = false;
+            if !open_utterance && !Self::utterance_in_progress(&inner) {
+                let closing_id = inner
+                    .closing
+                    .iter()
+                    .rev()
+                    .find(|r| !r.terminal && r.kind == UttKind::Live)
+                    .map(|r| r.id.clone());
+                let max_age_ms = resolved_replay_max_age_ms(&inner.config.replay);
+                if let (Some(id), Some(snapshot)) =
+                    (closing_id, inner.last_replay_snapshot.as_ref())
+                {
+                    if snapshot.utterance_id == id && snapshot.replayable_within(max_age_ms) {
+                        seed = Some(snapshot.pcm.clone());
+                        seeded_from_closed = true;
+                    }
+                }
+            }
             let mut hold = SttHold::new(options.mode, max_ms, seed.as_deref());
+            hold.seeded_from_closed = seeded_from_closed;
             hold.gen_at_begin = generation;
             let from_live = if open_utterance || Self::utterance_in_progress(&inner) {
                 inner.live_id()
@@ -1536,6 +1558,21 @@ impl VoiceAgent {
                     let live_open =
                         inner.live_flag(|r| r.stream_open) || Self::vad_is_speaking(&inner);
                     let finalize_needed = hold.finalize_seen && !live_open && fed_bytes > 0;
+                    if hold.seeded_from_closed && !finalize_needed && !live_open && fed_bytes > 0 {
+                        // The audio of an utterance that closed before the hold was re-fed to the
+                        // old STT; end it so the old STT finalizes it. Its final is emitted as a
+                        // replay of the closed utterance (`replaces_utterance_id`).
+                        let mut rec = inner.new_record();
+                        rec.kind = UttKind::Replay {
+                            replaces: hold.replaces_utterance_id.clone(),
+                        };
+                        rec.phase = UttPhase::Closing;
+                        let key = rec.key;
+                        inner.closing.push_back(rec);
+                        if let Some(actor) = self.actor() {
+                            actor.send(SttCommand::EndUtterance { key });
+                        }
+                    }
                     if finalize_needed {
                         // Utterances that ended while held: close them on the old STT through the
                         // normal path (its endpoint tail is already in the held audio).

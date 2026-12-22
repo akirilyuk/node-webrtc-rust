@@ -52,6 +52,10 @@ function setup() {
     const result = spawnSync(process.execPath, [cli, ...args, '--out', out, '--region', 'test'], {
       env: {
         PATH: process.env.PATH,
+        // The CLI records `rustc --version`. Without these, rustup falls back to ~/.rustup and
+        // downloads the rust-toolchain.toml toolchain on every CI job (ci-build image: /usr/local).
+        RUSTUP_HOME: process.env.RUSTUP_HOME,
+        CARGO_HOME: process.env.CARGO_HOME,
         NWR_BENCH_CARGO: fake,
         FAKE_DIR: dir,
         NWR_BENCH_NO_PROBE: '1',

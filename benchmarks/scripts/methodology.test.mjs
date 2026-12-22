@@ -139,6 +139,10 @@ test('METHODOLOGY.md documents every top-level key of summary.json and environme
     {
       env: {
         PATH: process.env.PATH,
+        // The CLI records `rustc --version`. Without these, rustup falls back to ~/.rustup and
+        // downloads the rust-toolchain.toml toolchain on every CI job (ci-build image: /usr/local).
+        RUSTUP_HOME: process.env.RUSTUP_HOME,
+        CARGO_HOME: process.env.CARGO_HOME,
         NWR_BENCH_CARGO: fake,
         NWR_BENCH_NO_PROBE: '1',
         DEEPGRAM_API_KEY: 'methodology-test-key-0123456789',

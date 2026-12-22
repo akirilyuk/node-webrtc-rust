@@ -307,3 +307,90 @@ describe('RealtimeVoiceAgent', () => {
     expect(toRealtimeEvent({ type: 'bogus' })).toBeNull()
   })
 })
+
+describe('RealtimeVoiceAgent inboundMode js', () => {
+  /** A native fake whose event stream stays open until `stop` (like a live session). */
+  function liveNative(agent: RealtimeVoiceAgent) {
+    const native = agent.getNativeAgent()
+    let release!: () => void
+    const open = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    vi.spyOn(native, 'start').mockResolvedValue(undefined)
+    vi.spyOn(native, 'stop').mockImplementation(async () => release())
+    const startNative = vi.spyOn(native, 'startNativeInbound').mockReturnValue(undefined)
+    const push = vi.spyOn(native, 'pushInboundPcm').mockResolvedValue(undefined)
+    vi.spyOn(native, 'pullEvent').mockImplementation(async () => {
+      await open
+      return null
+    })
+    return { push, startNative }
+  }
+
+  test('reads frames, pushes them natively, and ends on stop', async () => {
+    const agent = makeAgent()
+    const { push, startNative } = liveNative(agent)
+    const frame = Buffer.alloc(3840)
+    const readSample = vi.fn(async () => {
+      await flush()
+      return frame
+    })
+    await agent.start({
+      inboundTrack: { readSample } as unknown as RemoteAudioTrack,
+      inboundMode: 'js',
+    })
+    await vi.waitFor(() => expect(push.mock.calls.length).toBeGreaterThan(2))
+    expect(push).toHaveBeenCalledWith(frame, 20)
+    expect(startNative).not.toHaveBeenCalled()
+    await agent.stop()
+    const reads = readSample.mock.calls.length
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(readSample.mock.calls.length).toBe(reads)
+  })
+
+  test('logs a read error once and keeps retrying', async () => {
+    const agent = makeAgent()
+    liveNative(agent)
+    const log = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const readSample = vi.fn(async () => {
+      throw new Error('boom')
+    })
+    await agent.start({
+      inboundTrack: { readSample } as unknown as RemoteAudioTrack,
+      inboundMode: 'js',
+    })
+    await vi.waitFor(() => expect(readSample.mock.calls.length).toBeGreaterThan(3), {
+      timeout: 2000,
+    })
+    await agent.stop()
+    const lines = log.mock.calls.filter((c) =>
+      String(c[0]).includes('realtime inbound read failed'),
+    )
+    expect(lines).toHaveLength(1)
+    log.mockRestore()
+  })
+
+  test('ends when the agent stops accepting audio', async () => {
+    const agent = makeAgent()
+    const { push } = liveNative(agent)
+    push.mockRejectedValue(new Error('not running'))
+    const readSample = vi.fn(async () => Buffer.alloc(3840))
+    await agent.start({
+      inboundTrack: { readSample } as unknown as RemoteAudioTrack,
+      inboundMode: 'js',
+    })
+    await vi.waitFor(() => expect(push).toHaveBeenCalledTimes(1))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(readSample).toHaveBeenCalledTimes(1)
+    await agent.stop()
+  })
+
+  test('the default mode still starts the native inbound loop', async () => {
+    const agent = makeAgent()
+    const { push, startNative } = liveNative(agent)
+    await agent.start({ inboundTrack: inbound })
+    expect(startNative).toHaveBeenCalledTimes(1)
+    expect(push).not.toHaveBeenCalled()
+    await agent.stop()
+  })
+})

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { SignalingServer } from '@node-webrtc-rust/signaling'
+import { describe, expect, it, vi } from 'vitest'
 
 import { SessionPod } from '../src/session-pod.js'
 import {
@@ -45,5 +46,42 @@ describe('SessionPod realtime options', () => {
     expect(pod.getRealtimeAgent('sess-1', 'client-a')).toBe(agent)
     expect(pod.getRealtimeAgent('sess-1', 'client-b')).toBeUndefined()
     expect(pod.getRealtimeAgent('nope', 'client-a')).toBeUndefined()
+  })
+
+  it('passes the session id as the 4th argument of realtimeHandler.onRealtimeEvent', async () => {
+    const server = new SignalingServer({ pingIntervalMs: 0 })
+    await server.listen(0, '127.0.0.1')
+    const onRealtimeEvent = vi.fn()
+    const pod = new SessionPod(server, {
+      ...base,
+      signalingUrl: `ws://127.0.0.1:${server.port}/ws`,
+      realtimeConfig,
+      sessionMode: 'data-only',
+      realtimeHandler: { onRealtimeEvent },
+    }) as PodAccess & {
+      slots: Map<
+        string,
+        {
+          host: {
+            options: {
+              realtimeHandler?: {
+                onRealtimeEvent?: (peerId: string, event: unknown, agent: unknown) => void
+              }
+            }
+          }
+        }
+      >
+    }
+    try {
+      await pod.ensureSession('sess-1')
+      const hostHandler = pod.slots.get('sess-1')!.host.options.realtimeHandler
+      const event = { type: 'session_started' }
+      const agent = {}
+      hostHandler!.onRealtimeEvent!('client-a', event, agent)
+      expect(onRealtimeEvent).toHaveBeenCalledWith('client-a', event, agent, 'sess-1')
+    } finally {
+      await pod.close().catch(() => undefined)
+      await server.close().catch(() => undefined)
+    }
   })
 })

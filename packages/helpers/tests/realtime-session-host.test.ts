@@ -62,6 +62,7 @@ vi.mock('@node-webrtc-rust/sdk/voice', async (importOriginal) => {
   return { ...actual, VoiceAgent: SpyVoiceAgent, RealtimeVoiceAgent: FakeRealtimeVoiceAgent }
 })
 
+import { RemoteAudioTrack } from '@node-webrtc-rust/sdk'
 import type * as SdkVoice from '@node-webrtc-rust/sdk/voice'
 import type { RealtimeVoiceAgentConfig, VoiceAgentConfig } from '@node-webrtc-rust/sdk/voice'
 import {
@@ -90,6 +91,11 @@ type Access = VoiceAgentSessionHost & {
   ) => Promise<void>
   startAgentSession: (peerId: string, inbound: Promise<unknown>) => Promise<void>
   maybeNotifyPeerLifecycle: (peerId: string, session: unknown) => void
+  isVoiceClientActive: (peerId: string) => boolean
+  listActiveVoicePeerIds: () => string[]
+  resolveParticipantId: (id: string) => string
+  close: () => Promise<void>
+  clientMixer?: { startMixPump: (...args: unknown[]) => void }
   sessions: Map<
     string,
     {
@@ -97,6 +103,8 @@ type Access = VoiceAgentSessionHost & {
       agent?: unknown
       realtimeAgent?: unknown
       pc: unknown
+      agentOut?: { writeSample: (...args: unknown[]) => Promise<void> }
+      agentTtsOut?: unknown
       controlChannel?: {
         onopen?: (() => void) | null
         onmessage?: ((event: { data: unknown }) => void) | null
@@ -320,5 +328,176 @@ describe('VoiceAgentSessionHost realtime mode', () => {
     expect(created).toHaveLength(0)
     expect(host.getRealtimeAgent('client-a')).toBeUndefined()
     await host.disconnectPeer('client-a')
+  })
+})
+
+/** Mix graph double for the mixer cases: no `getNativeGraph`, so the host keeps a JS inbound. */
+function mockMixGraph(): never {
+  const silence = Buffer.alloc(3840)
+  const fn = () => vi.fn()
+  return {
+    addInput: fn(),
+    removeInput: fn(),
+    pushFrame: fn(),
+    renderOutput: vi.fn(() => Buffer.from(silence)),
+    panTtsFrame: vi.fn((pcm: Buffer) => Buffer.from(pcm)),
+    setPose: fn(),
+    setPositionalEnabled: fn(),
+    setDefaultMixPlacement: fn(),
+    setTtsMixPlacement: fn(),
+    setTtsPose: vi.fn(async () => undefined),
+    clearTtsPose: vi.fn(async () => undefined),
+    setGroupMembers: fn(),
+    moveToGroup: fn(),
+    removeFromGroup: fn(),
+    setGlobalMute: fn(),
+    isGloballyMuted: vi.fn(() => false),
+    setListenerMute: fn(),
+    isListenerMuted: vi.fn(() => false),
+    pose: vi.fn(() => null),
+    ttsPose: vi.fn(() => null),
+  } as never
+}
+
+/** A track the host treats as native (`instanceof RemoteAudioTrack`, unwrapped `readSample`). */
+function nativeLikeTrack(): RemoteAudioTrack {
+  return Object.create(RemoteAudioTrack.prototype) as RemoteAudioTrack
+}
+
+async function startWith(host: Access, peerId: string, inbound: unknown): Promise<FakeAgent> {
+  await build(host, peerId)
+  await host.startAgentSession(peerId, Promise.resolve(inbound))
+  return created[created.length - 1]!
+}
+
+describe('VoiceAgentSessionHost realtime start and teardown', () => {
+  beforeEach(() => {
+    created.length = 0
+    delete process.env.NWR_NATIVE_INBOUND
+  })
+
+  it('writes the kick frame strictly before attach and start (one writer per track)', async () => {
+    const host = makeHost()
+    // No mixer (the bindings without a native mix graph): the agent writes the PC track itself.
+    vi.spyOn(host as never, 'ensureClientMixer').mockReturnValue(undefined as never)
+    await build(host, 'client-a')
+    const session = host.sessions.get('client-a')!
+    const write = vi.spyOn(session.agentOut!, 'writeSample').mockResolvedValue(undefined)
+    await host.startAgentSession('client-a', Promise.resolve({ kind: 'audio' }))
+    const agent = created[0]!
+    expect(write).toHaveBeenCalled()
+    expect(write.mock.invocationCallOrder[0]!).toBeLessThan(
+      agent.attach.mock.invocationCallOrder[0]!,
+    )
+    expect(agent.attach.mock.invocationCallOrder[0]!).toBeLessThan(
+      agent.start.mock.invocationCallOrder[0]!,
+    )
+    await host.disconnectPeer('client-a')
+  })
+
+  it('with a mixer: attaches the TTS sidecar and the host never writes the PC track', async () => {
+    const host = makeHost({ clientMixGraph: mockMixGraph(), sessionMode: 'voice+data' })
+    await build(host, 'client-a')
+    const session = host.sessions.get('client-a')!
+    const write = vi.spyOn(session.agentOut!, 'writeSample').mockResolvedValue(undefined)
+    vi.spyOn(host.clientMixer!, 'startMixPump').mockImplementation(() => undefined)
+    await host.startAgentSession('client-a', Promise.resolve({ readSample: vi.fn() }))
+    const agent = created[0]!
+    expect(session.agentTtsOut).toBeDefined()
+    expect(agent.attach).toHaveBeenCalledWith({ outboundTrack: session.agentTtsOut })
+    expect(write).not.toHaveBeenCalled()
+    // A JS-only mixer graph: the pipeline keeps a JS inbound loop, and so does realtime.
+    expect(agent.start).toHaveBeenCalledWith(expect.objectContaining({ inboundMode: 'js' }))
+    await host.disconnectPeer('client-a')
+  })
+
+  it('picks the native inbound exactly when the pipeline does, else the JS loop', async () => {
+    const host = makeHost()
+    const native = await startWith(host, 'client-a', nativeLikeTrack())
+    expect(native.start).toHaveBeenCalledWith(
+      expect.objectContaining({ inboundMode: 'native', participantId: 'client-a' }),
+    )
+    await host.disconnectPeer('client-a')
+
+    // A wrapper around readSample (a recorder) needs every frame in JS.
+    const wrapped = nativeLikeTrack()
+    wrapped.readSample = async () => Buffer.alloc(0)
+    const wrappedAgent = await startWith(host, 'client-b', wrapped)
+    expect(wrappedAgent.start).toHaveBeenCalledWith(expect.objectContaining({ inboundMode: 'js' }))
+    await host.disconnectPeer('client-b')
+
+    process.env.NWR_NATIVE_INBOUND = '0'
+    const off = await startWith(host, 'client-c', nativeLikeTrack())
+    expect(off.start).toHaveBeenCalledWith(expect.objectContaining({ inboundMode: 'js' }))
+    await host.disconnectPeer('client-c')
+  })
+
+  it('a leave while start is running stops the agent once, after start settles', async () => {
+    const host = makeHost()
+    await build(host, 'client-a')
+    const agent = created[0]!
+    let finishStart!: () => void
+    agent.start.mockImplementation(
+      () =>
+        new Promise<void>((resolve) => {
+          finishStart = resolve
+        }),
+    )
+    const starting = host.startAgentSession('client-a', Promise.resolve({ kind: 'audio' }))
+    await vi.waitFor(() => expect(agent.start).toHaveBeenCalledTimes(1))
+    const closing = host.disconnectPeer('client-a')
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(agent.stop).not.toHaveBeenCalled()
+    finishStart()
+    const outcome = await closing
+    await starting
+    expect(agent.stop).toHaveBeenCalledTimes(1)
+    expect(outcome).toMatchObject({ status: 'closed', agent: 'ok' })
+  })
+
+  it('a leave during the kick frame never starts the agent and releases cleanly', async () => {
+    const host = makeHost()
+    vi.spyOn(host as never, 'ensureClientMixer').mockReturnValue(undefined as never)
+    await build(host, 'client-a')
+    const agent = created[0]!
+    const session = host.sessions.get('client-a')!
+    let finishKick!: () => void
+    const write = vi
+      .spyOn(session.agentOut!, 'writeSample')
+      .mockResolvedValue(undefined)
+      .mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishKick = resolve
+          }),
+      )
+    const starting = host.startAgentSession('client-a', Promise.resolve({ kind: 'audio' }))
+    await vi.waitFor(() => expect(write).toHaveBeenCalled())
+    const outcome = await host.disconnectPeer('client-a')
+    finishKick()
+    await starting
+    expect(agent.start).not.toHaveBeenCalled()
+    expect(agent.stop).not.toHaveBeenCalled()
+    expect(outcome).toMatchObject({ status: 'closed', agent: 'ok' })
+  })
+
+  it('closing the host stops every realtime peer', async () => {
+    const host = makeHost()
+    for (const id of ['client-a', 'client-b', 'client-c']) await startWith(host, id, { kind: 'a' })
+    expect(created).toHaveLength(3)
+    await host.close()
+    for (const agent of created) expect(agent.stop).toHaveBeenCalledTimes(1)
+  })
+
+  it('counts a started realtime peer as an active voice client', async () => {
+    const host = makeHost({ resolveParticipantId: undefined })
+    await build(host, 'client-a')
+    expect(host.isVoiceClientActive('client-a')).toBe(false)
+    await host.startAgentSession('client-a', Promise.resolve({ kind: 'audio' }))
+    expect(host.isVoiceClientActive('client-a')).toBe(true)
+    expect(host.listActiveVoicePeerIds()).toEqual(['client-a'])
+    expect(host.resolveParticipantId('sess-1')).toBe('client-a')
+    await host.disconnectPeer('client-a')
+    expect(host.isVoiceClientActive('client-a')).toBe(false)
   })
 })

@@ -2024,7 +2024,7 @@ export class VoiceAgentSessionHost {
           nativeInbound = { mixGraph: graph as AudioMixGraph, participantId: peerId }
         }
       }
-      if (mixer && !nativeInbound && !realtimeAgent) {
+      if (mixer && !nativeInbound) {
         if (
           inboundTrack &&
           typeof (inboundTrack as { readSample?: unknown }).readSample === 'function'
@@ -2054,7 +2054,7 @@ export class VoiceAgentSessionHost {
         await this.attachAndStartRealtimeAgent(peerId, session, realtimeAgent, {
           inboundTrack: inboundTrack as RemoteAudioTrack,
           outboundTrack: agentOutbound!,
-          mixer,
+          nativeInbound,
         })
         agentRunning = true
         if (this.sessions.get(peerId) !== session) return
@@ -2125,7 +2125,8 @@ export class VoiceAgentSessionHost {
     tracks: {
       inboundTrack: RemoteAudioTrack
       outboundTrack: LocalAudioTrack
-      mixer: ClientAudioMixer | undefined
+      /** Same decision as the pipeline: native reader, or the SDK's JS read loop. */
+      nativeInbound: false | { mixGraph?: AudioMixGraph; participantId: string }
     },
   ): Promise<void> {
     const handler = this.options.realtimeHandler?.onRealtimeEvent
@@ -2146,14 +2147,13 @@ export class VoiceAgentSessionHost {
     agent.attach({ outboundTrack: tracks.outboundTrack })
     // Teardown may have run while earlier steps awaited; starting now would leak a running agent.
     if (this.sessions.get(peerId) !== session) return
-    const graph = tracks.mixer?.getGraph()
-    const nativeGraph =
-      typeof (graph as Partial<AudioMixGraph> | undefined)?.getNativeGraph === 'function'
-        ? (graph as AudioMixGraph)
-        : undefined
+    const native = tracks.nativeInbound
     const startCall = agent.start({
       inboundTrack: tracks.inboundTrack,
-      ...(nativeGraph ? { mixGraph: nativeGraph, participantId: peerId } : {}),
+      inboundMode: native ? 'native' : 'js',
+      ...(native && native.mixGraph
+        ? { mixGraph: native.mixGraph, participantId: native.participantId }
+        : {}),
     })
     session.agentStartSettled = startCall.then(
       () => 'ok' as const,
@@ -3321,7 +3321,7 @@ export class VoiceAgentSessionHost {
   /** Whether a client has a started voice agent on this host. */
   isVoiceClientActive(clientId: string): boolean {
     const session = this.sessions.get(clientId)
-    return !!(session?.agent && session.agentStarted)
+    return !!((session?.agent || session?.realtimeAgent) && session.agentStarted)
   }
 
   /**

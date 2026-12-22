@@ -279,7 +279,9 @@ export const enum JsS2sVendor {
   Fishaudio = 'fishaudio',
   Gemini = 'gemini',
   Meta = 'meta',
-  Soniox = 'soniox'
+  Soniox = 'soniox',
+  /** Test-only scripted provider; see the vendor-mock crate README. */
+  Mock = 'mock'
 }
 /** A function tool declared to the vendor; the host executes it. */
 export interface JsS2sTool {
@@ -1038,6 +1040,13 @@ export declare class JsRealtimeVoiceAgent {
   /** Snapshot of the conversation log (open items included), in start order. */
   conversation(): Array<JsConversationItem>
   stop(): Promise<void>
+  /**
+   * Pushes one inbound frame (48 kHz stereo s16le) into the agent. For the JS inbound loop
+   * only (a wrapped `readSample`, `NWR_NATIVE_INBOUND=0` or a JS-only mixer); the native
+   * loop of `startNativeInbound` feeds the agent itself. Rejects when the agent is not
+   * running.
+   */
+  pushInboundPcm(data: Buffer, durationMs: number): Promise<void>
   isRunning(): boolean
 }
 /** Vendor-agnostic stereo session recorder (L=outbound, R=inbound @ 48 kHz). */

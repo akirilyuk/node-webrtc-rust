@@ -8,8 +8,11 @@ import type { AudioMixGraph } from '../mix/AudioMixGraph'
 import type { LocalAudioTrack } from '../LocalAudioTrack'
 import type { RemoteAudioTrack } from '../RemoteAudioTrack'
 
-/** Speech-to-speech providers. */
-export type RealtimeProvider = 'openai' | 'fishaudio' | 'gemini' | 'meta' | 'soniox'
+/**
+ * Speech-to-speech providers. `mock` is an offline scripted provider for tests (no key, no
+ * network), like the `mock` STT/TTS vendors; do not use it in production.
+ */
+export type RealtimeProvider = 'openai' | 'fishaudio' | 'gemini' | 'meta' | 'soniox' | 'mock'
 
 /** Context passed to a tool handler. */
 export interface RealtimeToolContext {
@@ -81,6 +84,13 @@ export interface RealtimeStartOptions {
   mixGraph?: AudioMixGraph
   /** Participant id used in `mixGraph`. */
   participantId?: string
+  /**
+   * `native` (default): Rust reads the track. `js`: the SDK reads `inboundTrack.readSample()` and
+   * pushes every frame with `pushInboundPcm`. Use `js` when `readSample` is wrapped (a recorder),
+   * when `NWR_NATIVE_INBOUND=0`, or when a JS mixer wraps the track. In `js` mode `mixGraph` and
+   * `participantId` are ignored: the wrapper feeds the mix.
+   */
+  inboundMode?: 'native' | 'js'
 }
 
 /** How a history item's text was obtained. */

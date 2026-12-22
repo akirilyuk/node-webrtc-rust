@@ -1323,6 +1323,7 @@ def cmd_validate_manifest(args: argparse.Namespace) -> int:
         Path(args.manifest).resolve(),
         recompute_input=not args.skip_recompute,
         require_node=not args.allow_missing_node,
+        node_path=Path(args.node).resolve() if args.node else None,
         allow_distribution_drift=args.allow_distribution_drift,
     )
     print("ok: manifest valid")
@@ -1419,6 +1420,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("validate-manifest", help="Validate provenance manifest")
     sp.add_argument("--manifest", required=True)
+    sp.add_argument(
+        "--node",
+        help="Path to the .node to checksum (default: manifest path, then canonical locations)",
+    )
     sp.add_argument(
         "--skip-recompute",
         action="store_true",

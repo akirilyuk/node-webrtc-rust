@@ -23,12 +23,15 @@ import {
 } from '@node-webrtc-rust/sdk'
 import {
   VoiceAgent,
+  RealtimeVoiceAgent,
   VOICE_CONTROL_CHANNEL_LABEL,
   VOICE_SYNC_CHANNEL_LABEL,
   agentSpeakToControlMessage,
   SPEECH_EVENT_TYPE,
   speechEventToControlMessage,
   wireVoiceAgentToDataChannel,
+  type RealtimeEvent,
+  type RealtimeVoiceAgentConfig,
   type SpeechEvent,
   type VoiceAgentConfig,
   type VoiceSessionContext as VoiceAgentStartContext,
@@ -370,6 +373,13 @@ export const MIX_REQUIRES_VOICE_PLUS_DATA =
 
 export const MIX_GROUPS_REQUIRE_VOICE = 'Mix groups require voice or voice+data (not data-only)'
 
+export const REALTIME_AND_VOICE_CONFIG_EXCLUSIVE =
+  'Set either voiceConfig (pipeline) or realtimeConfig/realtimeConfigForPeer (speech-to-speech), not both'
+export const VOICE_OR_REALTIME_CONFIG_REQUIRED =
+  'voiceConfig (pipeline) or realtimeConfig/realtimeConfigForPeer (speech-to-speech) is required'
+export const REALTIME_TTS_BROADCAST_UNSUPPORTED =
+  'ttsBroadcast is not supported with realtimeConfig (speech-to-speech)'
+
 export const TTS_BROADCAST_REQUIRES_OPTION = 'setTtsSource requires the ttsBroadcast host option'
 
 export const TTS_POSE_REQUIRES_VOICE = 'TTS pose APIs require voice or voice+data (not data-only)'
@@ -432,6 +442,11 @@ interface ClientSession {
   inboundDiscard?: { stop: () => Promise<number> }
   syncChannel?: RTCDataChannel
   agent?: VoiceAgent
+  /**
+   * Realtime (speech-to-speech) mode only: this peer's agent. Set instead of `agent`, so every
+   * pipeline-only feature that checks `agent` is a no-op for this peer.
+   */
+  realtimeAgent?: RealtimeVoiceAgent
   /** False when `vad.bargeIn.flushTts` is false: barge_in does not stop the agent reply. */
   bargeFlushesTts: boolean
   /**
@@ -579,8 +594,50 @@ export interface VoiceConfigForPeerContext {
   peerId: string
 }
 
+/** Input to {@link VoiceAgentSessionHostOptions.realtimeConfigForPeer}. */
+export type RealtimeConfigForPeerContext = VoiceConfigForPeerContext
+
+/** Receives realtime (speech-to-speech) events; see {@link VoiceAgentSessionHostOptions.realtimeHandler}. */
+export interface RealtimeSessionHandler {
+  /**
+   * Called for every event of a peer's {@link RealtimeVoiceAgent}, in order. `agent` is the
+   * peer's agent: answer a `tool_call` that has no configured `handler` with
+   * `agent.submitToolResult(callId, output)`. A throw is caught and logged; it never stops the
+   * event stream.
+   */
+  onRealtimeEvent?(peerId: string, event: RealtimeEvent, agent: RealtimeVoiceAgent): void
+}
+
 export interface VoiceAgentSessionHostOptions {
-  voiceConfig: VoiceAgentConfig
+  /**
+   * Pipeline (STT, LLM, TTS) config. Required unless {@link realtimeConfig} or
+   * {@link realtimeConfigForPeer} selects realtime mode; setting both is a constructor error.
+   */
+  voiceConfig?: VoiceAgentConfig
+  /**
+   * Realtime (speech-to-speech) mode: every peer gets a {@link RealtimeVoiceAgent} instead of a
+   * `VoiceAgent`. Audio runs natively in both directions (the same outbound track, native
+   * inbound reader and mix graph the pipeline uses); events go to {@link realtimeHandler}.
+   * A tool with a `handler` is run by the SDK; for other tools the host app calls
+   * `submitToolResult` on the agent (see {@link VoiceAgentSessionHost.getRealtimeAgent}).
+   *
+   * Pipeline-only features are a no-op in realtime mode, because no peer has a `VoiceAgent`:
+   * `voiceHandler.onSpeechEvent` and `ctx.agent`/`ctx.speak`, `setSttEnabled`,
+   * TTS calls, `playAudio` and TTS pose. `ttsBroadcast` together with realtime mode is a
+   * constructor error. Not supported with `sessionMode: 'data-only'` (there is no audio).
+   */
+  realtimeConfig?: RealtimeVoiceAgentConfig
+  /**
+   * Per-peer {@link RealtimeVoiceAgentConfig}; may be async. Called once per agent, right before
+   * it is constructed (also for a same-peer reconnect). Return `undefined` to use
+   * {@link realtimeConfig}. If it throws, the host logs a metadata-only warning and uses
+   * {@link realtimeConfig}; when that is not set the peer's connect fails with the error.
+   */
+  realtimeConfigForPeer?: (
+    ctx: RealtimeConfigForPeerContext,
+  ) => RealtimeVoiceAgentConfig | undefined | Promise<RealtimeVoiceAgentConfig | undefined>
+  /** Receives realtime events. Only used in realtime mode. */
+  realtimeHandler?: RealtimeSessionHandler
   /**
    * Per-peer {@link VoiceAgentConfig}. Called synchronously, once per agent, right before the
    * agent is constructed (also for a same-peer reconnect), so the peer's pipeline (for example
@@ -789,6 +846,17 @@ export class VoiceAgentSessionHost {
     private readonly iceServers: IceServerConfig[],
     private readonly options: VoiceAgentSessionHostOptions,
   ) {
+    const realtimeMode =
+      options.realtimeConfig !== undefined || options.realtimeConfigForPeer !== undefined
+    if (realtimeMode && options.voiceConfig !== undefined) {
+      throw new Error(REALTIME_AND_VOICE_CONFIG_EXCLUSIVE)
+    }
+    if (!realtimeMode && options.voiceConfig === undefined) {
+      throw new Error(VOICE_OR_REALTIME_CONFIG_REQUIRED)
+    }
+    if (realtimeMode && options.ttsBroadcast) {
+      throw new Error(REALTIME_TTS_BROADCAST_UNSUPPORTED)
+    }
     this.clientPeerIdPrefix = options.clientPeerIdPrefix ?? 'client-'
     this.log = options.log ?? ((message) => console.log(message))
     this.sessionBudget = options.sessionBudget ?? getProcessVoiceSessionBudget()
@@ -1315,7 +1383,7 @@ export class VoiceAgentSessionHost {
     const partial: {
       budgetLease: VoiceSessionLease
       pc?: RTCPeerConnection
-      agent?: VoiceAgent
+      agent?: VoiceAgent | RealtimeVoiceAgent
       registered: boolean
     } = { budgetLease, registered: false }
     try {
@@ -1349,7 +1417,7 @@ export class VoiceAgentSessionHost {
     partial: {
       budgetLease: VoiceSessionLease
       pc?: RTCPeerConnection
-      agent?: VoiceAgent
+      agent?: VoiceAgent | RealtimeVoiceAgent
       registered: boolean
     },
   ): Promise<void> {
@@ -1396,8 +1464,11 @@ export class VoiceAgentSessionHost {
       /** External offer: offer to a remote peer that answers out of band. */
       externalOffer?: ExternalOfferInput
       onPeerCreated: (pc: RTCPeerConnection) => void
-      onAgentCreated: (agent: VoiceAgent) => void
-      onRegistered: (built: { pc: RTCPeerConnection; agent?: VoiceAgent }) => void
+      onAgentCreated: (agent: VoiceAgent | RealtimeVoiceAgent) => void
+      onRegistered: (built: {
+        pc: RTCPeerConnection
+        agent?: VoiceAgent | RealtimeVoiceAgent
+      }) => void
     },
   ): Promise<string | undefined> {
     const answerInput = hooks.answer
@@ -1426,7 +1497,8 @@ export class VoiceAgentSessionHost {
       : undefined
 
     let agent: VoiceAgent | undefined
-    let agentConfig: VoiceAgentConfig = this.options.voiceConfig
+    let realtimeAgent: RealtimeVoiceAgent | undefined
+    let agentConfig: VoiceAgentConfig | undefined = this.options.voiceConfig
     let agentOut: LocalAudioTrack | undefined
     let inboundPromise: Promise<RemoteAudioTrack> | undefined
 
@@ -1434,10 +1506,16 @@ export class VoiceAgentSessionHost {
       this.log(`[data ${peerId}] negotiating DataChannels only (no audio)`)
     } else {
       agentOut = new LocalAudioTrack(`agent-out-${peerId}`, 'voice-agent')
-      agentConfig = this.resolveVoiceConfigForPeer(peerId)
-      agent = new VoiceAgent(agentConfig)
-      this.wrapAgentFlushTts(peerId, agent)
-      hooks.onAgentCreated(agent)
+      if (this.isRealtimeMode()) {
+        const realtimeConfig = await this.resolveRealtimeConfigForPeer(peerId)
+        realtimeAgent = new RealtimeVoiceAgent(realtimeConfig)
+        hooks.onAgentCreated(realtimeAgent)
+      } else {
+        agentConfig = this.resolveVoiceConfigForPeer(peerId)
+        agent = new VoiceAgent(agentConfig)
+        this.wrapAgentFlushTts(peerId, agent)
+        hooks.onAgentCreated(agent)
+      }
       await pc.addTrack(agentOut)
     }
 
@@ -1447,7 +1525,8 @@ export class VoiceAgentSessionHost {
       controlChannel,
       syncChannel,
       agent,
-      bargeFlushesTts: (agentConfig.vad?.bargeIn?.flushTts ?? true) !== false,
+      realtimeAgent,
+      bargeFlushesTts: (agentConfig?.vad?.bargeIn?.flushTts ?? true) !== false,
       budgetLease,
       agentStarted: false,
       agentStartInProgress: false,
@@ -1466,9 +1545,9 @@ export class VoiceAgentSessionHost {
       reoffer: hooks.reoffer === true,
     }
     this.sessions.set(peerId, session)
-    hooks.onRegistered({ pc, agent })
+    hooks.onRegistered({ pc, agent: agent ?? realtimeAgent })
 
-    if (!dataOnly && agent) {
+    if (!dataOnly && (agent || realtimeAgent)) {
       inboundPromise = new Promise<RemoteAudioTrack>((resolve, reject) => {
         session.resolveMicTrack = resolve
         session.rejectMicTrack = reject
@@ -1855,7 +1934,7 @@ export class VoiceAgentSessionHost {
     if (
       session.agentStarted ||
       session.agentStartInProgress ||
-      !session.agent ||
+      (!session.agent && !session.realtimeAgent) ||
       !session.inboundPromise
     ) {
       return
@@ -1884,18 +1963,21 @@ export class VoiceAgentSessionHost {
       !session ||
       session.agentStarted ||
       session.agentStartInProgress ||
-      !session.agent ||
+      (!session.agent && !session.realtimeAgent) ||
       !session.agentOut
     ) {
       return
     }
     session.agentStartInProgress = true
+    const realtimeAgent = session.realtimeAgent
 
     let agentRunning = false
     try {
       session.inboundTrack = await inboundPromise
       const live = this.sessions.get(peerId)
-      if (!live || live !== session || !session.agent || !session.agentOut) return
+      if (!live || live !== session || (!session.agent && !realtimeAgent) || !session.agentOut) {
+        return
+      }
 
       let inboundTrack = session.inboundTrack
       let pcOutbound = session.agentOut
@@ -1937,7 +2019,7 @@ export class VoiceAgentSessionHost {
           nativeInbound = { mixGraph: graph as AudioMixGraph, participantId: peerId }
         }
       }
-      if (mixer && !nativeInbound) {
+      if (mixer && !nativeInbound && !realtimeAgent) {
         if (
           inboundTrack &&
           typeof (inboundTrack as { readSample?: unknown }).readSample === 'function'
@@ -1959,7 +2041,23 @@ export class VoiceAgentSessionHost {
         this.audioClips.wireDirectOutboundTee(peerId, pcOutbound)
       }
 
-      await session.agent.attach({
+      if (realtimeAgent) {
+        await this.attachAndStartRealtimeAgent(peerId, session, realtimeAgent, {
+          inboundTrack: inboundTrack as RemoteAudioTrack,
+          outboundTrack: agentOutbound!,
+          mixer,
+        })
+        agentRunning = true
+        if (this.sessions.get(peerId) !== session) return
+        await session.agentOut.writeSample(createKickFrame(), PCM_KICK_DURATION_MS)
+        session.agentStarted = true
+        this.log(`[voice ${peerId}] RealtimeVoiceAgent started — speech-to-speech`)
+        this.maybeNotifyPeerLifecycle(peerId, session)
+        return
+      }
+      const pipelineAgent = session.agent!
+
+      await pipelineAgent.attach({
         inboundTrack,
         outboundTrack: agentOutbound!,
         // Omitted when the host wrapped `readSample`: the agent then sees an overridden
@@ -1975,7 +2073,7 @@ export class VoiceAgentSessionHost {
       // teardown already treated as never started. No await between this check and the call.
       if (this.sessions.get(peerId) !== session) return
       const startCall =
-        startCtx !== undefined ? session.agent.start(startCtx) : session.agent.start()
+        startCtx !== undefined ? pipelineAgent.start(startCtx) : pipelineAgent.start()
       session.agentStartSettled = startCall.then(
         () => 'ok' as const,
         () => 'failed' as const,
@@ -1999,12 +2097,61 @@ export class VoiceAgentSessionHost {
       if (agentRunning && !session.agentStarted) {
         session.unwireSpeechForward?.()
         session.unwireSpeechForward = undefined
-        await session.agent?.stop().catch(() => undefined)
+        await (session.agent ?? realtimeAgent)?.stop().catch(() => undefined)
       }
       throw error
     } finally {
       session.agentStartInProgress = false
     }
+  }
+
+  /**
+   * Realtime mode: wires event forwarding (before start, so `session_started` is seen), attaches
+   * the outbound track and starts the agent with the native inbound reader (and the mix graph
+   * when the host has a native one).
+   */
+  private async attachAndStartRealtimeAgent(
+    peerId: string,
+    session: ClientSession,
+    agent: RealtimeVoiceAgent,
+    tracks: {
+      inboundTrack: RemoteAudioTrack
+      outboundTrack: LocalAudioTrack
+      mixer: ClientAudioMixer | undefined
+    },
+  ): Promise<void> {
+    const handler = this.options.realtimeHandler?.onRealtimeEvent
+    if (handler) {
+      const events = agent.events()
+      void (async () => {
+        for (;;) {
+          const next = await events.next().catch(() => ({ done: true as const, value: undefined }))
+          if (next.done) return
+          try {
+            handler.call(this.options.realtimeHandler, peerId, next.value, agent)
+          } catch (error: unknown) {
+            console.error(`[voice ${peerId}] realtimeHandler.onRealtimeEvent failed:`, error)
+          }
+        }
+      })()
+    }
+    agent.attach({ outboundTrack: tracks.outboundTrack })
+    // Teardown may have run while earlier steps awaited; starting now would leak a running agent.
+    if (this.sessions.get(peerId) !== session) return
+    const graph = tracks.mixer?.getGraph()
+    const nativeGraph =
+      typeof (graph as Partial<AudioMixGraph> | undefined)?.getNativeGraph === 'function'
+        ? (graph as AudioMixGraph)
+        : undefined
+    const startCall = agent.start({
+      inboundTrack: tracks.inboundTrack,
+      ...(nativeGraph ? { mixGraph: nativeGraph, participantId: peerId } : {}),
+    })
+    session.agentStartSettled = startCall.then(
+      () => 'ok' as const,
+      () => 'failed' as const,
+    )
+    await startCall
   }
 
   private createSessionContext(
@@ -2221,16 +2368,49 @@ export class VoiceAgentSessionHost {
 
   /** The config for one peer's agent: the per-peer option, else the project config. */
   private resolveVoiceConfigForPeer(peerId: string): VoiceAgentConfig {
+    // Pipeline mode only (the constructor guarantees `voiceConfig` outside realtime mode).
+    const projectConfig = this.options.voiceConfig as VoiceAgentConfig
     const fn = this.options.voiceConfigForPeer
-    if (!fn) return this.options.voiceConfig
+    if (!fn) return projectConfig
     try {
-      return fn({ sessionId: this.signaling.room, peerId }) ?? this.options.voiceConfig
+      return fn({ sessionId: this.signaling.room, peerId }) ?? projectConfig
     } catch {
       this.log(
         `[voice ${peerId}] voiceConfigForPeer threw; using the project voice config (session=${this.signaling.room})`,
       )
-      return this.options.voiceConfig
+      return projectConfig
     }
+  }
+
+  private isRealtimeMode(): boolean {
+    return (
+      this.options.realtimeConfig !== undefined || this.options.realtimeConfigForPeer !== undefined
+    )
+  }
+
+  /** Realtime config for one peer: the per-peer option, else `realtimeConfig`. */
+  private async resolveRealtimeConfigForPeer(peerId: string): Promise<RealtimeVoiceAgentConfig> {
+    const base = this.options.realtimeConfig
+    const fn = this.options.realtimeConfigForPeer
+    if (!fn) return base as RealtimeVoiceAgentConfig
+    try {
+      const resolved = await fn({ sessionId: this.signaling.room, peerId })
+      const config = resolved ?? base
+      if (!config)
+        throw new Error('realtimeConfigForPeer returned no config and realtimeConfig is not set')
+      return config
+    } catch (error: unknown) {
+      if (!base) throw error
+      this.log(
+        `[voice ${peerId}] realtimeConfigForPeer threw; using the project realtime config (session=${this.signaling.room})`,
+      )
+      return base
+    }
+  }
+
+  /** The realtime (speech-to-speech) agent of a peer, or `undefined` (pipeline mode, no such peer). */
+  getRealtimeAgent(peerId: string): RealtimeVoiceAgent | undefined {
+    return this.sessions.get(peerId)?.realtimeAgent
   }
 
   /** Manual `flushTts()` emits no barge_in, so the host discards the mix queue itself. */
@@ -2985,8 +3165,9 @@ export class VoiceAgentSessionHost {
     })
 
     const tag = this.sessionMode === 'data-only' ? 'data' : 'voice'
-    const agent = session.agent
+    const agent = session.agent ?? session.realtimeAgent
     session.agent = undefined
+    session.realtimeAgent = undefined
 
     if (preCloseStats) {
       // Let the pre-close stats read settle (at most PRE_CLOSE_INBOUND_STATS_TIMEOUT_MS) so the

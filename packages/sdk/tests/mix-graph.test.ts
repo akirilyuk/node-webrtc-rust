@@ -180,6 +180,7 @@ describe('AudioMixGraph', () => {
       decodeErrors: 0,
       listenerCatchupCompressed: 0,
       listenerSkipped: 0,
+      listenerRepeated: 0,
       depth: 0,
       target: 2,
     })

@@ -4,7 +4,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use crate::bus::MixBus;
-use crate::elastic::{merge_pair, ElasticFrameQueue, SourceStats};
+use crate::elastic::{
+    merge_pair, push_accounting, AccountingEntry, AccountingReason, AccountingSeqs,
+    ElasticFrameQueue, SourceStats,
+};
 use crate::frame::{self, Frame, FRAME_MS};
 use crate::otel::{record_mix_frames, MixFrameOutcome};
 use crate::spatial::{
@@ -31,11 +34,44 @@ const HISTORY_TICKS: usize = 2 * MAX_CATCHUP_TICKS as usize + 2;
 enum ListenerStep {
     /// One tick, `lag` ticks behind the newest.
     Single { lag: u64 },
+    /// No new tick for this render: the last heard tick (at `lag`) again, counted as
+    /// `listener_repeated`.
+    Repeated { lag: u64 },
     /// Two consecutive ticks merged into one frame, catching up by one tick.
     Merged { older_lag: u64, newer_lag: u64 },
     /// Jumped forward to the tick at `lag` (the newest, the oldest still held, or beyond the
     /// history, which renders silence); `skipped` popped ticks were not heard.
     Skipped { lag: u64, skipped: u64 },
+}
+
+/// One processed media tick of a source: its frame and the push seqs it consumed.
+#[derive(Debug)]
+struct HistoryTick {
+    frame: Frame,
+    /// First push seq consumed by this tick (`None` for concealment or silence).
+    lo_seq: Option<u64>,
+    /// Highest push seq consumed by the source up to this tick (cumulative, see
+    /// [`crate::elastic::PoppedFrame::hi_seq`]).
+    hi_seq: Option<u64>,
+}
+
+impl HistoryTick {
+    /// Highest push seq consumed before this tick.
+    fn hi_before(&self) -> Option<u64> {
+        match self.lo_seq {
+            Some(lo) => lo.checked_sub(1),
+            None => self.hi_seq,
+        }
+    }
+}
+
+/// Test accounting of one listener for one source (see [`MixGraph::accounting_log`]).
+#[derive(Debug, Default)]
+struct ListenerAccounting {
+    /// Highest push seq at or before the last tick this listener heard of the source.
+    heard_hi: Option<u64>,
+    /// Pushed frames this listener did not hear on its own (bounded ring).
+    log: VecDeque<AccountingEntry>,
 }
 
 /// One mix source: an elastic queue plus the frames chosen for the latest media ticks.
@@ -44,31 +80,113 @@ struct SourceSlot {
     queue: ElasticFrameQueue,
     /// Output of the most recent ticks, newest last; every listener rendering in a tick
     /// mixes the same entry.
-    history: VecDeque<Frame>,
+    history: VecDeque<HistoryTick>,
+    /// Per-listener test accounting, keyed by listener.
+    listeners: HashMap<ParticipantId, ListenerAccounting>,
     /// Popped frames merged into one output frame for a late listener (summed over listeners).
     listener_catchup_compressed: u64,
     /// Popped frames a listener jumped over (summed over listeners).
     listener_skipped: u64,
+    /// Renders with no new tick that repeated the last heard tick (summed over listeners).
+    listener_repeated: u64,
 }
 
 impl SourceSlot {
-    fn new() -> Self {
+    fn new(accounting: bool) -> Self {
+        let mut queue = ElasticFrameQueue::new();
+        queue.set_accounting(accounting);
         Self {
-            queue: ElasticFrameQueue::new(),
+            queue,
             history: VecDeque::with_capacity(HISTORY_TICKS),
+            listeners: HashMap::new(),
             listener_catchup_compressed: 0,
             listener_skipped: 0,
+            listener_repeated: 0,
         }
     }
 
-    /// Frame played `lag` ticks ago (0 = the latest tick); silence when not recorded.
-    fn frame_at_lag(&self, lag: u64) -> Frame {
+    /// Tick processed `lag` ticks ago (0 = the latest tick), if still held.
+    fn tick_at_lag(&self, lag: u64) -> Option<&HistoryTick> {
         usize::try_from(lag)
             .ok()
             .and_then(|lag| self.history.len().checked_sub(1 + lag))
             .and_then(|idx| self.history.get(idx))
-            .cloned()
+    }
+
+    /// Frame played `lag` ticks ago (0 = the latest tick); silence when not recorded.
+    fn frame_at_lag(&self, lag: u64) -> Frame {
+        self.tick_at_lag(lag)
+            .map(|t| t.frame.clone())
             .unwrap_or_else(frame::silence_frame)
+    }
+
+    /// Records what `listener_id` did not hear on its own in this render's `step`
+    /// (test accounting; one `heard_hi` store per render, a ring push only on a merge or skip).
+    fn account(&mut self, listener_id: &str, step: ListenerStep) {
+        let entry = match step {
+            ListenerStep::Repeated { .. } => return,
+            ListenerStep::Single { lag } => {
+                let hi = self.tick_at_lag(lag).and_then(|t| t.hi_seq);
+                if let Some(acc) = self.listener_mut(listener_id) {
+                    acc.heard_hi = hi.or(acc.heard_hi);
+                }
+                return;
+            }
+            ListenerStep::Merged {
+                older_lag,
+                newer_lag,
+            } => {
+                let older = self
+                    .tick_at_lag(older_lag)
+                    .and_then(|t| t.lo_seq.and(t.hi_seq));
+                let newer_tick = self.tick_at_lag(newer_lag);
+                let newer = newer_tick.and_then(|t| t.lo_seq);
+                let hi = newer_tick.and_then(|t| t.hi_seq);
+                let pair = match (older, newer) {
+                    (Some(older), Some(newer)) => Some((older, newer)),
+                    (Some(s), None) | (None, Some(s)) => Some((s, s)),
+                    (None, None) => None,
+                };
+                let acc = self.listener_mut(listener_id).expect("listener entry");
+                acc.heard_hi = hi.or(acc.heard_hi);
+                pair.map(|(older, newer)| AccountingEntry {
+                    reason: AccountingReason::Merged,
+                    seqs: AccountingSeqs::Pair { older, newer },
+                })
+            }
+            ListenerStep::Skipped { lag, .. } => {
+                // Everything consumed after the last heard tick and before the landing tick
+                // (or before the oldest held tick when the landing tick is gone too).
+                let (end, hi) = match self.tick_at_lag(lag) {
+                    Some(t) => (t.hi_before(), t.hi_seq),
+                    None => {
+                        let end = self.history.front().and_then(HistoryTick::hi_before);
+                        (end, end)
+                    }
+                };
+                let acc = self.listener_mut(listener_id).expect("listener entry");
+                let first = acc.heard_hi.map_or(0, |h| h + 1);
+                acc.heard_hi = hi.or(acc.heard_hi);
+                match end {
+                    Some(last) if last >= first => Some(AccountingEntry {
+                        reason: AccountingReason::Skipped,
+                        seqs: AccountingSeqs::Range { first, last },
+                    }),
+                    _ => None,
+                }
+            }
+        };
+        if let (Some(entry), Some(acc)) = (entry, self.listener_mut(listener_id)) {
+            push_accounting(&mut acc.log, entry);
+        }
+    }
+
+    fn listener_mut(&mut self, listener_id: &str) -> Option<&mut ListenerAccounting> {
+        if !self.listeners.contains_key(listener_id) {
+            self.listeners
+                .insert(listener_id.to_string(), ListenerAccounting::default());
+        }
+        self.listeners.get_mut(listener_id)
     }
 }
 
@@ -105,6 +223,8 @@ pub struct MixGraph {
     groups: HashMap<String, HashSet<ParticipantId>>,
     /// participant → group_id
     member_group: HashMap<ParticipantId, String>,
+    /// Test accounting on (off by default, see [`Self::set_accounting`]).
+    accounting_enabled: bool,
 }
 
 impl Default for MixGraph {
@@ -127,6 +247,7 @@ impl Default for MixGraph {
             distance_params: DistanceParams::default(),
             groups: HashMap::new(),
             member_group: HashMap::new(),
+            accounting_enabled: false,
         }
     }
 }
@@ -140,12 +261,29 @@ impl MixGraph {
     /// Registers a participant input slot.
     pub fn add_input(&mut self, participant_id: impl Into<ParticipantId>) {
         let id = participant_id.into();
-        self.inputs.entry(id).or_insert_with(SourceSlot::new);
+        let accounting = self.accounting_enabled;
+        self.inputs
+            .entry(id)
+            .or_insert_with(|| SourceSlot::new(accounting));
+    }
+
+    /// Turns the test accounting of [`Self::accounting_log`] on or off for every source, also
+    /// for sources added later. Off by default: production never writes the rings nor tracks
+    /// what each listener heard. Internal, test-only.
+    #[doc(hidden)]
+    pub fn set_accounting(&mut self, enabled: bool) {
+        self.accounting_enabled = enabled;
+        for slot in self.inputs.values_mut() {
+            slot.queue.set_accounting(enabled);
+        }
     }
 
     /// Removes a participant input slot and related mute / pose / group state.
     pub fn remove_input(&mut self, participant_id: &str) {
         self.inputs.remove(participant_id);
+        for slot in self.inputs.values_mut() {
+            slot.listeners.remove(participant_id);
+        }
         self.listener_ticks.remove(participant_id);
         self.global_mute.remove(participant_id);
         self.poses.remove(participant_id);
@@ -450,9 +588,10 @@ impl MixGraph {
             self.clock = Some(now);
         }
         let id = participant_id.into();
+        let accounting = self.accounting_enabled;
         self.inputs
             .entry(id)
-            .or_insert_with(SourceSlot::new)
+            .or_insert_with(|| SourceSlot::new(accounting))
             .queue
             .push(frame, now);
     }
@@ -469,17 +608,53 @@ impl MixGraph {
         self.inputs.get(participant_id).map(|slot| SourceStats {
             listener_catchup_compressed: slot.listener_catchup_compressed,
             listener_skipped: slot.listener_skipped,
+            listener_repeated: slot.listener_repeated,
             ..slot.queue.stats()
         })
+    }
+
+    /// Pushed frames of `source_id` that `listener_id` did not hear on its own, oldest first
+    /// per origin: the queue's merges (slimming, overflow; they apply to every listener) and
+    /// this listener's merges and skips. Bounded rings of
+    /// [`crate::elastic::ACCOUNTING_LOG_CAPACITY`] entries each.
+    ///
+    /// Internal test accounting for the continuity tests, not a product API. Empty unless
+    /// [`Self::set_accounting`] turned it on.
+    #[doc(hidden)]
+    pub fn accounting_log(&self, listener_id: &str, source_id: &str) -> Vec<AccountingEntry> {
+        let Some(slot) = self.inputs.get(source_id) else {
+            return Vec::new();
+        };
+        let mut out: Vec<AccountingEntry> = slot.queue.accounting_log().copied().collect();
+        if let Some(acc) = slot.listeners.get(listener_id) {
+            out.extend(acc.log.iter().copied());
+        }
+        out
+    }
+
+    /// Highest push seq of `source_id` at or before the last tick `listener_id` heard of it
+    /// (alone, merged or as a skip landing); `None` before its first such render or with the
+    /// accounting off. Internal test accounting: the continuity tests wait on it to know the
+    /// listener has rendered past a burst's last frame.
+    #[doc(hidden)]
+    pub fn accounting_heard_hi(&self, listener_id: &str, source_id: &str) -> Option<u64> {
+        self.inputs
+            .get(source_id)?
+            .listeners
+            .get(listener_id)?
+            .heard_hi
     }
 
     /// Advances the media clock to `now`: pops one frame per elapsed 20 ms tick from every
     /// source into its current snapshot (catching up when late, capped at
     /// `MAX_CATCHUP_TICKS`).
     ///
-    /// A longer gap (an idle period) resyncs the clock to `now` and processes exactly one
-    /// tick: frames queued meanwhile play in order on the following ticks, and any backlog
-    /// is slimmed by the queue's shrink rule (counted as compressed, never skipped).
+    /// A longer gap (an idle period or a stall) resyncs the clock to the newest grid point at
+    /// or before `now` and processes exactly one tick: frames queued meanwhile play in order
+    /// on the following ticks, and any backlog is slimmed by the queue's shrink rule (counted
+    /// as compressed, never skipped). Keeping the 20 ms grid keeps every listener's render
+    /// phase: a clock set to `now` would take the phase of whichever listener rendered first,
+    /// and another listener's next slot would map onto the tick it just heard.
     pub fn advance_to(&mut self, now: Instant) {
         let Some(clock) = self.clock else {
             self.clock = Some(now);
@@ -490,20 +665,19 @@ impl MixGraph {
         if ticks == 0 {
             return;
         }
-        let run = if ticks > MAX_CATCHUP_TICKS {
-            self.clock = Some(now);
-            1
-        } else {
-            self.clock = Some(clock + tick * ticks as u32);
-            ticks
-        };
+        self.clock = Some(clock + tick * ticks as u32);
+        let run = if ticks > MAX_CATCHUP_TICKS { 1 } else { ticks };
         for slot in self.inputs.values_mut() {
             for _ in 0..run {
-                let frame = slot.queue.pop();
+                let popped = slot.queue.pop_with_seqs();
                 if slot.history.len() == HISTORY_TICKS {
                     slot.history.pop_front();
                 }
-                slot.history.push_back(frame);
+                slot.history.push_back(HistoryTick {
+                    frame: popped.frame,
+                    lo_seq: popped.lo_seq,
+                    hi_seq: popped.hi_seq,
+                });
             }
         }
         self.tick_count += run;
@@ -580,6 +754,11 @@ impl MixGraph {
     /// `MAX_CATCHUP_TICKS` newer than the oldest held tick) jumps once to `newest`, as a merge
     /// per render could not catch up; a burst render further back hears the oldest held tick
     /// and catches up by merging; a render whose own tick is gone too renders silence.
+    ///
+    /// A render with no new tick (two renders at the same instant, or a burst slot whose tick
+    /// lies before the listener's cursor, `newest <= cursor`) repeats the last heard tick
+    /// ([`ListenerStep::Repeated`], counted as `listener_repeated`). A listener's first render
+    /// hears the newest tick and is never a repeat.
     fn next_listener_step(&mut self, listener_id: &str, now: Instant) -> ListenerStep {
         let tick = Duration::from_millis(u64::from(FRAME_MS));
         let behind = match self.clock {
@@ -591,6 +770,7 @@ impl MixGraph {
         };
         let newest = self.tick_count.saturating_sub(behind);
         let tick_count = self.tick_count;
+        let first_render = !self.listener_ticks.contains_key(listener_id);
         let cursor = self
             .listener_ticks
             .entry(listener_id.to_string())
@@ -616,8 +796,15 @@ impl MixGraph {
                 skipped,
             };
         }
+        if trailing == 0 && !first_render {
+            // No new tick for this render (also `newest < cursor`): repeat the last heard
+            // tick, counted.
+            return ListenerStep::Repeated {
+                lag: tick_count - *cursor,
+            };
+        }
         if trailing <= 1 {
-            // On time (or early): hear the next tick if there is one, else repeat the last.
+            // On time: hear the next tick (a first render hears the newest).
             if trailing == 1 {
                 *cursor += 1;
             }
@@ -676,9 +863,9 @@ impl MixGraph {
                 continue;
             }
             let raw = match step {
-                ListenerStep::Single { lag } | ListenerStep::Skipped { lag, .. } => {
-                    slot.frame_at_lag(lag)
-                }
+                ListenerStep::Single { lag }
+                | ListenerStep::Repeated { lag }
+                | ListenerStep::Skipped { lag, .. } => slot.frame_at_lag(lag),
                 ListenerStep::Merged {
                     older_lag,
                     newer_lag,
@@ -688,17 +875,28 @@ impl MixGraph {
             heard.push(participant_id.clone());
         }
 
-        // Listener-level accounting: a frame is never merged or skipped uncounted.
-        let (merged, skipped) = match step {
-            ListenerStep::Single { .. } => (0, 0),
-            ListenerStep::Merged { .. } => (1, 0),
-            ListenerStep::Skipped { skipped, .. } => (0, skipped),
+        // Listener-level accounting: a frame is never merged, skipped or repeated uncounted.
+        // A render with no new tick repeats the last heard tick, counted as
+        // `listener_repeated`.
+        let (merged, skipped, repeated) = match step {
+            ListenerStep::Single { .. } => (0, 0, 0),
+            ListenerStep::Repeated { .. } => (0, 0, 1),
+            ListenerStep::Merged { .. } => (1, 0, 0),
+            ListenerStep::Skipped { skipped, .. } => (0, skipped, 0),
         };
-        if merged + skipped > 0 {
+        if self.accounting_enabled {
+            for id in &heard {
+                if let Some(slot) = self.inputs.get_mut(id) {
+                    slot.account(listener_id, step);
+                }
+            }
+        }
+        if merged + skipped + repeated > 0 {
             for id in &heard {
                 if let Some(slot) = self.inputs.get_mut(id) {
                     slot.listener_catchup_compressed += merged;
                     slot.listener_skipped += skipped;
+                    slot.listener_repeated += repeated;
                 }
             }
             let n = heard.len() as u64;
@@ -707,6 +905,9 @@ impl MixGraph {
             }
             if skipped > 0 {
                 record_mix_frames(MixFrameOutcome::ListenerSkipped, skipped * n);
+            }
+            if repeated > 0 {
+                record_mix_frames(MixFrameOutcome::ListenerRepeated, repeated * n);
             }
         }
 
@@ -1968,8 +2169,8 @@ mod tests {
     #[test]
     fn listeners_with_different_render_phases_never_repeat_a_frame() {
         // Two listeners render 14 ms apart on their own timers. After an idle gap the
-        // later-phase one ("s") resyncs the clock first; the earlier-phase one ("l") then
-        // renders a slot that lies before the clock and must not play ahead of its time.
+        // later-phase one ("s") resyncs the clock first; the clock keeps its 20 ms grid, so
+        // the earlier-phase one ("l") is on time at its next slot and hears the newest tick.
         let mut graph = MixGraph::new();
         graph.add_input("talker");
         for l in ["s", "l"] {
@@ -1988,9 +2189,701 @@ mod tests {
             // "s" is due 14 ms after each "l" slot, but "l" fires first in the next slot.
             graph.render_output("s", t1 + ms(14 + 20 * k));
         }
-        let expected: Vec<i16> = std::iter::once(0)
-            .chain((0..5).map(|i| first_sample(&graph_pan(1_000 + 100 * i))))
+        let expected: Vec<i16> = (0..6)
+            .map(|i| first_sample(&graph_pan(1_000 + 100 * i)))
             .collect();
         assert_eq!(heard, expected, "one frame per slot, none repeated");
+    }
+
+    /// Every counter that may account for a frame a listener hears again (or never hears).
+    fn repeat_counters(graph: &MixGraph) -> [u64; 7] {
+        let s = graph.source_stats("talker").unwrap();
+        [
+            s.played,
+            s.concealed,
+            s.compressed,
+            s.overflow_compressed,
+            s.listener_catchup_compressed,
+            s.listener_skipped,
+            s.listener_repeated,
+        ]
+    }
+
+    /// Renders `listener` at `now` and records an uncounted repeat: the output is the
+    /// listener's previous (non-silent) output again, compared over all samples, and no
+    /// counter moved in this render. The whole frame is compared because a concealment frame
+    /// (the last frame replayed with a fade) starts with the same sample as that frame but
+    /// is a new tick, counted as `concealed` in whichever render popped it.
+    fn render_checked(
+        graph: &mut MixGraph,
+        listener: &str,
+        now: Instant,
+        last: &mut HashMap<String, Bytes>,
+        repeats: &mut Vec<String>,
+    ) {
+        let before = repeat_counters(graph);
+        let out = graph.render_output(listener, now);
+        let after = repeat_counters(graph);
+        let sample = first_sample(&out);
+        let silent = out.pcm.iter().all(|b| *b == 0);
+        let prev = last.insert(listener.to_string(), out.pcm.clone());
+        if !silent && prev.as_ref() == Some(&out.pcm) && before == after {
+            repeats.push(format!(
+                "{listener} at +{} ms repeated {sample}",
+                now.duration_since(t0()).as_millis()
+            ));
+        }
+    }
+
+    #[test]
+    fn a_second_render_in_the_same_tick_is_not_an_uncounted_repeat() {
+        // Distinct sample per tick: a frame heard twice shows as the same sample twice.
+        let value = |k: u64| 1_000 + 10 * k as i16;
+
+        // (a) One listener renders twice at the same `now`.
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        let mut last = HashMap::new();
+        let mut same_now = Vec::new();
+        for k in 0..10u64 {
+            let at = t0() + ms(20 * k);
+            graph.push_frame_at("talker", tone_frame(1, value(k)), at);
+            render_checked(&mut graph, "listener", at, &mut last, &mut same_now);
+        }
+        assert_ne!(
+            i16::from_le_bytes([last["listener"][0], last["listener"][1]]),
+            0,
+            "the talker is heard before the second render"
+        );
+        render_checked(
+            &mut graph,
+            "listener",
+            t0() + ms(180),
+            &mut last,
+            &mut same_now,
+        );
+
+        // (b) Bunched renders after a stall, as the native mix pump writes them
+        // (`PumpScheduler::plan_tick`: the newest four due slots at their own slot times).
+        // Two listeners on one graph: "l" on the 20 ms grid, "s" 14 ms later. A 300 ms stall
+        // resets the media clock (more than MAX_CATCHUP_TICKS behind); "s" runs its burst
+        // first, then "l" runs its burst.
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        for l in ["s", "l"] {
+            graph.set_listener_sources(l, &["talker".to_string()]);
+        }
+        let mut last = HashMap::new();
+        let mut bunched = Vec::new();
+        for k in 0..20u64 {
+            let at = t0() + ms(20 * k);
+            graph.push_frame_at("talker", tone_frame(1, value(k)), at);
+            render_checked(&mut graph, "l", at, &mut last, &mut bunched);
+            render_checked(&mut graph, "s", at + ms(14), &mut last, &mut bunched);
+        }
+        // Stall: slots 20..=35 fall due at once; the sender's frames arrive bunched.
+        let resume = t0() + ms(20 * 35 + 15);
+        for k in 20..36u64 {
+            graph.push_frame_at("talker", tone_frame(1, value(k)), resume);
+        }
+        for k in 32..36u64 {
+            render_checked(
+                &mut graph,
+                "s",
+                t0() + ms(20 * k + 14),
+                &mut last,
+                &mut bunched,
+            );
+        }
+        for k in 32..36u64 {
+            render_checked(&mut graph, "l", t0() + ms(20 * k), &mut last, &mut bunched);
+        }
+        for k in 36..44u64 {
+            let at = t0() + ms(20 * k);
+            graph.push_frame_at("talker", tone_frame(1, value(k)), at);
+            render_checked(&mut graph, "l", at, &mut last, &mut bunched);
+            render_checked(&mut graph, "s", at + ms(14), &mut last, &mut bunched);
+        }
+
+        assert!(
+            same_now.is_empty() && bunched.is_empty(),
+            "uncounted repeats: same now {same_now:?}, bunched after a stall {bunched:?}"
+        );
+    }
+
+    #[test]
+    fn newest_before_cursor_is_counted() {
+        // Three pumps on staggered phases (0, 7 and 14 ms). After a stall "c" writes its burst
+        // first and resyncs the clock; "a" planned its burst earlier, so its first slots lie
+        // before the resync point (`newest < cursor`): no new tick for them.
+        let value = |k: u64| 1_000 + 10 * k as i16;
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        let pumps = [("a", 0u64), ("b", 7), ("c", 14)];
+        for (id, _) in pumps {
+            graph.set_listener_sources(id, &["talker".to_string()]);
+        }
+        let mut last = HashMap::new();
+        let mut repeats = Vec::new();
+        for k in 0..20u64 {
+            let at = t0() + ms(20 * k);
+            graph.push_frame_at("talker", tone_frame(1, value(k)), at);
+            for (id, phase) in pumps {
+                render_checked(&mut graph, id, at + ms(phase), &mut last, &mut repeats);
+            }
+        }
+        let resume = t0() + ms(20 * 35 + 15);
+        for k in 20..36u64 {
+            graph.push_frame_at("talker", tone_frame(1, value(k)), resume);
+        }
+        let before = graph.source_stats("talker").unwrap().listener_repeated;
+        for (id, phase, slots) in [("c", 14, 32..36u64), ("a", 0, 30..34), ("b", 7, 32..36)] {
+            for k in slots {
+                render_checked(
+                    &mut graph,
+                    id,
+                    t0() + ms(20 * k + phase),
+                    &mut last,
+                    &mut repeats,
+                );
+            }
+        }
+        let repeated = graph.source_stats("talker").unwrap().listener_repeated - before;
+        assert!(
+            repeated > 0,
+            "a burst slot before the cursor repeats, counted"
+        );
+        assert!(repeats.is_empty(), "uncounted repeats: {repeats:?}");
+    }
+
+    #[test]
+    fn first_render_of_a_listener_is_not_a_repeat() {
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        for l in ["a", "b"] {
+            graph.set_listener_sources(l, &["talker".to_string()]);
+        }
+        for k in 0..5u64 {
+            let at = t0() + ms(20 * k);
+            graph.push_frame_at("talker", tone_frame(1, 1_000 + 10 * k as i16), at);
+            graph.render_output("a", at);
+        }
+        // "b" joins in the tick "a" just rendered: it hears that tick for the first time.
+        graph.render_output("b", t0() + ms(80));
+        assert_eq!(graph.source_stats("talker").unwrap().listener_repeated, 0);
+    }
+
+    /// Join semantics at a talkspurt start, as in the session-pod continuity run (two pumps on
+    /// one graph, mix-minus): "s" talks and also renders its own mix just before each 20 ms
+    /// grid boundary; "l" renders 0.3 ms after the boundary. Three frames arrive in one push.
+    /// `l_rendered_before` says whether "l" rendered once before the push. Returns the first
+    /// samples "l" heard (from its first render on), its accounting log of "s", and whether
+    /// its cursor sat on the newest tick after its first render.
+    fn run_join_at_onset(l_rendered_before: bool) -> (Vec<i16>, Vec<AccountingEntry>, bool) {
+        let mut graph = MixGraph::new();
+        graph.set_accounting(true);
+        graph.add_input("s");
+        graph.add_input("l");
+        graph.set_listener_sources("s", &["l".to_string()]);
+        graph.set_listener_sources("l", &["s".to_string()]);
+        // The listener's warm-up frame sets the media clock grid at t0.
+        graph.push_frame_at("l", tone_frame(1, 7), t0());
+        let s_at = |k: u64| t0() + ms(20 * k) - Duration::from_micros(200);
+        let l_at = |k: u64| t0() + ms(20 * k) + Duration::from_micros(300);
+        let mut heard = Vec::new();
+        for k in 1..=5u64 {
+            graph.render_output("s", s_at(k));
+            if l_rendered_before && k == 5 {
+                heard.push(first_sample(&graph.render_output("l", l_at(k))));
+            }
+        }
+        // Onset: markers 0, 1, 2 (amplitudes 1000, 1100, 1200) in one 60 ms packet.
+        let push = t0() + ms(101);
+        for i in 0..3i16 {
+            graph.push_frame_at("s", tone_frame(1, 1_000 + 100 * i), push);
+        }
+        let mut cursor_on_newest = false;
+        for k in 6..=9u64 {
+            graph.render_output("s", s_at(k));
+            heard.push(first_sample(&graph.render_output("l", l_at(k))));
+            if k == 6 {
+                cursor_on_newest = graph.listener_ticks.get("l") == Some(&graph.tick_count);
+            }
+        }
+        (heard, graph.accounting_log("l", "s"), cursor_on_newest)
+    }
+
+    /// Documentation test, green on current code: it pins join semantics rather than a bug.
+    /// A listener's first render hears the newest tick only (cursor = newest, logged as
+    /// nothing). Ticks another listener's render popped before it are not part of its stream:
+    /// they are neither heard nor named by the accounting. The session-pod continuity test lost
+    /// markers 0-1 this way when its burst started before the listener's pump first rendered
+    /// (a test-setup race, fixed there by waiting for that first render). A change to these
+    /// semantics must fail here.
+    #[test]
+    fn a_listener_joining_after_the_onset_tick_hears_from_the_newest_tick() {
+        let marker = |i: i16| first_sample(&graph_pan(1_000 + 100 * i));
+        // The queue runs dry after the 3 frames (a concealment, logged); nothing else.
+        let lost = |log: &[AccountingEntry]| -> Vec<AccountingEntry> {
+            log.iter()
+                .filter(|e| e.reason != AccountingReason::Concealed)
+                .cloned()
+                .collect()
+        };
+        let (heard, log, cursor_on_newest) = run_join_at_onset(false);
+        assert!(
+            cursor_on_newest,
+            "a first render puts the cursor on the newest tick"
+        );
+        assert_eq!(
+            heard[0],
+            marker(1),
+            "first render hears the newest tick (marker 1)"
+        );
+        assert_eq!(heard[1], marker(2));
+        assert!(
+            !heard.contains(&marker(0)),
+            "marker 0 was popped before the join"
+        );
+        assert!(lost(&log).is_empty(), "the join names nothing: {log:?}");
+
+        // The same onset after one earlier render of "l": every marker is heard alone.
+        let (heard, log, _) = run_join_at_onset(true);
+        // heard[0] is the render before the push; the next three renders hear the markers.
+        assert_eq!(heard[1..4], [marker(0), marker(1), marker(2)]);
+        assert!(lost(&log).is_empty(), "{log:?}");
+    }
+
+    /// Two pumps 14 ms apart in phase ("l" at 0, "s" at 14 ms) through 20 stalls of
+    /// 200-400 ms (fixed seed). After each stall every pump writes the newest four due slots
+    /// at their own slot times (`PumpScheduler::plan_tick`), in a random order unless
+    /// `s_first`; the sender's frames arrive bunched. Returns the talker's stats, the
+    /// uncounted repeats and how many bursts "l" wrote first.
+    fn run_stalled_pumps(s_first: bool) -> (SourceStats, Vec<String>, u64) {
+        let value = |k: u64| 1_000 + 10 * (k % 2_000) as i16;
+        let mut seed: u64 = 0x5eed_0004;
+        let mut rand = |lo: u64, hi: u64| {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            lo + (seed >> 33) % (hi - lo + 1)
+        };
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        let pumps = [("l", 0u64), ("s", 14u64)];
+        for (id, _) in pumps {
+            graph.set_listener_sources(id, &["talker".to_string()]);
+        }
+        let mut next_slot = [0u64; 2];
+        let mut next_push = 0u64;
+        let mut last = HashMap::new();
+        let mut repeats = Vec::new();
+        let mut l_first = 0;
+        let mut wall = 0u64;
+        for _ in 0..20 {
+            let stall_at = wall + 20 * rand(10, 30);
+            // Paced until the stall: every event in time order, a push before a render.
+            loop {
+                let push_at = 20 * next_push;
+                let (p, at) = (0..2)
+                    .map(|p| (p, 20 * next_slot[p] + pumps[p].1))
+                    .min_by_key(|&(_, at)| at)
+                    .unwrap();
+                if push_at.min(at) >= stall_at {
+                    break;
+                }
+                if push_at <= at {
+                    let frame = tone_frame(1, value(next_push));
+                    graph.push_frame_at("talker", frame, t0() + ms(push_at));
+                    next_push += 1;
+                } else {
+                    render_checked(
+                        &mut graph,
+                        pumps[p].0,
+                        t0() + ms(at),
+                        &mut last,
+                        &mut repeats,
+                    );
+                    next_slot[p] += 1;
+                }
+            }
+            let resume = stall_at + rand(200, 400);
+            while 20 * next_push <= resume {
+                let frame = tone_frame(1, value(next_push));
+                graph.push_frame_at("talker", frame, t0() + ms(resume));
+                next_push += 1;
+            }
+            // Drawn in both modes so the stall schedule is the same.
+            let drawn = rand(0, 1) as usize;
+            let first = if s_first { 1 } else { drawn };
+            if first == 0 {
+                l_first += 1;
+            }
+            for p in [first, 1 - first] {
+                let (id, phase) = pumps[p];
+                let due_end = (resume - phase) / 20 + 1;
+                for k in next_slot[p].max(due_end.saturating_sub(4))..due_end {
+                    render_checked(
+                        &mut graph,
+                        id,
+                        t0() + ms(20 * k + phase),
+                        &mut last,
+                        &mut repeats,
+                    );
+                }
+                next_slot[p] = next_slot[p].max(due_end);
+            }
+            wall = resume;
+        }
+        (graph.source_stats("talker").unwrap(), repeats, l_first)
+    }
+
+    #[test]
+    fn stalled_pumps_on_two_phases_never_repeat() {
+        // Random burst order: when "l" writes its burst first, it resyncs the clock on its own
+        // grid point, and the resync processes one tick. The oldest slot of the burst "s"
+        // writes next can lie before that grid point (resume 0-13 ms after a grid point), so
+        // no tick exists for it: that render repeats the last heard tick, counted as
+        // `listener_repeated`. At most one such render per stall where "l" wrote first; with
+        // this seed it happens twice (resume 5 and 6 ms after a grid point).
+        let (stats, repeats, l_first) = run_stalled_pumps(false);
+        assert!(repeats.is_empty(), "uncounted repeats: {repeats:?}");
+        assert!(
+            stats.listener_repeated <= l_first,
+            "{stats:?} l first {l_first}"
+        );
+        assert_eq!(stats.listener_repeated, 2, "{stats:?}");
+
+        // "s" first, same stall schedule: the grid kept by the resync leaves a tick for
+        // every burst slot of both pumps, so no render repeats.
+        let (stats, repeats, _) = run_stalled_pumps(true);
+        assert!(repeats.is_empty(), "uncounted repeats: {repeats:?}");
+        assert_eq!(stats.listener_repeated, 0, "{stats:?}");
+    }
+
+    fn skipped_seqs(log: &[AccountingEntry]) -> HashSet<u64> {
+        log.iter()
+            .filter_map(|e| match (e.reason, e.seqs) {
+                (AccountingReason::Skipped, AccountingSeqs::Range { first, last }) => {
+                    Some(first..=last)
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    #[test]
+    fn accounting_names_every_frame_the_listener_skipped() {
+        // As `listener_returning_after_a_history_overrun_jumps_once`: frame k has push seq k.
+        let mut graph = MixGraph::new();
+        graph.set_accounting(true);
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        graph.set_listener_sources("driver", &["talker".to_string()]);
+        let table: HashMap<i16, u64> = (0..62u64)
+            .map(|k| (first_sample(&graph_pan(marker_amp(k))), k))
+            .collect();
+        let mut heard: HashSet<u64> = HashSet::new();
+        for slot in 0..=60u64 {
+            graph.push_frame_at(
+                "talker",
+                tone_frame(1, marker_amp(slot)),
+                t0() + ms(20 * slot),
+            );
+            graph.render_output("driver", t0() + ms(20 * slot + 3));
+            if (1..=10).contains(&slot) || (40..=60).contains(&slot) {
+                let out = graph.render_output("listener", t0() + ms(20 * slot + 7));
+                heard.extend(indices_in(&out, &table));
+            }
+        }
+        let first = *heard.iter().min().unwrap();
+        let last = *heard.iter().max().unwrap();
+        let unheard: HashSet<u64> = (first..=last).filter(|k| !heard.contains(k)).collect();
+        let log = graph.accounting_log("listener", "talker");
+        let skipped = skipped_seqs(&log);
+        let stats = graph.source_stats("talker").unwrap();
+        assert!(stats.listener_skipped > 0, "scenario must skip: {stats:?}");
+        assert_eq!(skipped, unheard, "{log:?}");
+        assert!(heard.is_disjoint(&skipped), "{log:?}");
+        assert!(
+            graph.accounting_log("driver", "talker").is_empty(),
+            "the on-time listener missed nothing"
+        );
+    }
+
+    /// Push seqs named by a merged pair (either side may be the one not heard).
+    fn merged_sides(log: &[AccountingEntry]) -> HashSet<u64> {
+        log.iter()
+            .filter_map(|e| match (e.reason, e.seqs) {
+                (AccountingReason::Merged, AccountingSeqs::Pair { older, newer }) => {
+                    Some([older, newer])
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect()
+    }
+
+    /// Listener on time for slots 1-10, absent for 11-39, one render `behind` ticks behind the
+    /// clock at slot 40, then on time up to 60 (frame k has push seq k). Returns the heard
+    /// indices, the listener's log, `listener_skipped` before and after the late render, and
+    /// what the late render alone logged against what it must log.
+    #[allow(clippy::type_complexity)]
+    fn run_late_return(
+        behind: u64,
+    ) -> (
+        HashSet<u64>,
+        Vec<AccountingEntry>,
+        u64,
+        u64,
+        (Vec<AccountingEntry>, Vec<AccountingEntry>),
+    ) {
+        let mut graph = MixGraph::new();
+        graph.set_accounting(true);
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        graph.set_listener_sources("driver", &["talker".to_string()]);
+        let table: HashMap<i16, u64> = (0..62u64)
+            .map(|k| (first_sample(&graph_pan(marker_amp(k))), k))
+            .collect();
+        let mut heard: HashSet<u64> = HashSet::new();
+        let (mut before, mut after) = (0, 0);
+        // The on-time driver hears one tick per slot: `driver_heard[s]` is the tick of slot s.
+        let mut driver_heard: Vec<Option<u64>> = Vec::new();
+        let mut late = (Vec::new(), Vec::new());
+        let (mut log_len, mut first) = (0, 0);
+        for slot in 0..=60u64 {
+            graph.push_frame_at(
+                "talker",
+                tone_frame(1, marker_amp(slot)),
+                t0() + ms(20 * slot),
+            );
+            let out = graph.render_output("driver", t0() + ms(20 * slot + 3));
+            driver_heard.push(indices_in(&out, &table).first().copied());
+            if slot == 40 {
+                log_len = graph.accounting_log("listener", "talker").len();
+                first = heard.iter().max().unwrap() + 1;
+            }
+            let at = if slot == 40 {
+                before = graph.source_stats("talker").unwrap().listener_skipped;
+                Some(20 * slot + 7 - 20 * behind)
+            } else if (1..=10).contains(&slot) || (41..=60).contains(&slot) {
+                Some(20 * slot + 7)
+            } else {
+                None
+            };
+            if let Some(at) = at {
+                let out = graph.render_output("listener", t0() + ms(at));
+                heard.extend(indices_in(&out, &table));
+            }
+            if slot == 40 {
+                after = graph.source_stats("talker").unwrap().listener_skipped;
+                // The oldest held tick at slot 40 is the one the driver heard at slot 23
+                // (HISTORY_TICKS - 1 = 17 slots earlier): the late render skips everything
+                // after the last heard frame up to just before it.
+                let oldest_held = driver_heard[40 - (HISTORY_TICKS - 1)].unwrap();
+                late = (
+                    graph.accounting_log("listener", "talker")[log_len..].to_vec(),
+                    vec![AccountingEntry {
+                        reason: AccountingReason::Skipped,
+                        seqs: AccountingSeqs::Range {
+                            first,
+                            last: oldest_held - 1,
+                        },
+                    }],
+                );
+            }
+        }
+        (
+            heard,
+            graph.accounting_log("listener", "talker"),
+            before,
+            after,
+            late,
+        )
+    }
+
+    fn assert_every_unheard_frame_named(heard: &HashSet<u64>, log: &[AccountingEntry]) {
+        let skipped = skipped_seqs(log);
+        assert!(heard.is_disjoint(&skipped), "heard and skipped: {log:?}");
+        let named: HashSet<u64> = skipped.union(&merged_sides(log)).copied().collect();
+        let first = *heard.iter().min().unwrap();
+        let last = *heard.iter().max().unwrap();
+        let missing: Vec<u64> = (first..=last)
+            .filter(|k| !heard.contains(k) && !named.contains(k))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "unheard, not named: {missing:?} {log:?}"
+        );
+    }
+
+    #[test]
+    fn accounting_skip_to_oldest_held_names_every_unheard_frame() {
+        // 12 ticks behind: the landing tick is held and `newest - oldest_held` is below
+        // MAX_CATCHUP_TICKS, so the render hears the oldest held tick.
+        let (heard, log, before, after, (logged, expected)) = run_late_return(12);
+        assert!(
+            after > before,
+            "the late render must skip ({before} -> {after})"
+        );
+        assert_eq!(logged, expected, "the late render's own entry");
+        assert_every_unheard_frame_named(&heard, &log);
+    }
+
+    #[test]
+    fn accounting_skip_beyond_history_names_every_unheard_frame() {
+        // 20 ticks behind: the landing tick is older than the history (`newest < oldest_held`),
+        // so the render plays silence.
+        let (heard, log, before, after, (logged, expected)) = run_late_return(20);
+        assert!(
+            after > before,
+            "the late render must skip ({before} -> {after})"
+        );
+        assert_eq!(logged, expected, "the late render's own entry");
+        assert_every_unheard_frame_named(&heard, &log);
+    }
+
+    #[test]
+    fn accounting_off_records_nothing_and_allocates_no_ring() {
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        // Overflow and compress at the queue, then a listener that merges and skips.
+        for k in 0..60u64 {
+            graph.push_frame_at("talker", tone_frame(1, marker_amp(k)), t0());
+        }
+        for slot in 1..=60u64 {
+            graph.render_output("a", t0() + ms(20 * slot));
+            if ![20, 21, 30, 31, 32, 40].contains(&slot) && !(45..55).contains(&slot) {
+                graph.render_output("b", t0() + ms(20 * slot + 7));
+            }
+        }
+        let stats = graph.source_stats("talker").unwrap();
+        assert!(stats.overflow_compressed > 0, "{stats:?}");
+        assert!(stats.compressed > 0, "{stats:?}");
+        assert!(stats.listener_catchup_compressed > 0, "{stats:?}");
+        assert!(stats.listener_skipped > 0, "{stats:?}");
+        assert!(graph.accounting_log("a", "talker").is_empty());
+        assert!(graph.accounting_log("b", "talker").is_empty());
+        let slot = graph.inputs.get("talker").unwrap();
+        assert_eq!(slot.queue.accounting_capacity(), 0, "queue ring allocated");
+        assert!(slot.listeners.is_empty(), "listener accounting allocated");
+    }
+
+    #[test]
+    fn accounting_heard_hi_follows_the_last_tick_the_listener_heard() {
+        let mut graph = MixGraph::new();
+        graph.set_accounting(true);
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        assert_eq!(graph.accounting_heard_hi("listener", "talker"), None);
+        for i in 0..3i16 {
+            graph.push_frame_at("talker", tone_frame(1, 1_000 + 100 * i), t0());
+        }
+        let mut his = Vec::new();
+        for k in 1..=5u64 {
+            graph.render_output("listener", t0() + ms(20 * k));
+            his.push(graph.accounting_heard_hi("listener", "talker"));
+        }
+        // Prefill, then seqs 0, 1, 2 one per tick; a concealment after the last keeps it.
+        assert_eq!(his.last().copied().flatten(), Some(2), "{his:?}");
+        assert!(his.windows(2).all(|w| w[0] <= w[1]), "{his:?}");
+        assert_eq!(graph.accounting_heard_hi("other", "talker"), None);
+    }
+
+    #[test]
+    fn accounting_logs_each_listener_merge_as_one_pair() {
+        let mut graph = MixGraph::new();
+        graph.set_accounting(true);
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        graph.set_listener_sources("driver", &["talker".to_string()]);
+        let table: HashMap<i16, u64> = (0..80u64)
+            .map(|k| (first_sample(&graph_pan(marker_amp(k))), k))
+            .collect();
+        let mut merged_outputs: Vec<(u64, u64)> = Vec::new();
+        for slot in 0..=70u64 {
+            graph.push_frame_at(
+                "talker",
+                tone_frame(1, marker_amp(slot)),
+                t0() + ms(20 * slot),
+            );
+            graph.render_output("driver", t0() + ms(20 * slot + 3));
+            if ![20, 21, 40, 41].contains(&slot) {
+                let out = graph.render_output("listener", t0() + ms(20 * slot + 7));
+                if let [a, b] = indices_in(&out, &table)[..] {
+                    merged_outputs.push((a, b));
+                }
+            }
+        }
+        let stats = graph.source_stats("talker").unwrap();
+        let pairs: Vec<(u64, u64)> = graph
+            .accounting_log("listener", "talker")
+            .iter()
+            .map(|e| match (e.reason, e.seqs) {
+                (AccountingReason::Merged, AccountingSeqs::Pair { older, newer }) => (older, newer),
+                other => panic!("unexpected entry {other:?}"),
+            })
+            .collect();
+        assert!(stats.listener_catchup_compressed >= 2, "{stats:?}");
+        assert_eq!(pairs.len() as u64, stats.listener_catchup_compressed);
+        assert_eq!(pairs, merged_outputs);
+        assert!(pairs.iter().all(|(o, n)| *n == o + 1), "{pairs:?}");
+    }
+
+    #[test]
+    fn accounting_logs_queue_compress_and_overflow_for_every_listener() {
+        let mut graph = MixGraph::new();
+        graph.set_accounting(true);
+        graph.add_input("talker");
+        for k in 0..60u64 {
+            graph.push_frame_at("talker", tone_frame(1, marker_amp(k)), t0());
+        }
+        for slot in 1..=60u64 {
+            graph.render_output("a", t0() + ms(20 * slot));
+            graph.render_output("b", t0() + ms(20 * slot + 1));
+        }
+        let stats = graph.source_stats("talker").unwrap();
+        assert_eq!(stats.overflow_compressed, 10, "{stats:?}");
+        assert!(stats.compressed > 0, "{stats:?}");
+        let log_a = graph.accounting_log("a", "talker");
+        assert_eq!(log_a, graph.accounting_log("b", "talker"));
+        let count = |reason| log_a.iter().filter(|e| e.reason == reason).count() as u64;
+        assert_eq!(count(AccountingReason::Overflow), stats.overflow_compressed);
+        assert_eq!(count(AccountingReason::Compressed), stats.compressed);
+        // The first overflow merges the two oldest frames (seqs 0 and 1) when seq 50 arrives.
+        assert_eq!(log_a[0].seqs, AccountingSeqs::Pair { older: 0, newer: 1 });
+        // The drained queue then underruns: those entries are concealment positions.
+        assert!(log_a
+            .iter()
+            .all(|e| matches!(e.seqs, AccountingSeqs::Pair { .. })
+                || e.reason == AccountingReason::Concealed));
+    }
+
+    #[test]
+    fn concealment_records_only_its_position() {
+        let mut graph = MixGraph::new();
+        graph.set_accounting(true);
+        graph.add_input("talker");
+        for slot in 0..20u64 {
+            graph.push_frame_at(
+                "talker",
+                tone_frame(1, marker_amp(slot)),
+                t0() + ms(20 * slot),
+            );
+            graph.render_output("listener", t0() + ms(20 * slot + 3));
+        }
+        for slot in 20..30u64 {
+            graph.render_output("listener", t0() + ms(20 * slot + 3));
+        }
+        let stats = graph.source_stats("talker").unwrap();
+        assert!(stats.concealed >= 1, "{stats:?}");
+        // No frame is named as not heard: the log holds only the concealments' positions.
+        let log = graph.accounting_log("listener", "talker");
+        assert_eq!(log.len() as u64, stats.concealed, "{log:?}");
+        assert!(log.iter().all(|e| e.reason == AccountingReason::Concealed
+            && matches!(e.seqs, AccountingSeqs::After { after: Some(_) })));
     }
 }

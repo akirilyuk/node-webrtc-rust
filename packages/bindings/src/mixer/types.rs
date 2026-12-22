@@ -179,6 +179,51 @@ impl From<DistanceParams> for JsDistanceParams {
     }
 }
 
+/// @internal Test-only, not public API: one pushed frame range a listener did not hear on its
+/// own (see `AudioMixGraph.__testMixAccountingLog`).
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct JsMixAccountingEntry {
+    /// `merged` (late listener merge), `skipped` (listener jump), `compressed` (queue slimming),
+    /// `overflow` (queue at capacity) or `concealed` (a concealment frame, not a lost frame).
+    pub reason: String,
+    /// `pair`: `a` and `b` were merged into one frame, at most one of them may be missing from
+    /// what was heard. `range`: every push seq in `a..=b` was not heard. `concealed`: a
+    /// concealment frame played after push seq `a` (`a == b`; -1 before the first frame).
+    pub kind: String,
+    /// Push seq (0-based, the source's `pushed` count before that frame).
+    pub a: f64,
+    /// Push seq.
+    pub b: f64,
+}
+
+impl From<node_webrtc_rust_mixer::AccountingEntry> for JsMixAccountingEntry {
+    fn from(e: node_webrtc_rust_mixer::AccountingEntry) -> Self {
+        use node_webrtc_rust_mixer::{AccountingReason, AccountingSeqs};
+        let reason = match e.reason {
+            AccountingReason::Merged => "merged",
+            AccountingReason::Skipped => "skipped",
+            AccountingReason::Compressed => "compressed",
+            AccountingReason::Overflow => "overflow",
+            AccountingReason::Concealed => "concealed",
+        };
+        let (kind, a, b) = match e.seqs {
+            AccountingSeqs::Pair { older, newer } => ("pair", older as f64, newer as f64),
+            AccountingSeqs::Range { first, last } => ("range", first as f64, last as f64),
+            AccountingSeqs::After { after } => {
+                let at = after.map_or(-1.0, |s| s as f64);
+                ("concealed", at, at)
+            }
+        };
+        Self {
+            reason: reason.to_string(),
+            kind: kind.to_string(),
+            a,
+            b,
+        }
+    }
+}
+
 /// Per-source mix queue counters (see `AudioMixGraph.mixStats`).
 #[napi(object)]
 #[derive(Debug, Clone, Copy)]
@@ -200,6 +245,9 @@ pub struct JsMixStats {
     /// Popped frames a listener jumped over after a render more than 8 ticks late, or ticks
     /// no longer held in the mix history (a burst after a stall over 340 ms).
     pub listener_skipped: f64,
+    /// Renders with no new tick that repeated the listener's last heard frame (two renders in
+    /// one tick, or a burst slot before the listener's position).
+    pub listener_repeated: f64,
     /// Frames currently queued.
     pub depth: u32,
     /// Current adaptive target depth in frames (2 to 8).
@@ -217,6 +265,7 @@ impl From<SourceStats> for JsMixStats {
             decode_errors: s.decode_errors as f64,
             listener_catchup_compressed: s.listener_catchup_compressed as f64,
             listener_skipped: s.listener_skipped as f64,
+            listener_repeated: s.listener_repeated as f64,
             depth: s.depth as u32,
             target: s.target as u32,
         }

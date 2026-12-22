@@ -21,7 +21,10 @@ mod spatial;
 
 pub use bus::MixBus;
 pub use decode::{DecodeError, OpusDecoder};
-pub use elastic::{ElasticFrameQueue, SourceStats};
+pub use elastic::{
+    AccountingEntry, AccountingReason, AccountingSeqs, ElasticFrameQueue, SourceStats,
+    ACCOUNTING_LOG_CAPACITY,
+};
 pub use frame::{
     silence_frame, Frame, FrameBuffer, CHANNELS, FRAME_BYTES, FRAME_HOLD_MS, FRAME_MS,
     SAMPLES_PER_CHANNEL, SAMPLES_PER_FRAME, SAMPLE_RATE,

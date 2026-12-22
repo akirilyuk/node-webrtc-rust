@@ -16,10 +16,13 @@ import {
 } from './mix-three-client-helpers.js'
 import {
   analyseSequence,
+  attributeMissing,
   detectIndex,
   FrameMarkerGenerator,
   type DetectedIndex,
   type SequenceAnalysis,
+  type AccountingEntryLike,
+  type Attribution,
 } from './support/frame-marker.js'
 
 // Same-process loopback: do not set WEBRTC_NAT_1TO1_IPS (breaks ICE in CI).
@@ -123,6 +126,159 @@ async function waitForVoiceClientActive(
     await delay(50)
   }
   throw new Error(`timed out waiting for active voice client ${clientId}`)
+}
+
+/**
+ * Barrier before a burst: the listener's native mix pump has rendered at least once. A
+ * listener's first render hears the newest tick only (join semantics, pinned by the mixer test
+ * `a_listener_joining_after_the_onset_tick_hears_from_the_newest_tick`). The speaker's own
+ * pump renders on the same graph, so a burst sent before the listener's first render can have
+ * its onset ticks popped before the listener joins: lost and never logged (c5e/c5f evidence,
+ * markers 0-1 in about 1 run of 5). Production listeners join mid-stream the same way; audio
+ * before a listener's first render is not part of its stream, so that is not a loss.
+ */
+async function waitForListenerPumpFirstRender(
+  host: VoiceAgentSessionHost,
+  listenerClientId: string,
+  label: string,
+  timeoutMs = 15_000,
+): Promise<void> {
+  const graph = (
+    host.getClientMixer() as unknown as
+      | { graph?: { nativePumpStats?(id: string): { framesWritten: number } | null } }
+      | undefined
+  )?.graph
+  const pid = host.resolveParticipantId(listenerClientId)
+  if (typeof graph?.nativePumpStats !== 'function') {
+    throw new Error(`${label}: the listener's mixer has no native pump stats (native pump off?)`)
+  }
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const stats = graph.nativePumpStats(pid)
+    if (stats && stats.framesWritten >= 1) return
+    if (Date.now() > deadline) {
+      throw new Error(
+        `${label}: listener ${pid} native mix pump ${stats ? 'wrote no frame' : 'not running'} ` +
+          `within ${timeoutMs}ms`,
+      )
+    }
+    await delay(5)
+  }
+}
+
+type ClientMixer = NonNullable<ReturnType<VoiceAgentSessionHost['getClientMixer']>>
+
+/**
+ * The listener pump's write tee: every mixed frame the native pump writes to the listener's PC
+ * outbound, before the Opus encoder. The mixer continuity oracle judges this sequence (a mixer
+ * loss shows here; encoder, transport and receiver losses do not). The casts reach private
+ * fields (`peers[..].pcOutbound`, `graph.nativePumpStats`): ClientAudioMixer has no public
+ * accessor for either, and these are test-only reads.
+ */
+function attachListenerTee(mixer: ClientMixer, listenerPid: string, label: string) {
+  const outbound = (
+    mixer as unknown as { peers?: Map<string, { pcOutbound?: LocalAudioTrack }> }
+  ).peers?.get(listenerPid)?.pcOutbound
+  const stats = (
+    mixer as unknown as {
+      graph?: { nativePumpStats?(id: string): { framesWritten: number } | null }
+    }
+  ).graph?.nativePumpStats
+  if (!outbound || typeof stats !== 'function') {
+    throw new Error(`${label}: no native pump outbound or stats for listener ${listenerPid}`)
+  }
+  const written = () => stats.call((mixer as unknown as { graph: unknown }).graph, listenerPid)
+  const writtenNow = () => written()?.framesWritten ?? -1
+  const detected: DetectedIndex[] = []
+  const times: number[] = []
+  const t0 = performance.now()
+  outbound.setWriteSampleTee((data: Buffer) => {
+    times.push(Math.round(performance.now() - t0))
+    for (let off = 0; off + FRAME_BYTES <= data.length; off += FRAME_BYTES) {
+      detected.push(detectIndex(data.subarray(off, off + FRAME_BYTES)))
+    }
+  })
+  const written0 = writtenNow()
+  let detached = false
+  return {
+    detected,
+    times,
+    /**
+     * Barrier: the tee has seen every frame the pump has written so far (read in one tick).
+     * A tee that misses frames never catches up and fails loudly: the precondition of the
+     * oracle on this sequence is written == seen.
+     */
+    async catchUp(what: string, timeoutMs = DEADLINE_MS): Promise<void> {
+      const deadline = Date.now() + timeoutMs
+      for (;;) {
+        const w = writtenNow() - written0
+        if (detected.length >= w) return
+        if (Date.now() > deadline) {
+          throw new Error(`${what}: tee saw ${detected.length} of ${w} written frames`)
+        }
+        await delay(5)
+      }
+    },
+    /** Detaches the tee; returns written and seen at that tick. */
+    detach(): { written: number; seen: number } {
+      const out = { written: writtenNow() - written0, seen: detected.length }
+      if (!detached) outbound.setWriteSampleTee(null)
+      detached = true
+      return out
+    },
+  }
+}
+
+/** Stalled runs (MIX_FC_EXTERNAL_STALLS): the received stream is dumped, not asserted. */
+const EXTERNAL_STALLS = Boolean(process.env.MIX_FC_EXTERNAL_STALLS)
+
+/**
+ * End-of-burst barrier. It replaces a 500 ms quiet wait: a timing guess that ended a stalled
+ * run while the burst's tail was still queued in the mixer (c5f/batch/stall-1.log,
+ * listener-pump-holds: markers 134-149 missing at the pump output too). Waits until every marked
+ * frame is pushed, the speaker's source queue is empty and the listener has rendered past the
+ * last pushed seq (the mixer's accounting `heard_hi`). Fails loudly with the counters.
+ */
+async function waitForBurstDrained(
+  mixer: ClientMixer,
+  listenerPid: string,
+  speakerPid: string,
+  lastSeq: number,
+  label: string,
+  timeoutMs = DEADLINE_MS,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    const s = mixer.mixStats(speakerPid)
+    const heardHi = mixer.mixHeardHi(listenerPid, speakerPid)
+    if (s && s.pushed > lastSeq && s.depth === 0 && heardHi !== null && heardHi >= lastSeq) return
+    if (Date.now() > deadline) {
+      throw new Error(
+        `${label}: mix not drained within ${timeoutMs}ms ` +
+          JSON.stringify({
+            lastSeq,
+            pushed: s?.pushed,
+            played: s?.played,
+            depth: s?.depth,
+            heardHi,
+          }),
+      )
+    }
+    await delay(5)
+  }
+}
+
+/**
+ * Received side of the end of a burst: once the mixer has drained, the listener pump writes
+ * only silence, so END_SILENT_FRAMES silent frames received after that point mean the stream
+ * really ended (an `ended` armed earlier can fire inside a hold or a stall hole).
+ */
+async function waitForReceivedEnd(
+  recorder: ReturnType<typeof startListenerRecorder>,
+  label: string,
+): Promise<void> {
+  recorder.rearmEnd()
+  await withDeadline(recorder.ended, `${label}: received stream end after the mix drained`)
 }
 
 /** Deterministic PRNG (mulberry32) so jitter patterns are identical on every run. */
@@ -272,7 +428,6 @@ function startListenerRecorder(track: RemoteAudioTrack) {
   let seenMarker = false
   let trailingSilent = 0
   let stopped = false
-  let lastFrameAt = Date.now()
   let resolveEnded!: () => void
   let ended = new Promise<void>((resolve) => {
     resolveEnded = resolve
@@ -285,7 +440,6 @@ function startListenerRecorder(track: RemoteAudioTrack) {
   const loop = (async () => {
     while (!stopped) {
       const pcm = await track.readSample()
-      lastFrameAt = Date.now()
       for (let off = 0; off + FRAME_BYTES <= pcm.length; off += FRAME_BYTES) {
         const idx = detectIndex(pcm.subarray(off, off + FRAME_BYTES))
         detected.push(idx)
@@ -338,9 +492,9 @@ function startListenerRecorder(track: RemoteAudioTrack) {
         resolveEnded = resolve
       })
     },
-    /** Resolves once no frame has arrived for `ms` (a stream with no idle frames has ended). */
-    async quiet(ms: number): Promise<void> {
-      while (Date.now() - lastFrameAt < ms) await delay(25)
+    /** Whether marker `i` has been detected so far. */
+    heard(i: number): boolean {
+      return detected.includes(i)
     },
     async stop() {
       stopped = true
@@ -401,9 +555,12 @@ async function runDirectControl(pattern: SendPattern): Promise<SequenceAnalysis>
       const sending = sendMarkedFrames(micS, pattern)
       await withDeadline(recorder.firstMarker, 'control: first marker frame')
       await sending
+      // No mixer here: the control expects every marker, so the last one received is the end.
       await withDeadline(
-        Promise.race([recorder.ended, recorder.quiet(500)]),
-        'control: end of marked stream',
+        (async () => {
+          while (!recorder.heard(MARKED_FRAMES - 1)) await delay(5)
+        })(),
+        'control: last marker frame',
       )
     } finally {
       await recorder.stop()
@@ -422,7 +579,7 @@ async function runDirectControl(pattern: SendPattern): Promise<SequenceAnalysis>
   }
 }
 
-/** Output frames the mixer reports as merged: each swallows one marker index. */
+/** Output frames the mixer reports as merged (cumulative counters). */
 function mergedFrames(stats: MixStats | null): number {
   if (!stats) return 0
   return (
@@ -433,143 +590,144 @@ function mergedFrames(stats: MixStats | null): number {
   )
 }
 
+/** One burst of the speaker source, as the listener heard it and as the mixer accounted it. */
+interface BurstAccounting {
+  /** Source counters read before the burst's first write (a quiet point): `base.pushed` is the push seq of marker 0. */
+  base: MixStats
+  /** Marker frames sent in the burst. */
+  sent: number
+  /** Frames the mixer received for the burst (`pushed` at the end minus `base.pushed`). */
+  pushed: number
+  /** The mixer's accounting log for (listener, speaker) at the end of the burst. */
+  log: AccountingEntryLike[]
+  attribution: Attribution
+}
+
+/** What the bounds judge: the heard sequence, the burst's accounting and the cumulative totals. */
+interface CaseResult {
+  /** The received sequence (after encoder, transport and receiver). */
+  seq: SequenceAnalysis
+  burst: BurstAccounting
+  /** The mixer's output (the pump's write tee): what the mixer oracle judges. */
+  mix: { seq: SequenceAnalysis; burst: BurstAccounting }
+  /** Cumulative counters of the source at the end of the burst. */
+  totals: MixStats | null
+}
+
 /**
- * Same bar for every send pattern: the elastic mix queue must not lose a frame silently.
+ * Reads the accounting of one burst at its end and attributes every marker index the listener
+ * did not hear (`attributeMissing`).
+ */
+function accountBurst(
+  detected: readonly DetectedIndex[],
+  base: MixStats,
+  totals: MixStats | null,
+  log: AccountingEntryLike[] | null,
+  onsetInsertedFrames?: number,
+  codecSmear?: boolean,
+): BurstAccounting {
+  const entries = log ?? []
+  return {
+    base,
+    sent: MARKED_FRAMES,
+    pushed: (totals?.pushed ?? base.pushed) - base.pushed,
+    log: entries,
+    attribution: attributeMissing(detected, MARKED_FRAMES, base.pushed, entries, {
+      capStandIns: true,
+      onsetInsertedFrames,
+      codecSmear,
+    }),
+  }
+}
+
+/**
+ * Same bar for every send pattern: the mix must not lose a frame silently.
  *
  * The contract (plan 2026-10-11-mix-elastic-jitter-buffer) is "every pushed frame is played,
- * minus explicit, counted time-compression, and underruns are concealed and counted". When the
- * test process is starved of CPU the sender bunches or stalls, which legitimately triggers
- * both, so the bounds are derived from `mixStats` and not fixed constants:
- * - gaps <= compressed + overflowCompressed + listenerCatchupCompressed + listenerSkipped: a
- *   merged pair of frames absorbs one marker index, which `analyseSequence` reports as one gap;
- *   a listener that rendered late merges two popped ticks (`listenerCatchupCompressed`) or, far
- *   behind, jumps over some (`listenerSkipped`). This is the hole detector: the heard marker
- *   sequence is complete apart from frames the mixer accounts for. Anything beyond that is a
- *   frame that vanished silently (before the listener catch-up fix, a 100 ms stall of the
- *   pump left holes of 8 to 9 frames with every counter clean).
- * - duplicates <= concealed: a concealment frame is a faded repeat of the previous frame.
- * - ambiguous <= 5 + concealed + compressed + listenerCatchupCompressed + jumps: each concealed
- *   frame (faded) and each cross-faded merge is ambiguous (an ambiguous frame stands in for its
- *   missing index, see `analyseSequence`). The 5 covers the stream edges and a few
- *   frames no counter explains (a stalled run had two ambiguous frames in place of one source
- *   frame, twice, with `concealed` 1).
- *   A jump (`listenerSkipped`) splices two distant frames, and the frame at the splice is
- *   ambiguous. A jump skips at least MAX_CATCHUP_TICKS frames in the arms a pump normally
- *   reaches, which bounds the jump count.
- * - reordered 0, decodeErrors 0, pushed == played + compressed + overflowCompressed + depth:
- *   conservation, nothing silently overwritten. `analyseSequence` is given the merge count, so a
- *   long run of merged frames that steps the marker more than half its period ahead is read as
- *   forward and not as a backward jump, while an adjacent swap still counts.
- * - played >= 145 - 2 * merged: a merge costs two advancing markers (the absorbed index and the
- *   cross-faded frame itself, which is ambiguous). The 5 are the same edge and stall frames as in
- *   the ambiguous bound.
- * - The pump renders at its scheduled slot time (`renderOutput(id, atMs)`), so a late timer
- *   or a catch-up double render plays the next frame and never repeats the previous.
+ * minus explicit, counted time-compression, and underruns are concealed and counted". Counter
+ * budgets cannot judge that under host stalls: counters are read when the reader decodes a
+ * marker, frames after the mixer rendered it, and merges cannot be seen in the audio (the
+ * cross-fade is 10 ms, two markers 50 Hz apart are not separable in it, and Opus smears each
+ * frame into the next). So each missing frame is attributed individually (plan
+ * 2026-12-21-agent-start-during-stop-and-mix-repeat, chunk 5b):
+ * - Every pushed frame has a push seq; marker i of a burst is seq `base.pushed + i`. The mixer
+ *   logs, per (listener, source), every pushed frame that listener did not hear on its own: a
+ *   skip as a seq range, a merge (queue slimming, queue overflow, listener catch-up) as one
+ *   pair, either side of which may be the one heard. Concealment removes nothing.
+ * - lost == []: every marker index not heard is in a skip range, or in a pair whose other side
+ *   was heard; otherwise, within its gap, an ambiguous or interior-silent frame (a cross-fade,
+ *   a faded concealment) stands in for one missing index, as in `analyseSequence`, and a pair
+ *   with both sides missing then accounts for one of them. Anything left is a loss.
+ * - Stand-ins are capped (plan 2026-12-21, chunk 5c): an undecodable frame needs a cause. A gap
+ *   may use one stand-in per concealment the mixer logged inside it, per skip landing (range
+ *   entry) touching it, per merged output frame decoded as neither side (pairs of two seqs,
+ *   both unheard, stacked merges joined into one frame); each merge pair of two seqs also
+ *   lends one stand-in (Opus smear) to one index no pair explains within 2 seqs of it, in any
+ *   gap. Measured on 396 clean and stalled bursts,
+ *   standInsUsed exceeds `concealed + 2` by up to 47 (backlog drains through merges), so a cap
+ *   on concealments alone does not fit. Residual: a gap can hold own allowance its frames did
+ *   not need (an edge concealment, a stacked merge its pairs already explain), so a loss placed
+ *   right next to a stand-in run can still be absorbed: on the recorded batches 357/378 and
+ *   364/376 (clean) and 940/948 and 943/966 (stalled) of such loss5 injections and 344/348,
+ *   348/348, 384/386 and 364/364 of loss10 are caught; every loss5, loss10 and replay elsewhere
+ *   is caught (follow-up: lend smear and count edge concealments only after own allowance).
+ * - Two sequences (chunk 5f). The mixer oracle (everything below) judges the listener pump's
+ *   write tee, the mixer's output before the Opus encoder, in every run, clean and stalled;
+ *   its precondition is that the tee saw every frame the pump wrote. The received sequence
+ *   (after encoder, transport and receiver) gets the same checks in clean runs only: under
+ *   MIX_FC_EXTERNAL_STALLS the stall freezes the encoder, the transport and the receiver too, so
+ *   the received sequence is dumped (`SEQ`), not asserted.
+ * - Burst start (chunk 5f): at the tee nothing may precede marker 0 but the silence before the
+ *   burst's first write: no unknown frame and no missing onset marker without a logged cause.
+ *   The received sequence holds exactly one frame inserted after the mixer at the talkspurt
+ *   start (an ambiguous frame, never in the tee); it stands in for nothing. Any further unknown
+ *   frame there fails as `onsetExcess`. Each burst waits for the listener pump's first render,
+ *   so no onset tick is popped before the listener joins, and ends on a drained mix (every
+ *   frame pushed, the source queue empty, the listener past the last seq), not on a quiet time.
+ * - heardInSkipped == []: a heard marker named as skipped is a wrong log (a test bug).
+ * - pushed >= sent: the oracle assumes nothing is lost before the mixer pushes (loopback). Fewer
+ *   pushes is a transport loss, reported as such.
+ * - duplicates <= concealed + listenerRepeated (cumulative): a concealment frame is a faded
+ *   repeat of the previous frame, and a render with no new mix tick (two renders at the same
+ *   instant, or a burst slot whose tick lies before the listener's cursor) repeats the last
+ *   heard tick and is counted as `listenerRepeated`. The mixer does not promise never to
+ *   repeat; it promises to count each repeat.
+ * - reordered 0, span <= sent - 1, decodeErrors 0, pushed == played + compressed +
+ *   overflowCompressed + depth: order and conservation, nothing silently overwritten (on the
+ *   cumulative `totals`: an identity of the queue's books, not a budget). `analyseSequence` is
+ *   given the burst's merge count (counters at the end minus `base`), so a long run of merged
+ *   frames that steps the marker more than half its period ahead is read as forward.
  */
-function expectContinuous({ seq, stats }: { seq: SequenceAnalysis; stats: MixStats | null }): void {
-  const detail = JSON.stringify({ seq, stats })
-  expect(stats, detail).not.toBeNull()
-  const s = stats!
-  const merged = mergedFrames(s)
-  expect(seq.gaps, detail).toBeLessThanOrEqual(merged)
-  expect(seq.reordered, detail).toBe(0)
-  // A replay that the merge budget reads as a long forward step walks about one marker
-  // period too far.
-  expect(seq.span, detail).toBeLessThanOrEqual(MARKED_FRAMES - 1)
-  expect(seq.duplicates, detail).toBeLessThanOrEqual(s.concealed)
-  expect(seq.played, detail).toBeGreaterThanOrEqual(145 - 2 * merged)
-  expect(seq.ambiguous, detail).toBeLessThanOrEqual(
-    5 +
-      s.concealed +
-      s.compressed +
-      s.listenerCatchupCompressed +
-      Math.ceil(s.listenerSkipped / MAX_CATCHUP_TICKS),
+function expectContinuous({ seq, burst, mix, totals }: CaseResult): void {
+  const detail = JSON.stringify({ mix, seq, burst, totals })
+  expect(burst.pushed, `transport loss before the mixer: ${detail}`).toBeGreaterThanOrEqual(
+    burst.sent,
   )
-  expect(s.decodeErrors, detail).toBe(0)
+  expect(totals, detail).not.toBeNull()
+  const t = totals!
+  const sides: Array<[string, { seq: SequenceAnalysis; burst: BurstAccounting }]> = [
+    ['mixer output', mix],
+  ]
+  if (!EXTERNAL_STALLS) sides.push(['received', { seq, burst }])
+  for (const [side, r] of sides) {
+    const a = r.burst.attribution
+    expect(a.lost, `${side}: frames lost without a counted reason: ${detail}`).toEqual([])
+    expect(a.heardInSkipped, `${side}: heard markers logged as skipped: ${detail}`).toEqual([])
+    expect(a.onsetExcess, `${side}: unexplained frames at the burst start: ${detail}`).toBe(0)
+    expect(r.seq.reordered, `${side}: ${detail}`).toBe(0)
+    expect(r.seq.span, `${side}: ${detail}`).toBeLessThanOrEqual(burst.sent - 1)
+    expect(r.seq.duplicates, `${side}: ${detail}`).toBeLessThanOrEqual(
+      t.concealed + t.listenerRepeated,
+    )
+  }
+  expect(t.decodeErrors, detail).toBe(0)
   // `overflowCompressed` is not asserted to be 0: when the whole test process is starved for
   // about a second (a shared CI host), the source queue fills to its 50-frame capacity and the
-  // two oldest frames are merged. That is the same counted, cross-faded merge as `compressed`
-  // (it is in `mergedFrames` and in the conservation line below), so a hole beyond it still
-  // fails the gap and conservation checks. Run 39394607747: overflow 1, compressed 23, every
-  // other bound held.
-  expect(s.pushed, detail).toBeGreaterThanOrEqual(MARKED_FRAMES)
-  expect(s.pushed, detail).toBe(s.played + s.compressed + s.overflowCompressed + s.depth)
+  // two oldest frames are merged, logged as a pair like any other merge. Run 39394607747:
+  // overflow 1, compressed 23.
+  expect(t.pushed, detail).toBeGreaterThanOrEqual(MARKED_FRAMES)
+  expect(t.pushed, detail).toBe(t.played + t.compressed + t.overflowCompressed + t.depth)
 }
-
-/** The accounting-only subset of the bar, for runs whose source stream itself has a long hole. */
-function expectAccounted({ seq, stats }: { seq: SequenceAnalysis; stats: MixStats | null }): void {
-  const detail = JSON.stringify({ seq, stats })
-  expect(stats, detail).not.toBeNull()
-  const s = stats!
-  expect(seq.gaps, detail).toBeLessThanOrEqual(mergedFrames(s))
-  expect(seq.reordered, detail).toBe(0)
-  expect(seq.span, detail).toBeLessThanOrEqual(MARKED_FRAMES - 1)
-  expect(seq.duplicates, detail).toBeLessThanOrEqual(s.concealed)
-  expect(s.decodeErrors, detail).toBe(0)
-  expect(s.pushed, detail).toBe(s.played + s.compressed + s.overflowCompressed + s.depth)
-}
-
-describe('continuity bounds', () => {
-  it('a listener jump allows one more ambiguous frame (CI run 50477357862)', () => {
-    expectContinuous({
-      seq: {
-        played: 100,
-        gaps: 22,
-        duplicates: 0,
-        trailingDuplicates: 0,
-        reordered: 0,
-        ambiguous: 29,
-        silent: 18,
-        interiorSilence: 2,
-        firstIndexAt: 3,
-        span: 149,
-      },
-      stats: {
-        pushed: 151,
-        played: 131,
-        compressed: 20,
-        concealed: 3,
-        overflowCompressed: 0,
-        decodeErrors: 0,
-        listenerCatchupCompressed: 0,
-        listenerSkipped: 8,
-        depth: 0,
-        target: 2,
-      },
-    })
-  })
-
-  // A stalled run had two ambiguous frames in place of one source frame, twice: played 86 with 31
-  // merges. This is the same run with a third such pair.
-  it('three ambiguous pairs no counter explains are allowed', () => {
-    expectContinuous({
-      seq: {
-        played: 85,
-        gaps: 31,
-        duplicates: 0,
-        trailingDuplicates: 0,
-        reordered: 0,
-        ambiguous: 37,
-        silent: 16,
-        interiorSilence: 0,
-        firstIndexAt: 3,
-        span: 149,
-      },
-      stats: {
-        pushed: 151,
-        played: 120,
-        compressed: 31,
-        concealed: 1,
-        overflowCompressed: 0,
-        decodeErrors: 0,
-        listenerCatchupCompressed: 0,
-        listenerSkipped: 0,
-        depth: 0,
-        target: 2,
-      },
-    })
-  })
-})
 
 describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)', () => {
   let server: SignalingServer
@@ -604,7 +762,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
     pattern: SendPattern,
     caseKey: string = pattern,
     listenerHolds = 0,
-  ): Promise<{ seq: SequenceAnalysis; stats: MixStats | null; heldBacklogDepth?: number }> {
+  ): Promise<CaseResult & { heldBacklogDepth?: number }> {
     const ids = clientIds(caseKey)
     const [speaker, listener] = await connectAllOrCloseAll(
       [
@@ -623,6 +781,13 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       await listener.mic.writeSample(Buffer.alloc(960), 5)
       await waitForVoiceClientActive(pod, ids.speaker)
       await waitForVoiceClientActive(pod, ids.listener)
+      await waitForListenerPumpFirstRender(host!, ids.listener, caseKey)
+      // The mixer's accounting log is off by default (production never records it); the
+      // oracle needs it from before the first burst. Idempotent on the shared graph.
+      expect(
+        host!.getClientMixer()?.setMixAccounting(true),
+        `${caseKey}: native mix accounting`,
+      ).toBe(true)
 
       const mixer = host!.getClientMixer()
       const speakerParticipant = host!.resolveParticipantId(ids.speaker)
@@ -674,7 +839,19 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
             }
           : undefined
 
+      const speakerStats = () =>
+        host!.getClientMixer()?.mixStats(host!.resolveParticipantId(ids.speaker)) ?? null
+      const accountingLog = () =>
+        host!
+          .getClientMixer()
+          ?.mixAccountingLog(
+            host!.resolveParticipantId(ids.listener),
+            host!.resolveParticipantId(ids.speaker),
+          ) ?? null
+      const tee = attachListenerTee(mixer!, host!.resolveParticipantId(ids.listener), caseKey)
       const recorder = startListenerRecorder(listener.agentAudio)
+      const base = speakerStats()
+      expect(base, `${caseKey}: speaker stats before the burst`).toBeTruthy()
       const holdTimers: NodeJS.Timeout[] = []
       try {
         for (let h = 1; h <= listenerHolds; h++) {
@@ -692,15 +869,31 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           `${pattern}: first marker frame`,
         )
         await sending
-        recorder.rearmEnd()
-        await withDeadline(
-          Promise.race([recorder.ended, recorder.quiet(500)]),
-          `${pattern}: end of marked stream`,
+        await waitForBurstDrained(
+          mixer!,
+          host!.resolveParticipantId(ids.listener),
+          host!.resolveParticipantId(ids.speaker),
+          base!.pushed + MARKED_FRAMES - 1,
+          `${caseKey}: end of marked stream`,
         )
+        await waitForReceivedEnd(recorder, `${caseKey}: end of marked stream`)
+        await tee.catchUp(`${caseKey}: end of marked stream`)
       } finally {
         holdTimers.forEach(clearTimeout)
+        if (process.env.MIX_FC_DUMP) {
+          const s = speakerStats()
+          const heardHi = mixer?.mixHeardHi(
+            host!.resolveParticipantId(ids.listener),
+            host!.resolveParticipantId(ids.speaker),
+          )
+          console.log(
+            `STOPSTATS ${caseKey} ${JSON.stringify({ pushed: s?.pushed, played: s?.played, depth: s?.depth, heardHi })}`,
+          )
+        }
         if (listenerHolds > 0) mixer!.resumeAllMixPumps()
         await recorder.stop()
+        const teeMeta = tee.detach()
+        if (process.env.MIX_FC_DUMP) console.log(`TEEMETA ${caseKey} ${JSON.stringify(teeMeta)}`)
         if (process.env.MIX_FC_DUMP) {
           const counts = new Map<string, number>()
           for (const d of recorder.detected) counts.set(String(d), (counts.get(String(d)) ?? 0) + 1)
@@ -709,19 +902,32 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           )
         }
       }
-      const stats =
-        host!.getClientMixer()?.mixStats(host!.resolveParticipantId(ids.speaker)) ?? null
-      const result = analyseSequence(recorder.detected, {
-        mergedFrames: mergedFrames(stats),
-        listenerCatchupFrames: stats?.listenerCatchupCompressed ?? 0,
-        listenerSkippedFrames: stats?.listenerSkipped ?? 0,
-      })
-      // Machine-readable line for aggregating repeated runs.
-      if (process.env.MIX_FC_DUMP) {
-        console.log(`SEQ ${pattern} ${JSON.stringify(recorder.detected)}`)
+      const totals = speakerStats()
+      const burst = accountBurst(recorder.detected, base!, totals, accountingLog())
+      const counted = {
+        mergedFrames: mergedFrames(totals) - mergedFrames(base),
+        listenerCatchupFrames:
+          (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed,
+        listenerSkippedFrames: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped,
       }
-      console.log(`MIXSTATS ${JSON.stringify({ pattern, ...result, stats, heldBacklogDepth })}`)
-      return { seq: result, stats, heldBacklogDepth }
+      const result = analyseSequence(recorder.detected, counted)
+      const mix = {
+        seq: analyseSequence(tee.detected, counted),
+        burst: accountBurst(tee.detected, base!, totals, accountingLog(), 0, false),
+      }
+      // Machine-readable lines for aggregating repeated runs (and the evidence injector).
+      if (process.env.MIX_FC_DUMP) {
+        console.log(`SEQ ${caseKey} ${JSON.stringify(recorder.detected)}`)
+        console.log(`TEE ${caseKey} ${JSON.stringify(tee.detected)}`)
+        console.log(`TEETIMES ${caseKey} ${JSON.stringify(tee.times)}`)
+        console.log(
+          `ACCT ${caseKey} ${JSON.stringify({ base: base!.pushed, merged: mergedFrames(totals) - mergedFrames(base), catchup: (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed, skipped: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped, sent: burst.sent, pushed: burst.pushed, concealed: totals?.concealed, listenerRepeated: totals?.listenerRepeated, concealedBurst: (totals?.concealed ?? 0) - base!.concealed, standInsUsed: burst.attribution.standInsUsed, standInGaps: burst.attribution.standInGaps, log: burst.log })}`,
+        )
+      }
+      console.log(
+        `MIXSTATS ${JSON.stringify({ pattern, ...result, attribution: burst.attribution, mixAttribution: mix.burst.attribution, totals, heldBacklogDepth })}`,
+      )
+      return { seq: result, burst, mix, totals, heldBacklogDepth }
     } finally {
       closeClient(speaker)
       closeClient(listener)
@@ -741,7 +947,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
     caseKey: string,
     pauseMs: number,
   ): Promise<{
-    bursts: Array<{ seq: SequenceAnalysis; stats: MixStats | null; firstFrameMs: number }>
+    bursts: Array<CaseResult & { firstFrameMs: number }>
     resume: { beforeFirstPush: MixStats; afterFirstPush: MixStats }
   }> {
     const ids = clientIds(caseKey)
@@ -759,28 +965,48 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       await listener.mic.writeSample(Buffer.alloc(960), 5)
       await waitForVoiceClientActive(pod, ids.speaker)
       await waitForVoiceClientActive(pod, ids.listener)
+      await waitForListenerPumpFirstRender(host!, ids.listener, caseKey)
+      // The mixer's accounting log is off by default (production never records it); the
+      // oracle needs it from before the first burst. Idempotent on the shared graph.
+      expect(
+        host!.getClientMixer()?.setMixAccounting(true),
+        `${caseKey}: native mix accounting`,
+      ).toBe(true)
 
       const speakerStats = () =>
         host!.getClientMixer()?.mixStats(host!.resolveParticipantId(ids.speaker)) ?? null
+      const accountingLog = () =>
+        host!
+          .getClientMixer()
+          ?.mixAccountingLog(
+            host!.resolveParticipantId(ids.listener),
+            host!.resolveParticipantId(ids.speaker),
+          ) ?? null
+      const tee = attachListenerTee(
+        host!.getClientMixer()!,
+        host!.resolveParticipantId(ids.listener),
+        caseKey,
+      )
       const recorder = startListenerRecorder(listener.agentAudio)
-      const results: Array<{
-        seq: SequenceAnalysis
-        stats: MixStats | null
-        firstFrameMs: number
-      }> = []
+      const results: Array<CaseResult & { firstFrameMs: number }> = []
       let resume: { beforeFirstPush: MixStats; afterFirstPush: MixStats } | undefined
       try {
         let from = 0
+        let teeFrom = 0
         for (let burst = 0; burst < 2; burst++) {
           let onFirstWritten: (() => Promise<void>) | undefined
+          let base = speakerStats()
           if (burst > 0) {
             await delay(pauseMs)
             from = recorder.nextStream()
+            await tee.catchUp(`${caseKey}: tee before burst ${burst}`)
+            teeFrom = tee.detected.length
             // The first push after the pause is the only one whose arrival gap spans the
             // pause, and host load can only make that gap longer. Hold the sender after its
             // first frame until that frame is in the source queue, so the queue state read
             // here follows exactly that one push on every host.
             const beforeFirstPush = speakerStats()
+            base = beforeFirstPush
             expect(
               beforeFirstPush,
               `${caseKey}: speaker stats before the second burst`,
@@ -822,23 +1048,54 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
           )
           const firstFrameMs = Date.now() - startedAt
           await sending
-          await withDeadline(
-            Promise.race([recorder.ended, recorder.quiet(500)]),
-            `${pattern}: burst ${burst} end of marked stream`,
+          await waitForBurstDrained(
+            host!.getClientMixer()!,
+            host!.resolveParticipantId(ids.listener),
+            host!.resolveParticipantId(ids.speaker),
+            base!.pushed + MARKED_FRAMES - 1,
+            `${caseKey}: burst ${burst} end of marked stream`,
           )
-          const stats = speakerStats()
-          const seq = analyseSequence(recorder.detected.slice(from), {
-            mergedFrames: mergedFrames(stats),
-            listenerCatchupFrames: stats?.listenerCatchupCompressed ?? 0,
-            listenerSkippedFrames: stats?.listenerSkipped ?? 0,
-          })
+          await waitForReceivedEnd(recorder, `${caseKey}: burst ${burst} end of marked stream`)
+          await tee.catchUp(`${caseKey}: burst ${burst} end of marked stream`)
+          if (process.env.MIX_FC_DUMP) {
+            const s = speakerStats()
+            console.log(
+              `STOPSTATS ${caseKey}-burst${burst} ${JSON.stringify({ pushed: s?.pushed, played: s?.played, depth: s?.depth })}`,
+            )
+          }
+          // Each burst is attributed from its own base seq (read before its first write).
+          expect(base, `${caseKey}: speaker stats before burst ${burst}`).toBeTruthy()
+          const totals = speakerStats()
+          const detected = recorder.detected.slice(from)
+          const accounting = accountBurst(detected, base!, totals, accountingLog())
+          const counted = {
+            mergedFrames: mergedFrames(totals) - mergedFrames(base),
+            listenerCatchupFrames:
+              (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed,
+            listenerSkippedFrames: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped,
+          }
+          const seq = analyseSequence(detected, counted)
+          const teeSlice = tee.detected.slice(teeFrom)
+          const mix = {
+            seq: analyseSequence(teeSlice, counted),
+            burst: accountBurst(teeSlice, base!, totals, accountingLog(), 0, false),
+          }
           console.log(
-            `MIXSTATS ${JSON.stringify({ pattern: `${caseKey}-burst${burst}`, ...seq, firstFrameMs, stats, resume: burst > 0 ? resume : undefined })}`,
+            `MIXSTATS ${JSON.stringify({ pattern: `${caseKey}-burst${burst}`, ...seq, firstFrameMs, attribution: accounting.attribution, totals, resume: burst > 0 ? resume : undefined })}`,
           )
-          results.push({ seq, stats, firstFrameMs })
+          if (process.env.MIX_FC_DUMP) {
+            console.log(`SEQ ${caseKey}-burst${burst} ${JSON.stringify(detected)}`)
+            console.log(`TEE ${caseKey}-burst${burst} ${JSON.stringify(teeSlice)}`)
+            console.log(
+              `ACCT ${caseKey}-burst${burst} ${JSON.stringify({ base: base!.pushed, merged: mergedFrames(totals) - mergedFrames(base), catchup: (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed, skipped: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped, sent: accounting.sent, pushed: accounting.pushed, concealed: totals?.concealed, listenerRepeated: totals?.listenerRepeated, concealedBurst: (totals?.concealed ?? 0) - base!.concealed, standInsUsed: accounting.attribution.standInsUsed, standInGaps: accounting.attribution.standInGaps, log: accounting.log })}`,
+            )
+          }
+          results.push({ seq, burst: accounting, mix, totals, firstFrameMs })
         }
       } finally {
         await recorder.stop()
+        const teeMeta = tee.detach()
+        if (process.env.MIX_FC_DUMP) console.log(`TEEMETA ${caseKey} ${JSON.stringify(teeMeta)}`)
       }
       expect(resume, `${caseKey}: no first push observed after the pause`).toBeDefined()
       return { bursts: results, resume: resume! }
@@ -869,7 +1126,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       // more than half the marker period of 40 used at first, and read as a backward jump
       // (`reordered` 13 to 17 on every run).
       const r = await runCase('paced-stall-300ms')
-      expect(r.stats!.compressed, JSON.stringify(r)).toBeGreaterThanOrEqual(10)
+      expect(r.totals!.compressed, JSON.stringify(r)).toBeGreaterThanOrEqual(10)
       expectContinuous(r)
     },
   )
@@ -889,11 +1146,19 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       const detail = JSON.stringify(r)
       // Precondition first: the queue was at capacity when the backlog had arrived.
       expect(r.heldBacklogDepth, detail).toBe(SOURCE_QUEUE_CAPACITY)
-      // The 1.2 s hole in the source stream is not a continuity failure of the mixer (the
-      // recorder sees it as interior silence), so only the accounting is asserted.
-      expect(r.stats!.overflowCompressed, detail).toBeGreaterThanOrEqual(1)
-      expect(r.stats!.listenerSkipped, detail).toBe(0)
-      expectAccounted(r)
+      // The 1.2 s hole in the source stream is interior silence in the recording; every
+      // marker is still attributed (the hole delays frames, it does not remove any).
+      expect(r.totals!.overflowCompressed, detail).toBeGreaterThanOrEqual(1)
+      // Precondition of the hold, on the case's totals. It holds only when the hold is the
+      // only stall: an external stall of the whole process (the evidence harness `stall.py`
+      // SIGSTOPs the vitest worker, native pumps included, for 20 to 350 ms) makes a pump skip
+      // slots and the listener jump once (8 ticks, counted as `listenerSkipped`; chunk 3 seeds 1
+      // and 4: gaps 22 <= 83 and 39 <= 78 merges, no loss). Such runs set
+      // MIX_FC_EXTERNAL_STALLS=1 and skip only this precondition; normal runs assert it.
+      if (process.env.MIX_FC_EXTERNAL_STALLS !== '1') {
+        expect(r.totals!.listenerSkipped, detail).toBe(0)
+      }
+      expectContinuous(r)
     },
   )
 
@@ -904,9 +1169,15 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       // Only the listener's pump is held; the speaker's keeps the media clock running, so the
       // listener falls too far behind to merge and jumps.
       const r = await runCase('paced', 'listener-pump-holds', 5)
-      expect(r.stats!.listenerSkipped, JSON.stringify(r)).toBeGreaterThanOrEqual(
-        5 * MAX_CATCHUP_TICKS,
-      )
+      // Precondition, asserted only without external stalls: a SIGSTOP of the whole process
+      // (stall.py, MIX_FC_EXTERNAL_STALLS=1) freezes the speaker's pump too, so during such a
+      // hold the listener does not fall more than 8 ticks behind and catches up by merging
+      // instead of jumping (chunk 5b seeds 3 and 7: 3 of 5 holds jumped, listenerSkipped 33/36).
+      if (process.env.MIX_FC_EXTERNAL_STALLS !== '1') {
+        expect(r.totals!.listenerSkipped, JSON.stringify(r)).toBeGreaterThanOrEqual(
+          5 * MAX_CATCHUP_TICKS,
+        )
+      }
       expectContinuous(r)
     },
   )
@@ -959,7 +1230,12 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
       })
       expect(resume.afterFirstPush.pushed - resume.beforeFirstPush.pushed, detail).toBe(1)
       expect(resume.afterFirstPush.target, detail).toBe(resume.beforeFirstPush.target)
-      expect(after!.stats!.target, detail).toBeLessThanOrEqual(3)
+      // Precondition, asserted only without external stalls: SIGSTOPs during the second burst
+      // (stall.py, MIX_FC_EXTERNAL_STALLS=1) are real arrival jitter and raise the estimate
+      // (chunk 5b seed 8: target 4); the pause itself is checked by the resume lines above.
+      if (process.env.MIX_FC_EXTERNAL_STALLS !== '1') {
+        expect(after!.totals!.target, detail).toBeLessThanOrEqual(3)
+      }
     },
   )
 })

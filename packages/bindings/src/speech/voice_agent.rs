@@ -61,8 +61,21 @@ pub struct JsVoiceAgent {
     stop_notify: Arc<Notify>,
     /// Set by `stop()`, cleared by `start()`: a late `next_speech_event` must not wait forever.
     stopped: AtomicBool,
+    /// Held around each native `start()`/`stop()` call and the `stopped` update after it, so the
+    /// flag is written in the order the native calls ran.
+    lifecycle: Mutex<()>,
+    /// `start()` calls that entered and did not return yet. `start()` clears `stopped` on entry;
+    /// after each native call `stopped` becomes `!is_running() && starts_pending == 0`, so it ends
+    /// as the last native call left the agent and a start still to run keeps it clear.
+    starts_pending: AtomicU64,
     /// Native inbound PCM loop task (see `start_native_inbound`).
     native_inbound: std::sync::Mutex<Option<InboundPumpHandles>>,
+    /// Test hook: notified when a `stop()` has entered, before its native call.
+    #[cfg(test)]
+    stop_entered_hook: Notify,
+    /// Test hook: notified when a `start()` must wait for `lifecycle`.
+    #[cfg(test)]
+    start_waiting_hook: Notify,
 }
 
 /// Moves every bus event into `tx` in order. The bus holds 256 events, so this must keep
@@ -128,7 +141,13 @@ impl JsVoiceAgent {
             events_lagged: Arc::new(AtomicU64::new(0)),
             stop_notify: Arc::new(Notify::new()),
             stopped: AtomicBool::new(false),
+            lifecycle: Mutex::new(()),
+            starts_pending: AtomicU64::new(0),
             native_inbound: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            stop_entered_hook: Notify::new(),
+            #[cfg(test)]
+            start_waiting_hook: Notify::new(),
         })
     }
 
@@ -173,28 +192,59 @@ impl JsVoiceAgent {
 
     #[napi]
     pub async fn start(&self, session_context: Option<JsVoiceSessionContext>) -> Result<()> {
+        self.starts_pending.fetch_add(1, Ordering::SeqCst);
+        // Cleared on entry: a consumer that awaits `next_speech_event` while the start runs keeps
+        // waiting for the new session's events.
         self.stopped.store(false, Ordering::SeqCst);
         // Spawned here (not in the constructor, which may run outside the runtime).
         let init = self.forwarder_init.lock().ok().and_then(|mut g| g.take());
         if let Some((rx, tx)) = init {
             napi::bindgen_prelude::spawn(forward_events(rx, tx, Arc::clone(&self.events_lagged)));
         }
-        self.inner
+        let lifecycle = match self.lifecycle.try_lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                #[cfg(test)]
+                self.start_waiting_hook.notify_one();
+                self.lifecycle.lock().await
+            }
+        };
+        let result = self
+            .inner
             .start(session_context.map(Into::into))
             .await
-            .map_err(speech_err)
+            .map_err(speech_err);
+        self.starts_pending.fetch_sub(1, Ordering::SeqCst);
+        // A failed start leaves the agent stopped: a waiting consumer ends, unless another
+        // `start()` entered meanwhile.
+        self.update_stopped();
+        drop(lifecycle);
+        result
+    }
+
+    /// Under `lifecycle`, after a native call: `stopped` follows the agent unless a `start()` is
+    /// still to run; wakes a waiting `next_speech_event` when it became true.
+    fn update_stopped(&self) {
+        let stopped = !self.inner.is_running() && self.starts_pending.load(Ordering::SeqCst) == 0;
+        let was = self.stopped.swap(stopped, Ordering::SeqCst);
+        if stopped && !was {
+            self.stop_notify.notify_waiters();
+        }
     }
 
     #[napi]
     pub async fn stop(&self) -> Result<()> {
+        #[cfg(test)]
+        self.stop_entered_hook.notify_one();
         if let Ok(mut slot) = self.native_inbound.lock() {
             if let Some(handles) = slot.take() {
                 handles.abort();
             }
         }
+        let lifecycle = self.lifecycle.lock().await;
         let result = self.inner.stop().await.map_err(speech_err);
-        self.stopped.store(true, Ordering::SeqCst);
-        self.stop_notify.notify_waiters();
+        self.update_stopped();
+        drop(lifecycle);
         result
     }
 
@@ -536,6 +586,7 @@ mod tests {
     use node_webrtc_rust_speech::{SpeechEvent, SpeechEventBus};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Arc;
+    use tokio::sync::Notify;
 
     #[tokio::test]
     async fn forwarder_delivers_a_burst_beyond_bus_capacity_in_order() {
@@ -571,6 +622,338 @@ mod tests {
             assert_eq!(event.text.as_deref(), Some(expected.to_string().as_str()));
         }
         assert_eq!(lagged.load(Ordering::Relaxed), 0);
+    }
+
+    fn mock_agent() -> super::JsVoiceAgent {
+        agent_with(crate::speech::registry::default_vendor_registry())
+    }
+
+    /// Next provider `start`: notifies `.0`, waits for `.1`, then fails when `.2` is set.
+    type StartHold = Arc<std::sync::Mutex<Option<(Arc<Notify>, Arc<Notify>, bool)>>>;
+
+    struct HeldStt {
+        hold: StartHold,
+    }
+
+    #[async_trait::async_trait]
+    impl node_webrtc_rust_speech::pipeline::SttProvider for HeldStt {
+        fn vendor_name(&self) -> &'static str {
+            "held-start"
+        }
+        async fn start(&mut self) -> node_webrtc_rust_speech::SpeechResult<()> {
+            let hold = self.hold.lock().unwrap().take();
+            if let Some((entered, go, fail)) = hold {
+                entered.notify_one();
+                go.notified().await;
+                if fail {
+                    return Err(node_webrtc_rust_speech::SpeechError::Stt(
+                        "scripted start failure".into(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        async fn stop(&mut self) -> node_webrtc_rust_speech::SpeechResult<()> {
+            Ok(())
+        }
+        async fn push_audio(
+            &mut self,
+            _pcm: bytes::Bytes,
+        ) -> node_webrtc_rust_speech::SpeechResult<()> {
+            Ok(())
+        }
+        async fn poll_transcript(
+            &mut self,
+        ) -> node_webrtc_rust_speech::SpeechResult<
+            Option<node_webrtc_rust_speech::pipeline::SttTranscript>,
+        > {
+            Ok(None)
+        }
+        async fn finalize_utterance(&mut self) -> node_webrtc_rust_speech::SpeechResult<()> {
+            Ok(())
+        }
+    }
+
+    struct HeldFactory {
+        hold: StartHold,
+    }
+
+    impl node_webrtc_rust_speech::pipeline::VendorFactory for HeldFactory {
+        fn create_stt(
+            &self,
+            _config: &node_webrtc_rust_speech::SttConfig,
+        ) -> node_webrtc_rust_speech::SpeechResult<
+            Box<dyn node_webrtc_rust_speech::pipeline::SttProvider>,
+        > {
+            Ok(Box::new(HeldStt {
+                hold: Arc::clone(&self.hold),
+            }))
+        }
+        fn create_tts(
+            &self,
+            config: &node_webrtc_rust_speech::config::TtsConfig,
+        ) -> node_webrtc_rust_speech::SpeechResult<Box<dyn node_webrtc_rust_speech::TtsProvider>>
+        {
+            node_webrtc_rust_speech::pipeline::VendorFactory::create_tts(
+                &node_webrtc_rust_vendor_mock::MockFactory,
+                config,
+            )
+        }
+    }
+
+    /// An attached agent whose STT provider starts can be held (and failed) by the test.
+    async fn held_agent() -> (Arc<super::JsVoiceAgent>, StartHold) {
+        use node_webrtc_rust_speech::config::{SttVendor, TtsVendor};
+        let hold: StartHold = Arc::new(std::sync::Mutex::new(None));
+        let mut registry = node_webrtc_rust_speech::VendorRegistry::new();
+        registry.register_stt(
+            SttVendor::Mock,
+            Arc::new(HeldFactory {
+                hold: Arc::clone(&hold),
+            }),
+        );
+        registry.register_tts(
+            TtsVendor::Mock,
+            Arc::new(node_webrtc_rust_vendor_mock::MockFactory),
+        );
+        let js = Arc::new(agent_with(Arc::new(registry)));
+        js.inner
+            .attach(
+                Arc::new(|| Ok(None)),
+                Arc::new(|_pcm: bytes::Bytes, _ms: u32| Ok(())),
+            )
+            .await
+            .unwrap();
+        (js, hold)
+    }
+
+    /// Feeds speech so the agent emits a `VadTriggered`.
+    async fn feed_speech(js: &super::JsVoiceAgent) {
+        let loud: Vec<u8> = (0..1920)
+            .flat_map(|_| (i16::MAX / 3).to_le_bytes())
+            .collect();
+        for _ in 0..20 {
+            js.inner
+                .process_inbound_pcm(bytes::Bytes::from(loud.clone()), 20)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// Reads events until a `VadTriggered` (true) or `null` (false).
+    async fn next_until_vad(js: &super::JsVoiceAgent) -> bool {
+        use crate::speech::types::JsSpeechEventType;
+        loop {
+            match js.next_speech_event().await.unwrap() {
+                Some(e) if matches!(e.event_type, JsSpeechEventType::VadTriggered) => return true,
+                Some(_) => {}
+                None => return false,
+            }
+        }
+    }
+
+    /// A `nextSpeechEvent` awaited while `start()` is in flight (after an earlier `stop()`)
+    /// stays pending and then gets the new session's events; it does not resolve `null`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn next_speech_event_during_start_waits_for_the_new_session() {
+        let (js, hold) = held_agent().await;
+        js.start(None).await.unwrap();
+        js.stop().await.unwrap();
+        let (entered, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *hold.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&go), false));
+        let starting = Arc::clone(&js);
+        let start = tokio::spawn(async move { starting.start(None).await });
+        entered.notified().await;
+        let consuming = Arc::clone(&js);
+        let consumer = tokio::spawn(async move { next_until_vad(&consuming).await });
+        go.notify_one();
+        start.await.unwrap().unwrap();
+        feed_speech(&js).await;
+        let found = tokio::time::timeout(std::time::Duration::from_secs(10), consumer)
+            .await
+            .expect("an event within 10 s")
+            .unwrap();
+        assert!(found, "nextSpeechEvent resolved null during start()");
+        js.stop().await.unwrap();
+    }
+
+    /// A start that fails leaves the agent stopped: a pending `nextSpeechEvent` resolves `null`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_start_ends_a_pending_next_speech_event() {
+        let (js, hold) = held_agent().await;
+        let (entered, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *hold.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&go), true));
+        let starting = Arc::clone(&js);
+        let start = tokio::spawn(async move { starting.start(None).await });
+        entered.notified().await;
+        let consuming = Arc::clone(&js);
+        let consumer = tokio::spawn(async move { next_until_vad(&consuming).await });
+        go.notify_one();
+        assert!(start.await.unwrap().is_err());
+        assert!(!js.inner.is_running());
+        let found = tokio::time::timeout(std::time::Duration::from_secs(10), consumer)
+            .await
+            .expect("nextSpeechEvent resolved after the failed start")
+            .unwrap();
+        assert!(!found, "no event after a failed start");
+    }
+
+    fn agent_with(registry: Arc<node_webrtc_rust_speech::VendorRegistry>) -> super::JsVoiceAgent {
+        use node_webrtc_rust_speech::config::{
+            SttConfig, SttVendor, TtsConfig, TtsVendor, VadConfig, VoiceAgentConfig,
+        };
+        let config = VoiceAgentConfig {
+            stt: Some(SttConfig {
+                provider: SttVendor::Mock,
+                model: None,
+                model_path: None,
+                language: Some("en".into()),
+                api_key: None,
+                endpoint: None,
+                transport: None,
+            }),
+            tts: Some(TtsConfig {
+                provider: TtsVendor::Mock,
+                model: None,
+                model_path: None,
+                voice: None,
+                api_key: None,
+                endpoint: None,
+                sentence_case: Default::default(),
+                transport: None,
+            }),
+            vad: VadConfig {
+                enabled: true,
+                threshold: 0.05,
+                min_speech_duration_ms: 40,
+                min_silence_duration_ms: 40,
+                ..VadConfig::default()
+            },
+            ..Default::default()
+        };
+        let agent = node_webrtc_rust_speech::VoiceAgent::new(config, registry).unwrap();
+        let bus_rx = agent.subscribe_events();
+        let (events_tx, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        // The forwarder runs on the test runtime instead of the napi one.
+        tokio::spawn(forward_events(
+            bus_rx,
+            events_tx,
+            Arc::new(AtomicU64::new(0)),
+        ));
+        super::JsVoiceAgent {
+            inner: agent,
+            state: Arc::new(tokio::sync::Mutex::new(super::VoiceAgentState {
+                callback_wired: false,
+                outbound: None,
+            })),
+            events_rx: Arc::new(tokio::sync::Mutex::new(events_rx)),
+            forwarder_init: std::sync::Mutex::new(None),
+            events_lagged: Arc::new(AtomicU64::new(0)),
+            stop_notify: Arc::new(tokio::sync::Notify::new()),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            lifecycle: tokio::sync::Mutex::new(()),
+            starts_pending: AtomicU64::new(0),
+            native_inbound: std::sync::Mutex::new(None),
+            stop_entered_hook: Notify::new(),
+            start_waiting_hook: Notify::new(),
+        }
+    }
+
+    /// `start()` called while `stop()` runs waits for the stop (lifecycle lock of the agent).
+    /// Afterwards the agent runs, so `next_speech_event` must keep delivering the new
+    /// session's events instead of resolving `null` once the queue is empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn start_during_stop_keeps_next_speech_event_open() {
+        use crate::speech::types::JsSpeechEventType;
+        let js = Arc::new(mock_agent());
+        js.inner
+            .attach(
+                Arc::new(|| Ok(None)),
+                Arc::new(|_pcm: bytes::Bytes, _ms: u32| Ok(())),
+            )
+            .await
+            .unwrap();
+        js.start(None).await.unwrap();
+
+        let (entered, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (hook_entered, hook_go) = (Arc::clone(&entered), Arc::clone(&go));
+        js.inner.set_stop_stt_actor_hook(Some(Arc::new(move || {
+            let (entered, go) = (Arc::clone(&hook_entered), Arc::clone(&hook_go));
+            Box::pin(async move {
+                entered.notify_one();
+                go.notified().await;
+            })
+        })));
+        let stopping = Arc::clone(&js);
+        let stop = tokio::spawn(async move { stopping.stop().await });
+        entered.notified().await;
+        js.inner.set_stop_stt_actor_hook(None);
+        let starting = Arc::clone(&js);
+        let start = tokio::spawn(async move { starting.start(None).await });
+        // The start waits for the stop (wrapper lock, held around the native stop).
+        js.start_waiting_hook.notified().await;
+        go.notify_one();
+        stop.await.unwrap().unwrap();
+        start.await.unwrap().unwrap();
+        assert!(js.inner.is_running());
+
+        let feeding = Arc::clone(&js);
+        let feed = tokio::spawn(async move {
+            let loud: Vec<u8> = (0..1920)
+                .flat_map(|_| (i16::MAX / 3).to_le_bytes())
+                .collect();
+            for _ in 0..20 {
+                feeding
+                    .inner
+                    .process_inbound_pcm(bytes::Bytes::from(loud.clone()), 20)
+                    .await
+                    .unwrap();
+            }
+        });
+        let found = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                match js.next_speech_event().await.unwrap() {
+                    Some(e) if matches!(e.event_type, JsSpeechEventType::VadTriggered) => {
+                        return true
+                    }
+                    Some(_) => {}
+                    None => return false,
+                }
+            }
+        })
+        .await
+        .expect("an event within 10 s");
+        feed.await.unwrap();
+        assert!(
+            found,
+            "next_speech_event resolved null while the new session runs"
+        );
+        js.stop().await.unwrap();
+    }
+
+    /// `stop()` enters first, `start()` second, but the native agent runs the start first and
+    /// the stop second (the test holds the stop between its entry and its native call). The
+    /// agent ends stopped, so `stopped` must say so.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    // The held `native_inbound` guard is the barrier that holds the stop.
+    #[allow(clippy::await_holding_lock)]
+    async fn stop_entered_before_start_but_run_after_it_leaves_the_flag_set() {
+        let (js, _hold) = held_agent().await;
+        // The stop waits right after its entry, before its native call.
+        let slot = js.native_inbound.lock().unwrap();
+        let stopping = Arc::clone(&js);
+        let stop = tokio::spawn(async move { stopping.stop().await });
+        // Forced order: the stop has entered before the start enters.
+        js.stop_entered_hook.notified().await;
+        js.start(None).await.unwrap();
+        assert!(js.inner.is_running());
+        drop(slot);
+        stop.await.unwrap().unwrap();
+        assert!(!js.inner.is_running(), "the stop ran last");
+        assert!(
+            js.stopped.load(Ordering::SeqCst),
+            "the agent is stopped but `stopped` is false"
+        );
     }
 
     #[test]

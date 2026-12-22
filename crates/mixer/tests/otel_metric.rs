@@ -62,6 +62,15 @@ fn mix_frames_counter_matches_source_stats_by_outcome() {
     for k in 0..4u64 {
         graph.render_output("l", t0 + Duration::from_millis(20 + 160 * k));
     }
+    // Paced renders until the listener has caught up (it trails by up to 8 ticks and catches
+    // up one per render), then two renders at the same instant: the second finds no new tick
+    // (listener_repeated).
+    for k in 0..10u64 {
+        graph.render_output("l", t0 + Duration::from_millis(520 + 20 * k));
+    }
+    for _ in 0..2 {
+        graph.render_output("l", t0 + Duration::from_millis(720));
+    }
 
     let (sa, sb, sc) = (a.stats(), b.stats(), graph.source_stats("c").expect("c"));
     let expected: HashMap<&str, u64> = HashMap::from([
@@ -73,6 +82,7 @@ fn mix_frames_counter_matches_source_stats_by_outcome() {
             sc.listener_catchup_compressed,
         ),
         ("listener_skipped", sc.listener_skipped),
+        ("listener_repeated", sc.listener_repeated),
         (
             "overflow_compressed",
             sa.overflow_compressed + sb.overflow_compressed + sc.overflow_compressed,
@@ -87,6 +97,7 @@ fn mix_frames_counter_matches_source_stats_by_outcome() {
     );
     assert!(expected["listener_catchup_compressed"] > 0);
     assert!(expected["listener_skipped"] > 0);
+    assert!(expected["listener_repeated"] > 0);
     assert_eq!(expected["decode_error"], 2);
 
     provider.force_flush().expect("flush");
@@ -117,5 +128,5 @@ fn mix_frames_counter_matches_source_stats_by_outcome() {
     for (outcome, want) in expected {
         assert_eq!(got.get(outcome).copied(), Some(want), "outcome {outcome}");
     }
-    assert_eq!(got.len(), 7);
+    assert_eq!(got.len(), 8);
 }

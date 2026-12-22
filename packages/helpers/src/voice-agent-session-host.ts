@@ -374,7 +374,7 @@ export const MIX_REQUIRES_VOICE_PLUS_DATA =
 export const MIX_GROUPS_REQUIRE_VOICE = 'Mix groups require voice or voice+data (not data-only)'
 
 export const REALTIME_AND_VOICE_CONFIG_EXCLUSIVE =
-  'Set either voiceConfig (pipeline) or realtimeConfig/realtimeConfigForPeer (speech-to-speech), not both'
+  'Set either voiceConfig (pipeline) or realtimeConfig / realtimeConfigForPeer (speech-to-speech), not both: voiceConfig cannot be combined with realtimeConfig or realtimeConfigForPeer'
 export const VOICE_OR_REALTIME_CONFIG_REQUIRED =
   'voiceConfig (pipeline) or realtimeConfig/realtimeConfigForPeer (speech-to-speech) is required'
 export const REALTIME_TTS_BROADCAST_UNSUPPORTED =
@@ -1680,7 +1680,10 @@ export class VoiceAgentSessionHost {
         session.pc,
       )
       const voiceHandler = this.options.voiceHandler
-      if (dataOnly) {
+      // Realtime peers have no VoiceAgent to wire `speak` messages to, so they take the
+      // data-only control path: text goes to onDataChannelMessage, binary to onDataChannelBinary
+      // (this is where the app's join/hello/identity messages arrive).
+      if (dataOnly || session.realtimeAgent) {
         const onDataChannelMessage = voiceHandler?.onDataChannelMessage
         const onDataChannelBinary = voiceHandler?.onDataChannelBinary
         const previousOnMessage = controlChannel.onmessage
@@ -1711,6 +1714,8 @@ export class VoiceAgentSessionHost {
         }
         this.installClientHangupInterceptor(peerId, session, controlChannel)
         this.maybeNotifyPeerLifecycle(peerId, session)
+        // No-op for data-only; starts the realtime agent once the control channel is open.
+        this.maybeStartAgentWhenTransportReady(peerId, session)
         return
       }
 
@@ -2042,6 +2047,10 @@ export class VoiceAgentSessionHost {
       }
 
       if (realtimeAgent) {
+        // One writer per track: the kick frame is written (and awaited) strictly before the
+        // native agent attaches to the outbound track, so the two writes cannot overlap. With a
+        // mixer the mix pump already writes the PC track and keeps RTP primed, so it is skipped.
+        if (!mixer) await session.agentOut.writeSample(createKickFrame(), PCM_KICK_DURATION_MS)
         await this.attachAndStartRealtimeAgent(peerId, session, realtimeAgent, {
           inboundTrack: inboundTrack as RemoteAudioTrack,
           outboundTrack: agentOutbound!,
@@ -2049,7 +2058,6 @@ export class VoiceAgentSessionHost {
         })
         agentRunning = true
         if (this.sessions.get(peerId) !== session) return
-        await session.agentOut.writeSample(createKickFrame(), PCM_KICK_DURATION_MS)
         session.agentStarted = true
         this.log(`[voice ${peerId}] RealtimeVoiceAgent started — speech-to-speech`)
         this.maybeNotifyPeerLifecycle(peerId, session)

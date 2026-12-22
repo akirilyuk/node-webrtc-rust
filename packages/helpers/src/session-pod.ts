@@ -10,7 +10,11 @@
 import type { SignalingServer } from '@node-webrtc-rust/signaling'
 import { SignalingClient } from '@node-webrtc-rust/signaling'
 import { AudioMixGraph } from '@node-webrtc-rust/sdk/mix'
-import type { VoiceAgentConfig } from '@node-webrtc-rust/sdk/voice'
+import type {
+  RealtimeEvent,
+  RealtimeVoiceAgent,
+  VoiceAgentConfig,
+} from '@node-webrtc-rust/sdk/voice'
 
 import type {
   ClientAudioMixer,
@@ -34,6 +38,9 @@ import {
   type ExternalOfferOptions,
   type TtsSourceLostFields,
   type VoiceAgentSessionHostOptions,
+  REALTIME_AND_VOICE_CONFIG_EXCLUSIVE,
+  REALTIME_TTS_BROADCAST_UNSUPPORTED,
+  VOICE_OR_REALTIME_CONFIG_REQUIRED,
 } from './voice-agent-session-host.js'
 import type { VoiceSessionHandler } from './voice-session-handler.js'
 import {
@@ -73,7 +80,28 @@ export interface SessionPodOptions {
    * {@link SessionPodIceServersResolverError} (`ice_servers_resolver_failed`).
    */
   iceServers: IceServersOption
-  voiceConfig: VoiceAgentConfig
+  /**
+   * Pipeline config. Required unless `realtimeConfig` or `realtimeConfigForPeer` selects
+   * speech-to-speech mode; setting both is a constructor error. See
+   * {@link VoiceAgentSessionHostOptions.voiceConfig}.
+   */
+  voiceConfig?: VoiceAgentConfig
+  /** Speech-to-speech config for every peer; see {@link VoiceAgentSessionHostOptions.realtimeConfig}. */
+  realtimeConfig?: VoiceAgentSessionHostOptions['realtimeConfig']
+  /** Per-peer speech-to-speech config; see {@link VoiceAgentSessionHostOptions.realtimeConfigForPeer}. */
+  realtimeConfigForPeer?: VoiceAgentSessionHostOptions['realtimeConfigForPeer']
+  /**
+   * Receives realtime events of every session. Same as the host's `realtimeHandler`, plus the
+   * session id as a 4th argument.
+   */
+  realtimeHandler?: {
+    onRealtimeEvent?(
+      peerId: string,
+      event: RealtimeEvent,
+      agent: RealtimeVoiceAgent,
+      sessionId: string,
+    ): void
+  }
   /** Per-peer voice config; see {@link VoiceAgentSessionHostOptions.voiceConfigForPeer}. */
   voiceConfigForPeer?: VoiceAgentSessionHostOptions['voiceConfigForPeer']
   /** When true (default), tear down the session slot once the last client disconnects. */
@@ -228,6 +256,17 @@ export class SessionPod {
     private readonly signalingServer: SignalingServer,
     private readonly options: SessionPodOptions,
   ) {
+    const realtimeMode =
+      options.realtimeConfig !== undefined || options.realtimeConfigForPeer !== undefined
+    if (realtimeMode && options.voiceConfig !== undefined) {
+      throw new Error(REALTIME_AND_VOICE_CONFIG_EXCLUSIVE)
+    }
+    if (!realtimeMode && options.voiceConfig === undefined) {
+      throw new Error(VOICE_OR_REALTIME_CONFIG_REQUIRED)
+    }
+    if (realtimeMode && options.ttsBroadcast) {
+      throw new Error(REALTIME_TTS_BROADCAST_UNSUPPORTED)
+    }
     this.teardownIdle = options.teardownIdleSessions ?? true
     this.rejoinGraceMs = options.rejoinGraceMs ?? DEFAULT_SESSION_REJOIN_GRACE_MS
     this.neverConnectedRejoinGraceMs =
@@ -428,6 +467,14 @@ export class SessionPod {
     const host = new VoiceAgentSessionHost(signaling, iceServers, {
       voiceConfig: this.options.voiceConfig,
       voiceConfigForPeer: this.options.voiceConfigForPeer,
+      realtimeConfig: this.options.realtimeConfig,
+      realtimeConfigForPeer: this.options.realtimeConfigForPeer,
+      realtimeHandler: this.options.realtimeHandler?.onRealtimeEvent
+        ? {
+            onRealtimeEvent: (peerId, event, agent) =>
+              this.options.realtimeHandler?.onRealtimeEvent?.(peerId, event, agent, sessionId),
+          }
+        : undefined,
       sessionMode: this.options.sessionMode,
       sessionBudget: this.sessionBudget,
       voiceHandler,
@@ -767,6 +814,14 @@ export class SessionPod {
     const slot = this.slots.get(sessionId)
     if (!slot) throw new Error(`SessionPod.setTtsSource: unknown session ${sessionId}`)
     return slot.host.setTtsSource(clientId, options)
+  }
+
+  /**
+   * Realtime (speech-to-speech) mode: the agent of `peerId` in `sessionId`, for
+   * `submitToolResult`. `undefined` for an unknown session or peer, or in pipeline mode.
+   */
+  getRealtimeAgent(sessionId: string, peerId: string): RealtimeVoiceAgent | undefined {
+    return this.slots.get(sessionId)?.host.getRealtimeAgent(peerId)
   }
 
   /** Per-listener mute via the shared pod mix graph. */

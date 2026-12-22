@@ -89,7 +89,20 @@ type Access = VoiceAgentSessionHost & {
     },
   ) => Promise<void>
   startAgentSession: (peerId: string, inbound: Promise<unknown>) => Promise<void>
-  sessions: Map<string, { agentStarted: boolean; agent?: unknown; realtimeAgent?: unknown }>
+  maybeNotifyPeerLifecycle: (peerId: string, session: unknown) => void
+  sessions: Map<
+    string,
+    {
+      agentStarted: boolean
+      agent?: unknown
+      realtimeAgent?: unknown
+      pc: unknown
+      controlChannel?: {
+        onopen?: (() => void) | null
+        onmessage?: ((event: { data: unknown }) => void) | null
+      }
+    }
+  >
 }
 
 const rtConfig = { provider: 'openai', model: 'm', instructions: 'hi' } as RealtimeVoiceAgentConfig
@@ -232,6 +245,71 @@ describe('VoiceAgentSessionHost realtime mode', () => {
   it('requires one of the two configs and rejects ttsBroadcast in realtime mode', () => {
     expect(() => makeHost({ realtimeConfig: undefined })).toThrow(VOICE_OR_REALTIME_CONFIG_REQUIRED)
     expect(() => makeHost({ ttsBroadcast: true })).toThrow(REALTIME_TTS_BROADCAST_UNSUPPORTED)
+  })
+
+  it('keeps the non-speech voiceHandler callbacks working for realtime peers', async () => {
+    const calls: string[] = []
+    const ctxAgents: unknown[] = []
+    const host = makeHost({
+      voiceHandler: {
+        onPeerTransportReady: (ctx) => {
+          calls.push('transportReady')
+          ctxAgents.push(ctx.agent)
+        },
+        onPeerConnected: () => {
+          calls.push('connected')
+        },
+        onDataChannelMessage: (_ctx, payload) => {
+          calls.push(`message:${payload}`)
+        },
+        onDataChannelBinary: (_ctx, data) => {
+          calls.push(`binary:${data.length}`)
+        },
+        onPeerDisconnected: () => {
+          calls.push('disconnected')
+        },
+        onSpeechEvent: () => {
+          calls.push('speechEvent')
+        },
+        onSpeakRequest: () => {
+          calls.push('speakRequest')
+        },
+      },
+    })
+    await buildAndStart(host, 'client-a')
+    const session = host.sessions.get('client-a')!
+    const realPc = session.pc
+    const realChannel = session.controlChannel!
+
+    // Control channel opens: app messages (join / hello / identity refresh) reach the handler.
+    realChannel.onopen?.()
+    realChannel.onmessage?.({ data: '{"type":"session_hello"}' })
+    realChannel.onmessage?.({ data: new Uint8Array([1, 2, 3]).buffer })
+    // A `speak` control message has no agent to speak: it goes to onDataChannelMessage.
+    realChannel.onmessage?.({ data: '{"type":"speak","text":"hi"}' })
+
+    // Transport up and agent started: both readiness phases fire.
+    session.pc = { connectionState: 'connected', close: vi.fn() }
+    session.controlChannel = { readyState: 'open' } as never
+    host.maybeNotifyPeerLifecycle('client-a', session)
+    session.pc = realPc
+    session.controlChannel = realChannel
+
+    await vi.waitFor(() =>
+      expect(calls).toEqual([
+        'message:{"type":"session_hello"}',
+        'binary:3',
+        'message:{"type":"speak","text":"hi"}',
+        'transportReady',
+        'connected',
+      ]),
+    )
+    expect(ctxAgents).toEqual([undefined])
+    await host.disconnectPeer('client-a')
+    await vi.waitFor(() => expect(calls).toContain('disconnected'))
+    // Pipeline-only callbacks never fire for realtime peers.
+    expect(calls).not.toContain('speechEvent')
+    expect(calls).not.toContain('speakRequest')
   })
 
   it('leaves the pipeline path unchanged: VoiceAgent is built, no realtime agent', async () => {

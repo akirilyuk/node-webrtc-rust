@@ -233,6 +233,20 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # The downloaded bindings plus the bundle (~1.1 GB) go to /__w/_ram, a RAM disk on nwr-small
+      # job pods, instead of the work volume on the node disk. Without that mount, mkdir creates
+      # /__w/_ram on the work volume and the job runs as before.
+      - name: Link bundle scratch dirs to /__w/_ram
+        shell: bash
+        run: |
+          set -euo pipefail
+          for d in ci-artifacts native-main-bundle; do
+            rm -rf "/__w/_ram/$d" "${GITHUB_WORKSPACE:?}/$d"
+            mkdir -p "/__w/_ram/$d"
+            ln -s "/__w/_ram/$d" "$GITHUB_WORKSPACE/$d"
+          done
+          df -h /__w/_ram | tail -1
+
       # Bundle assembly recomputes every target fingerprint with CI_IMAGE cargo metadata.
       - name: Download all binding artifacts
         uses: actions/download-artifact@v4

@@ -455,17 +455,55 @@ if ram_target_after_checkout "$(job_block "$tmp_ram" bad)"; then
   rm -f "$tmp_ram"; exit 1
 fi
 rm -f "$tmp_ram"
-for spec in \
-  .github/workflows/reusable-build-linux.yml:build-linux-x64 \
-  .github/workflows/reusable-build-linux.yml:build-linux-x64-musl \
-  .github/workflows/reusable-build-linux.yml:build-linux-arm64 \
-  .github/workflows/reusable-test.yml:node-sherpa; do
-  wf="${spec%%:*}"; job="${spec##*:}"
-  if ! ram_target_after_checkout "$(job_block "$wf" "$job")"; then
-    echo "$wf: job $job must run ./.github/actions/ram-target-dir directly after actions/checkout" >&2
-    exit 1
-  fi
+# General rule: every job on the large runner (runs-on names NWR_RUNNER_LARGE) that builds with cargo
+# must link target/ to the RAM disk. A job counts as a cargo job when a non-comment line runs
+# `cargo `, uses the ci-build-native-linux action, runs bench-vendors (the CLI spawns cargo), or
+# runs a reusable-test test_script (integration scripts call cargo).
+large_cargo_job() {
+  grep -Eq 'runs-on:.*NWR_RUNNER_LARGE' <<<"$1" &&
+    grep -Eq 'cargo |ci-build-native-linux|bench-vendors|test_script' <<<"$(grep -Ev '^[[:space:]]*#' <<<"$1")"
+}
+# Fixture: a large-runner cargo job without ram-target-dir must be rejected by the general rule.
+tmp_gen="$(mktemp)"
+cat >"$tmp_gen" <<'YAML'
+jobs:
+  noram:
+    runs-on: ${{ vars.NWR_RUNNER_LARGE || 'nwr-large' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test
+        run: cargo test
+YAML
+fixture_block="$(job_block "$tmp_gen" noram)"
+rm -f "$tmp_gen"
+if ! large_cargo_job "$fixture_block"; then
+  echo "pr-workflow-gates.test.sh: general ram-target-dir scan did not recognise a large-runner cargo job" >&2
+  exit 1
+fi
+if ram_target_after_checkout "$fixture_block"; then
+  echo "pr-workflow-gates.test.sh: ram-target-dir check accepted a large-runner cargo job without the step" >&2
+  exit 1
+fi
+ram_matched=0
+for wf in .github/workflows/*.yml; do
+  for job in $(job_names "$wf"); do
+    block="$(job_block "$wf" "$job")"
+    large_cargo_job "$block" || continue
+    ram_matched=$((ram_matched + 1))
+    if ! ram_target_after_checkout "$block"; then
+      echo "$wf: job $job runs cargo on NWR_RUNNER_LARGE and must run ./.github/actions/ram-target-dir directly after actions/checkout" >&2
+      exit 1
+    fi
+  done
 done
+echo "ram-target-dir gate: $ram_matched large-runner cargo jobs checked"
+# Floor: the 4 jobs that had the step before (build-linux-x64, build-linux-x64-musl, node-sherpa,
+# musl-lid) plus 11 vendor-live jobs and vendor-bench; fewer means the scan above stopped finding jobs.
+if [ "$ram_matched" -lt 16 ]; then
+  echo "pr-workflow-gates.test.sh: ram-target-dir scan matched only $ram_matched jobs (expected at least 16)" >&2
+  exit 1
+fi
 
 # TAR_OPTIONS for the symlinked target/: only the two `path: target` cache steps in
 # ci-build-native-linux take it (from RAM_TARGET_TAR_OPTIONS). Job-wide, --dereference would make

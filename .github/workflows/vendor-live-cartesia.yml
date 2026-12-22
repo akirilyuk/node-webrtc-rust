@@ -59,6 +59,8 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/ram-target-dir
+
       - name: Require Cartesia key and voice
         env:
           CARTESIA_API_KEY: ${{ secrets.CARTESIA_LIVE_KEY }}

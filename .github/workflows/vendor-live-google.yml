@@ -64,6 +64,8 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/ram-target-dir
+
       - name: Write the service account file
         shell: bash
         env:

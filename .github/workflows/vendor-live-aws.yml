@@ -61,6 +61,8 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/ram-target-dir
+
       - name: Require AWS credentials and region
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.AWS_LIVE_ACCESS_KEY_ID }}

@@ -469,11 +469,13 @@ jobs:
               continue
             fi
             if [[ -f "$dir/manifest.json" ]]; then
+              # Checksum the downloaded .node in place: no copy into packages/bindings/
+              # (napi artifacts writes that path in the next step).
               mkdir -p packages/bindings/native-manifests
-              cp "$dir"/*.node packages/bindings/
               cp "$dir/manifest.json" "packages/bindings/native-manifests/${target}.json"
               bash scripts/ci/native-artifact-manifest.sh validate \
-                --manifest "packages/bindings/native-manifests/${target}.json" || missing=1
+                --manifest "packages/bindings/native-manifests/${target}.json" \
+                --node "${nodes[0]}" || missing=1
             else
               echo "::warning::No manifest.json in $dir — proceeding with .node only"
             fi
@@ -487,16 +489,12 @@ jobs:
         shell: bash
         working-directory: packages/bindings
         run: |
-          # napi artifacts crawls recursively and matches *.node basenames.
-          # Copy only .node files — leave provenance manifest.json out of the tree.
-          mkdir -p artifacts
-          shopt -s nullglob
-          for dir in ../../ci-artifacts/bindings-*; do
-            dest="artifacts/$(basename "$dir")"
-            mkdir -p "$dest"
-            cp "$dir"/*.node "$dest/"
-          done
-          npx napi artifacts --dir artifacts
+          # napi artifacts (@napi-rs/cli 2.x) crawls --dir recursively, reads each
+          # <binaryName>.<platform>.node and writes it to npm/<platform>/ and to
+          # packages/bindings/; other files (manifest.json) do not match the binary
+          # name and are skipped. Read straight from the download dir: no staging
+          # copy, no links (napi rewrites both destinations with writeFile).
+          npx napi artifacts --dir ../../ci-artifacts
 
       - name: Set workspace package versions
         shell: bash

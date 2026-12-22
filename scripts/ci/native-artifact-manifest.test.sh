@@ -117,6 +117,27 @@ echo "==> validate accepts good manifest"
 bash "$MAN" validate --manifest "$MANIFEST"
 echo "ok: validate good manifest"
 
+echo "==> validate --node checksums the given file (release publish validates ci-artifacts in place)"
+python3 - <<PY
+import json
+from pathlib import Path
+p = Path("$MANIFEST")
+m = json.loads(p.read_text(encoding="utf-8"))
+m["node_artifact"]["path"] = "packages/bindings/does-not-exist.node"
+Path("$MANIFEST_BAD").write_text(json.dumps(m) + "\n", encoding="utf-8")
+PY
+bash "$MAN" validate --manifest "$MANIFEST_BAD" --node "$NODE_FIXTURE"
+OTHER_NODE="$(mktemp "${TMPDIR:-/tmp}/native-manifest-other-XXXXXX.node")"
+printf 'not the manifest binary' >"$OTHER_NODE"
+if bash "$MAN" validate --manifest "$MANIFEST" --node "$OTHER_NODE" 2>/tmp/native-manifest-validate.err; then
+  rm -f "$OTHER_NODE"
+  echo "FAIL: validate --node accepted a file with another sha256" >&2
+  exit 1
+fi
+rm -f "$OTHER_NODE"
+rg -q "sha256 mismatch" /tmp/native-manifest-validate.err
+echo "ok: validate --node"
+
 echo "==> reject checksum mismatch"
 python3 - <<PY
 import json

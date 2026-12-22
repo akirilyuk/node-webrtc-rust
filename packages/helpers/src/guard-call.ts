@@ -56,3 +56,5 @@ export function describeError(error: unknown): string {
 export function truncate(value: string, max: number): string {
   return value.length > max ? `${value.slice(0, max)}…` : value
 }
+
+// CI canary (small-runner tmpfs measurement); this PR is never merged.

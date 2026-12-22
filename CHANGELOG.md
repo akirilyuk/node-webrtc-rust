@@ -8,6 +8,30 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.31.1] - 2026-12-22
+
+### Added
+
+- **mixer / bindings / sdk / helpers:** A render that finds no new tick (a pump that runs ahead of the clock) is
+  counted as `listenerRepeated` in the mix stats and as the `listener_repeated` outcome of
+  `voice_mix_frames_total`, instead of repeating the previous frame uncounted.
+
+### Fixed
+
+- **mixer:** After a gap the mix clock resynced off its 20 ms grid, so a listener pump on another render phase could
+  render the same tick twice and play a frame again. The clock now keeps its grid when it resyncs.
+- **bindings / sdk / helpers:** `pauseNativePump` queued its pause only when the returned promise was first polled, while `resumeNativePump` queued synchronously. Calling `pauseNativePump` and then `resumeNativePump` without awaiting the pause could deliver the resume first and leave the pump paused for good (also through `AudioMixGraph.pauseNativePump` and `ClientAudioMixer.pauseMixPump` / `pauseAllMixPumps`). The pause is now queued when `pauseNativePump` is called; only the wait for its acknowledgement is asynchronous. The TypeScript signature is unchanged. `burstNativePump` queues its burst the same way, so a `resumeNativePump` called right after it cannot overtake it.
+- **speech / bindings:** `VoiceAgent.start()` called while `stop()` was still running was accepted and could run
+  against the half-stopped session. `start()` now waits for the running `stop()` (which stays bounded) and then
+  starts a clean session. A `start()` that fails, or whose future is dropped, leaves the agent stopped instead of
+  half running.
+- **speech:** `stop()` now ends what belongs to the stopped session: finals still waiting for their speaker verdict
+  (woken and bounded, so they never block later events), the replay snapshot, a language-ID result of the open
+  utterance (waited for within its bound, a later one is dropped), and the speaking state of a playback that an
+  unhealthy stop aborted. No event of the old session is emitted after `stop()` returned.
+- **bindings:** The voice agent's `stopped` flag follows the order in which the native `start()`/`stop()` calls ran,
+  also when calls overlap.
+
 ## [0.31.0] - 2026-12-21
 
 ### Added

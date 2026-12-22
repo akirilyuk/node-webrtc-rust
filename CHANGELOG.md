@@ -8,10 +8,6 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
-### Security
-
-- **signaling:** requires `ws` 8.23.4 or newer (memory-exhaustion fixes in `ws`).
-
 ## [0.31.1] - 2026-12-22
 
 ### Added

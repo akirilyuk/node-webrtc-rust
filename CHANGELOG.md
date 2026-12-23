@@ -8,6 +8,18 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.31.2] - 2026-12-23
+
+### Fixed
+
+- **speech:** Noise suppression no longer runs on digital silence. After 100 ms of all-zero input
+  (a muted microphone, for example) the silence is passed through. On x86 CPUs the filter needed
+  several times more CPU for exact silence than for speech.
+
+### Security
+
+- **signaling:** requires `ws` 8.23.4 or newer (memory-exhaustion fixes in `ws`).
+
 ## [0.31.1] - 2026-12-22
 
 ### Added

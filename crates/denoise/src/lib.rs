@@ -13,11 +13,20 @@ pub const STEREO_20MS_BYTES: usize = 3_840;
 /// Half-frame stereo bytes (10 ms).
 pub const STEREO_10MS_BYTES: usize = STEREO_20MS_BYTES / 2;
 
+/// Digital-silence frames (10 ms each) that still run through RNNoise, so the tail of the last word
+/// is flushed. Later ones bypass it: on exact zeros its filters decay into denormal floats, which
+/// cost x86 CPUs several times more than speech.
+const SILENCE_FLUSH_FRAMES: u32 = 10;
+
 /// Inbound stereo PCM denoiser (compile-always; [`is_compiled`] is always true).
 pub struct Stereo48kRnnoise {
     denoise: Box<DenoiseState<'static>>,
     remainder: Vec<f32>,
     out_buf: [f32; FRAME_SIZE],
+    /// Consecutive all-zero input frames, saturating.
+    silent_frames: u32,
+    #[cfg(test)]
+    model_frames: u32,
 }
 
 impl Stereo48kRnnoise {
@@ -32,6 +41,9 @@ impl Stereo48kRnnoise {
             denoise,
             remainder: Vec::new(),
             out_buf: [0.0f32; FRAME_SIZE],
+            silent_frames: 0,
+            #[cfg(test)]
+            model_frames: 0,
         }
     }
 
@@ -41,6 +53,8 @@ impl Stereo48kRnnoise {
     }
 
     /// Denoises interleaved stereo s16le 48 kHz PCM; output length matches input length.
+    ///
+    /// Digital silence longer than 100 ms comes out as digital silence without running RNNoise.
     pub fn process_s16le_stereo(&mut self, pcm: &[u8]) -> Vec<u8> {
         if pcm.is_empty() {
             return Vec::new();
@@ -52,7 +66,20 @@ impl Stereo48kRnnoise {
         let mut mono_out = Vec::with_capacity(mono_in.len());
         while self.remainder.len() >= FRAME_SIZE {
             let chunk: Vec<f32> = self.remainder.drain(..FRAME_SIZE).collect();
-            self.denoise.process_frame(&mut self.out_buf, &chunk);
+            if chunk.iter().all(|&s| s == 0.0) {
+                self.silent_frames = self.silent_frames.saturating_add(1);
+            } else {
+                self.silent_frames = 0;
+            }
+            if self.silent_frames > SILENCE_FLUSH_FRAMES {
+                self.out_buf.fill(0.0);
+            } else {
+                self.denoise.process_frame(&mut self.out_buf, &chunk);
+                #[cfg(test)]
+                {
+                    self.model_frames += 1;
+                }
+            }
             mono_out.extend_from_slice(&self.out_buf);
         }
 
@@ -249,6 +276,93 @@ mod tests {
         assert!(
             rtf < 0.5,
             "RTF {rtf:.4} must be < 0.5 (wall_ms={wall_ms:.3})"
+        );
+    }
+
+    #[test]
+    fn long_digital_silence_bypasses_the_model_and_stays_silent() {
+        let mut denoiser = Stereo48kRnnoise::new();
+        warmup_frames(&mut denoiser, 5);
+        let before = denoiser.model_frames;
+        let silence = stereo_silence_20ms();
+
+        let mut last = Vec::new();
+        for _ in 0..500 {
+            last = denoiser.process_s16le_stereo(&silence);
+            assert_eq!(last.len(), STEREO_20MS_BYTES);
+        }
+
+        assert_eq!(denoiser.model_frames - before, SILENCE_FLUSH_FRAMES);
+        assert_eq!(last, silence);
+    }
+
+    #[test]
+    fn one_nonzero_sample_runs_the_model_again() {
+        let mut denoiser = Stereo48kRnnoise::new();
+        for _ in 0..50 {
+            let _ = denoiser.process_s16le_stereo(&stereo_silence_20ms());
+        }
+        let before = denoiser.model_frames;
+        let mut input = stereo_silence_20ms();
+        input[STEREO_10MS_BYTES] = 1; // second 10 ms frame only
+
+        let _ = denoiser.process_s16le_stereo(&input);
+
+        assert_eq!(denoiser.model_frames - before, 1);
+    }
+
+    /// The bypass must not cut the end of a sound or change the next one.
+    #[test]
+    fn sound_around_a_pause_matches_plain_rnnoise() {
+        let tone = stereo_sine_440_20ms();
+        let silence = stereo_silence_20ms();
+        let mut ours = Stereo48kRnnoise::new();
+        let mut plain = DenoiseState::new();
+        let mut plain_out = [0.0f32; FRAME_SIZE];
+        plain.process_frame(&mut plain_out, &[0.0; FRAME_SIZE]);
+
+        let (mut tail_diff, mut resumed_ours, mut resumed_plain) = (0i32, 0.0f32, 0.0f32);
+        for i in 0..250 {
+            let input = if (50..200).contains(&i) {
+                &silence
+            } else {
+                &tone
+            };
+            let out = ours.process_s16le_stereo(input);
+            let mut reference = Vec::new();
+            for frame in downmix_stereo_s16le_to_mono_f32(input)
+                .as_chunks::<FRAME_SIZE>()
+                .0
+            {
+                plain.process_frame(&mut plain_out, frame);
+                reference.extend_from_slice(&plain_out);
+            }
+            let reference = stereo_s16le_from_mono_f32(&reference);
+            if i < 200 {
+                for (a, b) in out
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(reference.as_chunks::<2>().0)
+                {
+                    let d = i32::from(i16::from_le_bytes(*a)) - i32::from(i16::from_le_bytes(*b));
+                    tail_diff = tail_diff.max(d.abs());
+                }
+            } else {
+                resumed_ours += stereo_pcm_rms(&out);
+                resumed_plain += stereo_pcm_rms(&reference);
+            }
+        }
+
+        assert!(
+            tail_diff <= 1,
+            "pause differs from plain RNNoise by {tail_diff}"
+        );
+        let ratio = resumed_ours / resumed_plain;
+        eprintln!("[rnnoise-pause] tail_diff={tail_diff} resumed ratio={ratio:.3}");
+        assert!(
+            (0.9..1.1).contains(&ratio),
+            "sound after the pause: {ratio:.3} of plain RNNoise"
         );
     }
 

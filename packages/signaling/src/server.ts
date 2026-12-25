@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'crypto'
 import { EventEmitter } from 'events'
 import { createServer, type IncomingMessage, type Server as HttpServer } from 'http'
 
@@ -53,6 +54,9 @@ export class SignalingServer extends EventEmitter {
   private readonly rejectLog = new RejectLogLimiter()
   private readonly rateLimit: { burst: number; perSecond: number } | false
   private readonly requireJoinedSender: boolean
+  private readonly protectPeerIds: boolean
+  /** room -> peer id -> key recorded from that id's first keyed join. */
+  private readonly peerKeys = new Map<string, Map<string, string>>()
 
   /** @param options - Optional HTTP server attachment or WebSocket path. */
   constructor(options: SignalingServerOptions = {}) {
@@ -66,6 +70,7 @@ export class SignalingServer extends EventEmitter {
         : (options.rateLimit ?? { burst: SIGNALING_RATE_BURST, perSecond: SIGNALING_RATE_PER_SEC })
     const maxPayload = options.maxPayloadBytes ?? SIGNALING_MAX_PAYLOAD_BYTES
     this.requireJoinedSender = options.requireJoinedSender === true
+    this.protectPeerIds = options.protectPeerIds === true
     const verify = options.verifyUpgrade
     const verifyClient = verify
       ? (
@@ -191,6 +196,7 @@ export class SignalingServer extends EventEmitter {
       }
     }
     this.rooms.clear()
+    this.peerKeys.clear()
 
     const httpServer = this.httpServer
     const forceTimer = setTimeout(() => {
@@ -314,6 +320,7 @@ export class SignalingServer extends EventEmitter {
       room.delete(peer.id)
       if (room.size === 0) {
         this.rooms.delete(peer.room)
+        this.peerKeys.delete(peer.room)
       }
       this.broadcast(peer.room, { type: 'peer-left', peerId: peer.id }, peer.id)
     })
@@ -349,6 +356,7 @@ export class SignalingServer extends EventEmitter {
 
     switch (message.type) {
       case 'join': {
+        if (this.protectPeerIds && !this.admitJoin(socket, sourceIp, message)) return
         const kind: ParticipantKind = message.participantKind === 'phone' ? 'phone' : 'browser'
         const peer: Peer = { id: message.peerId, room: message.room, socket, kind }
         setPeer(peer)
@@ -425,6 +433,49 @@ export class SignalingServer extends EventEmitter {
     }
   }
 
+  /**
+   * Checks a join against the key recorded for its peer id and records a first key. Returns `false`
+   * after closing the socket when the join is refused; nothing else changes in that case.
+   */
+  private admitJoin(
+    socket: WebSocket,
+    sourceIp: string,
+    message: { room: string; peerId: string; peerKey?: string },
+  ): boolean {
+    const keys = this.peerKeys.get(message.room)
+    const recorded = keys?.get(message.peerId)
+    if (recorded !== undefined) {
+      if (message.peerKey !== undefined && keysEqual(recorded, message.peerKey)) return true
+      this.logLimited(
+        sourceIp,
+        (suppressed) =>
+          `[signaling] refused join for a peer id bound to another key from ${sourceIp}${suppressedNote(suppressed)}`,
+        undefined,
+        'warn',
+      )
+      socket.close(1008, 'peer id in use')
+      return false
+    }
+    if (message.peerKey === undefined) return true
+    if (keys !== undefined && keys.size >= MAX_KEYED_PEERS_PER_ROOM) {
+      this.logLimited(
+        sourceIp,
+        (suppressed) =>
+          `[signaling] refused join: too many keyed peer ids in a room from ${sourceIp}${suppressedNote(suppressed)}`,
+        undefined,
+        'warn',
+      )
+      socket.close(1008, 'too many peers')
+      return false
+    }
+    if (keys === undefined) {
+      this.peerKeys.set(message.room, new Map([[message.peerId, message.peerKey]]))
+    } else {
+      keys.set(message.peerId, message.peerKey)
+    }
+    return true
+  }
+
   private logLimited(
     key: string,
     line: (suppressed: number) => string,
@@ -486,6 +537,15 @@ export class SignalingServer extends EventEmitter {
       }
     }
   }
+}
+
+/** Most keyed peer ids one room records; a new keyed id beyond it is refused. */
+const MAX_KEYED_PEERS_PER_ROOM = 1024
+
+function keysEqual(a: string, b: string): boolean {
+  const left = Buffer.from(a)
+  const right = Buffer.from(b)
+  return left.length === right.length && timingSafeEqual(left, right)
 }
 
 function suppressedNote(suppressed: number): string {

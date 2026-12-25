@@ -155,6 +155,27 @@ export interface JsDistanceParams {
   maxDistance: number
   rolloff: number
 }
+/**
+ * @internal Test-only, not public API: one pushed frame range a listener did not hear on its
+ * own (see `AudioMixGraph.__testMixAccountingLog`).
+ */
+export interface JsMixAccountingEntry {
+  /**
+   * `merged` (late listener merge), `skipped` (listener jump), `compressed` (queue slimming),
+   * `overflow` (queue at capacity) or `concealed` (a concealment frame, not a lost frame).
+   */
+  reason: string
+  /**
+   * `pair`: `a` and `b` were merged into one frame, at most one of them may be missing from
+   * what was heard. `range`: every push seq in `a..=b` was not heard. `concealed`: a
+   * concealment frame played after push seq `a` (`a == b`; -1 before the first frame).
+   */
+  kind: string
+  /** Push seq (0-based, the source's `pushed` count before that frame). */
+  a: number
+  /** Push seq. */
+  b: number
+}
 /** Per-source mix queue counters (see `AudioMixGraph.mixStats`). */
 export interface JsMixStats {
   /** Frames pushed into the source queue. */
@@ -176,6 +197,11 @@ export interface JsMixStats {
    * no longer held in the mix history (a burst after a stall over 340 ms).
    */
   listenerSkipped: number
+  /**
+   * Renders with no new tick that repeated the listener's last heard frame (two renders in
+   * one tick, or a burst slot before the listener's position).
+   */
+  listenerRepeated: number
   /** Frames currently queued. */
   depth: number
   /** Current adaptive target depth in frames (2 to 8). */
@@ -811,6 +837,22 @@ export declare class JsMixGraph {
   renderOutput(listenerId: string, atMs?: number | undefined | null): Buffer
   /** Queue counters and depth/target for one source, or `null` when it is not registered. */
   mixStats(participantId: string): JsMixStats | null
+  /**
+   * @internal Test-only, not public API: turns the mix accounting read by
+   * `__testMixAccountingLog` on or off (off by default; production never records it).
+   */
+  __testSetMixAccounting(enabled: boolean): void
+  /**
+   * @internal Test-only, not public API: pushed frames of `source_id` that `listener_id`
+   * did not hear on its own (queue merges plus this listener's merges and skips), from
+   * bounded rings. Used by the mix continuity tests to attribute every missing frame.
+   */
+  __testMixAccountingLog(listenerId: string, sourceId: string): Array<JsMixAccountingEntry>
+  /**
+   * @internal Test-only, not public API: highest push seq of `source_id` at or before the
+   * last tick `listener_id` heard of it (`null` before that or with the accounting off).
+   */
+  __testMixHeardHi(listenerId: string, sourceId: string): number | null
   /** Pans a TTS frame for `listener_id` using the graph's TTS pose or placement. */
   panTtsFrame(pcm: Buffer, listenerId: string): Buffer
   /**
@@ -820,7 +862,10 @@ export declare class JsMixGraph {
   startNativePump(listenerId: string, pcOutbound: JsLocalAudioTrack, ttsSidecar: JsLocalAudioTrack): void
   /** Stops the native pump for `listener_id` and detaches the TTS sink from the sidecar. */
   stopNativePump(listenerId: string, ttsSidecar?: JsLocalAudioTrack | undefined | null): void
-  /** Pauses ticking and waits (bounded) for any in-flight write to finish. */
+  /**
+   * Pauses ticking and waits (bounded) for any in-flight write to finish. The pause is queued
+   * when this is called; only the wait for its ack is asynchronous.
+   */
   pauseNativePump(listenerId: string): Promise<void>
   resumeNativePump(listenerId: string): void
   /** Writes `frames` mixed frames (queued TTS or silence), optionally paced at 20 ms. */

@@ -58,6 +58,8 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/ram-target-dir
+
       - name: Require Fish key
         env:
           FISH_API_KEY: ${{ secrets.FISH_AUDIO_API }}

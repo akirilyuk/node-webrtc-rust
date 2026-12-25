@@ -59,6 +59,11 @@ export interface MixStats {
   listenerCatchupCompressed: number
   /** Popped frames a listener jumped over after a render more than 8 ticks (160 ms) late. */
   listenerSkipped: number
+  /**
+   * Renders with no new tick that repeated the listener's last heard frame (two renders in one
+   * tick, or a burst slot before the listener's position). Counted, never silent.
+   */
+  listenerRepeated: number
   /** Frames currently queued. */
   depth: number
   /** Current adaptive target depth in frames (2 to 8, i.e. 40 to 160 ms). */

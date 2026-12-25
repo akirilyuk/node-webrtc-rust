@@ -74,6 +74,18 @@ export type ClientMixStatus = ClientMixSnapshot & {
   sttEnabled: boolean
 }
 
+/**
+ * @internal Test-only: one accounting entry of the native mix graph. `pair`: push seqs `a` and
+ * `b` were merged into one frame (at most one may be missing from what was heard); `range`:
+ * every push seq in `a..=b` was not heard.
+ */
+export interface MixAccountingEntry {
+  reason: string
+  kind: string
+  a: number
+  b: number
+}
+
 /** PCM port used by {@link ClientAudioMixer} (native graph or test mock). */
 export interface ClientMixGraph {
   addInput(participantId: string): void
@@ -107,6 +119,12 @@ export interface ClientMixGraph {
   clearListenerRoutes?(listener: string): void
   /** Per-source queue counters; `null` when the source is unknown. */
   mixStats?(participantId: string): MixStats | null | undefined
+  /** @internal Test-only: turns the accounting log on or off (native graph only, off by default). */
+  __testSetMixAccounting?(enabled: boolean): void
+  /** @internal Test-only accounting log (native graph only). */
+  __testMixAccountingLog?(listenerId: string, sourceId: string): MixAccountingEntry[]
+  /** @internal Test-only: last push seq the listener heard of the source (native graph only). */
+  __testMixHeardHi?(listenerId: string, sourceId: string): number | null
   /** Native mix pump (Rust task per listener); absent on mock graphs. */
   startNativePump?(
     listenerId: string,
@@ -242,8 +260,8 @@ export function clientsShareMixGroup(
  * Sink for mixer warnings. `message` is the full single-line text (legacy format, so a
  * one-argument sink keeps every counter); `fields` carries the same values structured.
  * Queue-pressure fields: `{ peerId, compressed, concealed, overflowCompressed, decodeErrors,
- * listenerCatchupCompressed, listenerSkipped, depth, target }` (counter deltas since the last
- * warning, as numbers; depth and target are current values).
+ * listenerCatchupCompressed, listenerSkipped, listenerRepeated, depth, target }` (counter deltas
+ * since the last warning, as numbers; depth and target are current values).
  */
 export type ClientMixerWarn = (message: string, fields?: Record<string, unknown>) => void
 
@@ -261,7 +279,8 @@ export function formatQueuePressureLine(message: string, fields: Record<string, 
     `concealed=+${String(fields.concealed)} overflowCompressed=+${String(fields.overflowCompressed)} ` +
     `decodeErrors=+${String(fields.decodeErrors)} depth=${String(fields.depth)} target=${String(fields.target)} ` +
     `listenerCatchupCompressed=+${String(fields.listenerCatchupCompressed)} ` +
-    `listenerSkipped=+${String(fields.listenerSkipped)}`
+    `listenerSkipped=+${String(fields.listenerSkipped)} ` +
+    `listenerRepeated=+${String(fields.listenerRepeated)}`
   )
 }
 
@@ -289,7 +308,7 @@ export type ClientAudioMixerOptions = {
    * Sink for rate-limited queue-pressure warnings. `message` is the full single-line text
    * (legacy format); `fields` is the same values structured:
    * `{ peerId, compressed, concealed, overflowCompressed, decodeErrors, listenerCatchupCompressed,
-   * listenerSkipped, depth, target }`.
+   * listenerSkipped, listenerRepeated, depth, target }`.
    * Default prints the message to `console.warn`.
    */
   warn?: ClientMixerWarn
@@ -319,6 +338,7 @@ type QueuePressureCounters = Pick<
   | 'decodeErrors'
   | 'listenerCatchupCompressed'
   | 'listenerSkipped'
+  | 'listenerRepeated'
 >
 
 type QueueStatsWatch = {
@@ -334,6 +354,7 @@ const ZERO_QUEUE_PRESSURE: QueuePressureCounters = {
   decodeErrors: 0,
   listenerCatchupCompressed: 0,
   listenerSkipped: 0,
+  listenerRepeated: 0,
 }
 
 type PeerMixState = {
@@ -425,6 +446,33 @@ export class ClientAudioMixer {
   /** Per-source mix queue counters (`null` when the graph has no stats or the source is unknown). */
   mixStats(peerId: string): MixStats | null {
     return this.graph.mixStats?.(peerId) ?? null
+  }
+
+  /**
+   * @internal Test-only, not public API: pushed frames of `peerId` that `listenerId` did not
+   * hear on its own (see `AudioMixGraph.__testMixAccountingLog`); `null` on graphs without it.
+   */
+  mixAccountingLog(listenerId: string, peerId: string): MixAccountingEntry[] | null {
+    return this.graph.__testMixAccountingLog?.(listenerId, peerId) ?? null
+  }
+
+  /**
+   * @internal Test-only, not public API: highest push seq of `peerId` at or before the last tick
+   * `listenerId` heard of it (see `AudioMixGraph.__testMixHeardHi`); `null` before that, with
+   * the accounting off, or on graphs without it.
+   */
+  mixHeardHi(listenerId: string, peerId: string): number | null {
+    return this.graph.__testMixHeardHi?.(listenerId, peerId) ?? null
+  }
+
+  /**
+   * @internal Test-only, not public API: turns the native mix accounting on or off (off by
+   * default). Returns `false` on graphs without it.
+   */
+  setMixAccounting(enabled: boolean): boolean {
+    if (!this.graph.__testSetMixAccounting) return false
+    this.graph.__testSetMixAccounting(enabled)
+    return true
   }
 
   /** The mix graph this mixer renders from (native {@link AudioMixGraph} or a test mock). */
@@ -1247,6 +1295,7 @@ export class ClientAudioMixer {
         listenerCatchupCompressed:
           stats.listenerCatchupCompressed - watch.baseline.listenerCatchupCompressed,
         listenerSkipped: stats.listenerSkipped - watch.baseline.listenerSkipped,
+        listenerRepeated: stats.listenerRepeated - watch.baseline.listenerRepeated,
       }
       if (
         delta.compressed <= 0 &&
@@ -1254,7 +1303,8 @@ export class ClientAudioMixer {
         delta.overflowCompressed <= 0 &&
         delta.decodeErrors <= 0 &&
         delta.listenerCatchupCompressed <= 0 &&
-        delta.listenerSkipped <= 0
+        delta.listenerSkipped <= 0 &&
+        delta.listenerRepeated <= 0
       ) {
         continue
       }
@@ -1269,6 +1319,7 @@ export class ClientAudioMixer {
         decodeErrors: stats.decodeErrors,
         listenerCatchupCompressed: stats.listenerCatchupCompressed,
         listenerSkipped: stats.listenerSkipped,
+        listenerRepeated: stats.listenerRepeated,
       }
       const fields = {
         peerId,
@@ -1278,6 +1329,7 @@ export class ClientAudioMixer {
         decodeErrors: delta.decodeErrors,
         listenerCatchupCompressed: delta.listenerCatchupCompressed,
         listenerSkipped: delta.listenerSkipped,
+        listenerRepeated: delta.listenerRepeated,
         depth: stats.depth,
         target: stats.target,
       }

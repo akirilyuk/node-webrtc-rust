@@ -6,7 +6,8 @@
 #     --target TRIPLE --profile release --output path/to/manifest.json [--node path]
 #
 # Validate (fail-closed on schema / checksum / contract mismatch):
-#   bash scripts/ci/native-artifact-manifest.sh validate --manifest path/to/manifest.json
+#   bash scripts/ci/native-artifact-manifest.sh validate --manifest path/to/manifest.json [--node path]
+#   (--node checksums that file instead of the manifest's node_artifact.path)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -53,9 +54,11 @@ case "$cmd" in
     skip_recompute=0
     allow_missing_node=0
     allow_distribution_drift=0
+    node=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
         --manifest) manifest="${2:-}"; shift 2 ;;
+        --node) node="${2:-}"; shift 2 ;;
         --skip-recompute) skip_recompute=1; shift ;;
         --allow-missing-node) allow_missing_node=1; shift ;;
         --allow-distribution-drift) allow_distribution_drift=1; shift ;;
@@ -70,6 +73,9 @@ case "$cmd" in
       exit 1
     fi
     args=(validate-manifest --manifest "$manifest")
+    if [[ -n "$node" ]]; then
+      args+=(--node "$node")
+    fi
     if [[ "$skip_recompute" -eq 1 ]]; then
       args+=(--skip-recompute)
     fi

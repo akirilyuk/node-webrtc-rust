@@ -3819,10 +3819,16 @@ impl VendorFactory for GatedLidFactory {
     }
 }
 
-/// `stop()` resets the open utterance, but an identify that is still running keeps its record:
-/// its language event still arrives, with the utterance's id.
-#[tokio::test]
-async fn stop_keeps_the_language_result_of_the_open_utterance() {
+/// An agent whose identify is held by the test (`started` when it enters, `release` to finish).
+/// `gate_wait_ms` is the LID gate wait, which also bounds the wait of `stop()`.
+async fn gated_lid_agent(
+    gate_wait_ms: Option<u32>,
+) -> (
+    Arc<VoiceAgent>,
+    tokio::sync::broadcast::Receiver<node_webrtc_rust_speech::SpeechEvent>,
+    Arc<Notify>,
+    Arc<Notify>,
+) {
     let started = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
     let factory = Arc::new(GatedLidFactory {
@@ -3876,7 +3882,7 @@ async fn stop_keeps_the_language_result_of_the_open_utterance() {
             min_speech_ms: Some(200),
             continuous: None,
             lid_max_clip_ms: None,
-            lid_gate_max_wait_ms: None,
+            lid_gate_max_wait_ms: gate_wait_ms,
             timing: None,
             tts_exclusion: Some(true),
         }),
@@ -3884,52 +3890,122 @@ async fn stop_keeps_the_language_result_of_the_open_utterance() {
         ..Default::default()
     };
     let agent = VoiceAgent::new(config, Arc::new(registry)).unwrap();
-    let mut rx = agent.subscribe_events();
+    let rx = agent.subscribe_events();
     let writer: node_webrtc_rust_speech::PcmWriter = Arc::new(|_pcm, _ms| Ok(()));
     agent.attach(Arc::new(|| Ok(None)), writer).await.unwrap();
     agent.start(None).await.unwrap();
+    (agent, rx, started, release)
+}
 
+/// One utterance, then silence until its identify has entered the fake (which holds it).
+async fn speak_until_identify_held(agent: &VoiceAgent, started: &Notify) {
     let loud = loud_stereo_frame();
     let silent = silent_stereo_frame();
-    drive_loud_frames(&agent, &loud, 16).await;
-
-    // Silence until the identify has started and is held back by the fake.
+    drive_loud_frames(agent, &loud, 16).await;
     let deadline = Instant::now() + Duration::from_secs(8);
-    let mut identify_started = false;
     while Instant::now() < deadline {
-        drive_silent_frames(&agent, &silent, 5).await;
+        drive_silent_frames(agent, &silent, 5).await;
         if tokio::time::timeout(Duration::from_millis(50), started.notified())
             .await
             .is_ok()
         {
-            identify_started = true;
-            break;
+            return;
         }
     }
-    assert!(identify_started, "identify never started");
+    panic!("identify never started");
+}
 
-    agent.stop().await.unwrap();
-    release.notify_one();
-
-    let mut utterance_id = None;
-    let mut languages = Vec::new();
-    let end = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < end {
-        while let Ok(event) = rx.try_recv() {
-            match event.kind {
-                SpeechEventKind::UserSpeakingStart if utterance_id.is_none() => {
-                    utterance_id = event.utterance_id.clone();
-                }
-                SpeechEventKind::UserLanguage => languages.push(event.utterance_id.clone()),
-                _ => {}
+/// The first utterance id and the utterance ids of every `user_language` received so far.
+fn take_languages(
+    rx: &mut tokio::sync::broadcast::Receiver<node_webrtc_rust_speech::SpeechEvent>,
+    utterance_id: &mut Option<String>,
+    languages: &mut Vec<Option<String>>,
+) {
+    while let Ok(event) = rx.try_recv() {
+        match event.kind {
+            SpeechEventKind::UserSpeakingStart if utterance_id.is_none() => {
+                *utterance_id = event.utterance_id.clone();
             }
+            SpeechEventKind::UserLanguage => languages.push(event.utterance_id.clone()),
+            _ => {}
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// `stop()` waits for the identify of the open utterance (released while it waits): its
+/// language event is in the stream before `stop()` returns, once, with the utterance's id.
+#[tokio::test]
+async fn stop_emits_the_language_result_of_the_open_utterance_before_it_returns() {
+    let (agent, mut rx, started, release) = gated_lid_agent(None).await;
+    speak_until_identify_held(&agent, &started).await;
+
+    let hook_release = Arc::clone(&release);
+    agent.set_stop_lid_wait_hook(Some(Arc::new(move || hook_release.notify_one())));
+    agent.stop().await.unwrap();
+
+    let (mut utterance_id, mut languages) = (None, Vec::new());
+    take_languages(&mut rx, &mut utterance_id, &mut languages);
     assert!(utterance_id.is_some(), "no user_speaking_start seen");
     assert_eq!(
         languages,
-        vec![utterance_id],
-        "exactly one user_language, with the open utterance's id"
+        vec![utterance_id.clone()],
+        "the user_language of the open utterance comes before stop() returns"
     );
+    assert!(agent.wait_lid_idle(Duration::from_secs(5)).await);
+    take_languages(&mut rx, &mut utterance_id, &mut languages);
+    assert_eq!(languages, vec![utterance_id], "exactly one user_language");
+}
+
+/// The identify ends only after `stop()` stopped waiting for it (LID gate wait 200 ms): the
+/// result is dropped, no `user_language` of the ended session arrives.
+#[tokio::test]
+async fn stop_drops_a_language_result_that_comes_after_its_bound() {
+    let (agent, mut rx, started, release) = gated_lid_agent(Some(200)).await;
+    speak_until_identify_held(&agent, &started).await;
+
+    agent.stop().await.unwrap();
+    release.notify_one();
+    assert!(
+        agent.wait_lid_idle(Duration::from_secs(5)).await,
+        "the identify did not finish"
+    );
+
+    let (mut utterance_id, mut languages) = (None, Vec::new());
+    take_languages(&mut rx, &mut utterance_id, &mut languages);
+    assert!(utterance_id.is_some(), "no user_speaking_start seen");
+    assert!(
+        languages.is_empty(),
+        "user_language of an ended session: {languages:?}"
+    );
+}
+
+/// As above with a restart: the old utterance's identify ends after `stop()` and `start()`
+/// returned. The new session gets no `user_language` of the old utterance.
+#[tokio::test]
+async fn restarted_session_gets_no_language_result_of_the_old_utterance() {
+    let (agent, mut rx, started, release) = gated_lid_agent(Some(200)).await;
+    speak_until_identify_held(&agent, &started).await;
+    let (mut utterance_id, mut languages) = (None, Vec::new());
+
+    agent.stop().await.unwrap();
+    take_languages(&mut rx, &mut utterance_id, &mut languages);
+    let before_stop_returned = languages.len();
+    agent.start(None).await.unwrap();
+    release.notify_one();
+    assert!(
+        agent.wait_lid_idle(Duration::from_secs(5)).await,
+        "the identify did not finish"
+    );
+
+    take_languages(&mut rx, &mut utterance_id, &mut languages);
+    assert!(utterance_id.is_some(), "no user_speaking_start seen");
+    let late: Vec<_> = languages[before_stop_returned..]
+        .iter()
+        .filter(|id| **id == utterance_id)
+        .collect();
+    assert!(
+        late.is_empty(),
+        "user_language of the old utterance after stop() returned: {late:?}"
+    );
+    agent.stop().await.unwrap();
 }

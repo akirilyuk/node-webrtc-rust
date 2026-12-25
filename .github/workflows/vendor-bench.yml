@@ -139,6 +139,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/ram-target-dir
+
       - name: Google service account file
         shell: bash
         env:

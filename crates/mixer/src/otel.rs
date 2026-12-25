@@ -17,6 +17,7 @@ pub(crate) enum MixFrameOutcome {
     DecodeError,
     ListenerCatchupCompressed,
     ListenerSkipped,
+    ListenerRepeated,
 }
 
 #[cfg(feature = "otel")]
@@ -27,7 +28,7 @@ mod enabled {
 
     struct Instruments {
         counter: Counter<u64>,
-        attrs: [[KeyValue; 1]; 7],
+        attrs: [[KeyValue; 1]; 8],
     }
 
     static INSTRUMENTS: OnceLock<Instruments> = OnceLock::new();
@@ -48,6 +49,7 @@ mod enabled {
                 [KeyValue::new("outcome", "decode_error")],
                 [KeyValue::new("outcome", "listener_catchup_compressed")],
                 [KeyValue::new("outcome", "listener_skipped")],
+                [KeyValue::new("outcome", "listener_repeated")],
             ],
         })
     }

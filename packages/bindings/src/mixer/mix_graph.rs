@@ -7,13 +7,15 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use napi::bindgen_prelude::*;
+use napi::JsObject;
 use napi_derive::napi;
 use node_webrtc_rust_mixer::{Frame, MixGraph, Quat, Vec3, FRAME_BYTES};
 
 use crate::media::JsLocalAudioTrack;
 use crate::mixer::mix_pump::{NativeMixPump, NativeTtsQueue, PumpCmd, PUMP_FRAME};
 use crate::mixer::types::{
-    JsClientPose, JsDistanceParams, JsMixPlacement, JsMixStats, JsNativePumpStats, JsQuat, JsVec3,
+    JsClientPose, JsDistanceParams, JsMixAccountingEntry, JsMixPlacement, JsMixStats,
+    JsNativePumpStats, JsQuat, JsVec3,
 };
 
 /// Conference mix graph control handle (poses, groups, mutes, placements).
@@ -402,6 +404,48 @@ impl JsMixGraph {
             .map(Into::into))
     }
 
+    /// @internal Test-only, not public API: turns the mix accounting read by
+    /// `__testMixAccountingLog` on or off (off by default; production never records it).
+    #[napi(js_name = "__testSetMixAccounting")]
+    pub fn test_set_mix_accounting(&self, enabled: bool) -> Result<()> {
+        self.inner
+            .lock()
+            .map_err(|_| Error::from_reason("mix graph lock poisoned"))?
+            .set_accounting(enabled);
+        Ok(())
+    }
+
+    /// @internal Test-only, not public API: pushed frames of `source_id` that `listener_id`
+    /// did not hear on its own (queue merges plus this listener's merges and skips), from
+    /// bounded rings. Used by the mix continuity tests to attribute every missing frame.
+    #[napi(js_name = "__testMixAccountingLog")]
+    pub fn test_mix_accounting_log(
+        &self,
+        listener_id: String,
+        source_id: String,
+    ) -> Result<Vec<JsMixAccountingEntry>> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| Error::from_reason("mix graph lock poisoned"))?
+            .accounting_log(&listener_id, &source_id)
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// @internal Test-only, not public API: highest push seq of `source_id` at or before the
+    /// last tick `listener_id` heard of it (`null` before that or with the accounting off).
+    #[napi(js_name = "__testMixHeardHi")]
+    pub fn test_mix_heard_hi(&self, listener_id: String, source_id: String) -> Result<Option<f64>> {
+        Ok(self
+            .inner
+            .lock()
+            .map_err(|_| Error::from_reason("mix graph lock poisoned"))?
+            .accounting_heard_hi(&listener_id, &source_id)
+            .map(|v| v as f64))
+    }
+
     /// Pans a TTS frame for `listener_id` using the graph's TTS pose or placement.
     #[napi]
     pub fn pan_tts_frame(&self, pcm: Buffer, listener_id: String) -> Result<Buffer> {
@@ -487,23 +531,38 @@ impl JsMixGraph {
             .map(|p| p.cmd_tx.clone()))
     }
 
-    /// Pauses ticking and waits (bounded) for any in-flight write to finish.
-    #[napi]
-    pub async fn pause_native_pump(&self, listener_id: String) -> Result<()> {
-        let Some(tx) = self.pump_sender(&listener_id)? else {
-            return Ok(());
+    /// Queues `PumpCmd::Pause` on the calling thread, so a `resumeNativePump` called right after
+    /// (without awaiting) cannot overtake it. `None`: no such pump, or its task has ended.
+    fn request_pause(
+        &self,
+        listener_id: &str,
+    ) -> Result<Option<tokio::sync::oneshot::Receiver<()>>> {
+        let Some(tx) = self.pump_sender(listener_id)? else {
+            return Ok(None);
         };
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
-        if tx.send(PumpCmd::Pause(ack_tx)).is_err() {
-            return Ok(());
-        }
-        if tokio::time::timeout(Duration::from_secs(2), ack_rx)
-            .await
-            .is_err()
-        {
-            log::warn!("native mix pump pause timed out listener={listener_id}");
-        }
-        Ok(())
+        Ok(tx.send(PumpCmd::Pause(ack_tx)).ok().map(|()| ack_rx))
+    }
+
+    /// Pauses ticking and waits (bounded) for any in-flight write to finish. The pause is queued
+    /// when this is called; only the wait for its ack is asynchronous.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn pause_native_pump(&self, env: Env, listener_id: String) -> Result<JsObject> {
+        let ack_rx = self.request_pause(&listener_id)?;
+        env.execute_tokio_future(
+            async move {
+                if let Some(ack_rx) = ack_rx {
+                    if tokio::time::timeout(Duration::from_secs(2), ack_rx)
+                        .await
+                        .is_err()
+                    {
+                        log::warn!("native mix pump pause timed out listener={listener_id}");
+                    }
+                }
+                Ok(())
+            },
+            |env, ()| env.get_undefined(),
+        )
     }
 
     #[napi]
@@ -515,32 +574,48 @@ impl JsMixGraph {
     }
 
     /// Writes `frames` mixed frames (queued TTS or silence), optionally paced at 20 ms.
-    #[napi]
-    pub async fn burst_native_pump(
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn burst_native_pump(
         &self,
+        env: Env,
         listener_id: String,
         frames: u32,
         paced: bool,
-    ) -> Result<()> {
-        let Some(tx) = self.pump_sender(&listener_id)? else {
-            return Ok(());
+    ) -> Result<JsObject> {
+        let done_rx = self.request_burst(&listener_id, frames, paced)?;
+        env.execute_tokio_future(
+            async move {
+                if let Some(done_rx) = done_rx {
+                    let bound = PUMP_FRAME * frames + Duration::from_secs(2);
+                    if tokio::time::timeout(bound, done_rx).await.is_err() {
+                        log::warn!("native mix pump burst timed out listener={listener_id}");
+                    }
+                }
+                Ok(())
+            },
+            |env, ()| env.get_undefined(),
+        )
+    }
+
+    /// Queues `PumpCmd::Burst` on the calling thread (ordering as for `request_pause`).
+    fn request_burst(
+        &self,
+        listener_id: &str,
+        frames: u32,
+        paced: bool,
+    ) -> Result<Option<tokio::sync::oneshot::Receiver<()>>> {
+        let Some(tx) = self.pump_sender(listener_id)? else {
+            return Ok(None);
         };
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        if tx
+        Ok(tx
             .send(PumpCmd::Burst {
                 frames,
                 paced,
                 done: done_tx,
             })
-            .is_err()
-        {
-            return Ok(());
-        }
-        let bound = PUMP_FRAME * frames + Duration::from_secs(2);
-        if tokio::time::timeout(bound, done_rx).await.is_err() {
-            log::warn!("native mix pump burst timed out listener={listener_id}");
-        }
-        Ok(())
+            .ok()
+            .map(|()| done_rx))
     }
 
     /// Discards queued native TTS (barge-in); returns the discarded frame count.
@@ -653,5 +728,60 @@ mod tests {
             node_webrtc_rust_speech::otel::is_enabled(),
             "OTel must be initialised before the mixer caches its counter"
         );
+    }
+
+    /// A pause requested and not yet awaited must not let a later resume overtake it: the
+    /// command goes into the pump's queue when the request is made, not when it is awaited.
+    /// (`pause_native_pump` itself needs a JS `Env`; it queues through `request_pause`.)
+    #[test]
+    fn pause_requested_before_resume_reaches_the_pump_first() {
+        let graph = JsMixGraph::new();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        graph.pumps.lock().unwrap().insert(
+            "l".to_string(),
+            NativeMixPump {
+                cmd_tx,
+                queue: Arc::new(NativeTtsQueue::new()),
+                stats: Arc::new(Default::default()),
+            },
+        );
+        let _ack = graph.request_pause("l").unwrap();
+        graph.resume_native_pump("l".to_string()).unwrap();
+        let mut order = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            order.push(match cmd {
+                PumpCmd::Pause(_) => "pause",
+                PumpCmd::Resume => "resume",
+                _ => "other",
+            });
+        }
+        assert_eq!(order, ["pause", "resume"]);
+    }
+
+    /// A burst requested and not yet awaited must reach the pump before a later resume
+    /// (`burst_native_pump` needs a JS `Env`; it queues through `request_burst`).
+    #[test]
+    fn burst_requested_before_resume_reaches_the_pump_first() {
+        let graph = JsMixGraph::new();
+        let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+        graph.pumps.lock().unwrap().insert(
+            "l".to_string(),
+            NativeMixPump {
+                cmd_tx,
+                queue: Arc::new(NativeTtsQueue::new()),
+                stats: Arc::new(Default::default()),
+            },
+        );
+        let _done = graph.request_burst("l", 1, false).unwrap();
+        graph.resume_native_pump("l".to_string()).unwrap();
+        let mut order = Vec::new();
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            order.push(match cmd {
+                PumpCmd::Burst { .. } => "burst",
+                PumpCmd::Resume => "resume",
+                _ => "other",
+            });
+        }
+        assert_eq!(order, ["burst", "resume"]);
     }
 }

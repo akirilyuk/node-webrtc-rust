@@ -7,6 +7,8 @@
  * - Idle session teardown when the last client disconnects
  */
 
+import { randomBytes } from 'node:crypto'
+
 import type { SignalingServer } from '@node-webrtc-rust/signaling'
 import { SignalingClient } from '@node-webrtc-rust/signaling'
 import { AudioMixGraph } from '@node-webrtc-rust/sdk/mix'
@@ -220,7 +222,18 @@ interface SessionSlot {
   /** When false, a signaling `disconnected` event does not auto-rejoin (teardown). */
   reconnectEnabled: boolean
   reconnectInFlight: boolean
+  /** Pending delayed reconnect after a policy close (1008); cleared on teardown. */
+  reconnectTimer?: ReturnType<typeof setTimeout>
+  /** Next delay after a policy close; doubles up to the cap, resets after a stable connection. */
+  policyBackoffMs: number
+  /** When the agent socket last opened; undefined while closed. */
+  signalingOpenedAt?: number
 }
+
+const POLICY_CLOSE_CODE = 1008
+const POLICY_BACKOFF_START_MS = 1_000
+const POLICY_BACKOFF_MAX_MS = 30_000
+const POLICY_BACKOFF_STABLE_MS = 10_000
 
 /**
  * Manages many independent voice sessions inside one Node process.
@@ -249,6 +262,8 @@ export class SessionPod {
   private readonly preparedSessionJoinGraceMs: number
   private readonly log: (message: string) => void
   private readonly sessionBudget: VoiceSessionBudget
+  /** One signaling peer key per pod, so a re-prepared slot can rejoin a room under `protectPeerIds`. Never logged. */
+  private readonly signalingPeerKey = randomBytes(32).toString('hex')
   /** Lazily created when {@link SessionPodOptions.clientMixGraph} is omitted. */
   private podClientMixGraph?: ClientMixGraph
 
@@ -456,6 +471,7 @@ export class SessionPod {
       url: this.options.signalingUrl,
       room: sessionId,
       peerId: serverPeerId,
+      peerKey: this.signalingPeerKey,
       ...(this.options.signalingHeaders ? { headers: this.options.signalingHeaders } : {}),
     })
     // Resolve before any await another session could interleave with; keep the result local.
@@ -507,6 +523,7 @@ export class SessionPod {
       host,
       reconnectEnabled: true,
       reconnectInFlight: false,
+      policyBackoffMs: POLICY_BACKOFF_START_MS,
     }
 
     if (this.teardownIdle) {
@@ -563,6 +580,10 @@ export class SessionPod {
     const resolvedReason = endReason ?? slot.pendingEndReason
     slot.pendingEndReason = undefined
     slot.reconnectEnabled = false
+    if (slot.reconnectTimer) {
+      clearTimeout(slot.reconnectTimer)
+      slot.reconnectTimer = undefined
+    }
     this.cancelTeardownTimer(sessionId)
     await slot.host.close()
     slot.signaling.disconnect()
@@ -627,9 +648,30 @@ export class SessionPod {
   }
 
   private bindAgentSignalingReconnect(slot: SessionSlot): void {
-    slot.signaling.on('disconnected', () => {
+    slot.signaling.on('connected', () => {
+      slot.signalingOpenedAt = Date.now()
+    })
+    slot.signaling.on('disconnected', (code?: number, reason?: string) => {
+      const openedAt = slot.signalingOpenedAt
+      slot.signalingOpenedAt = undefined
       if (!slot.reconnectEnabled) return
-      void this.reconnectAgentSignaling(slot)
+      if (code !== POLICY_CLOSE_CODE) {
+        void this.reconnectAgentSignaling(slot)
+        return
+      }
+      if (openedAt !== undefined && Date.now() - openedAt >= POLICY_BACKOFF_STABLE_MS) {
+        slot.policyBackoffMs = POLICY_BACKOFF_START_MS
+      }
+      if (slot.reconnectTimer) return
+      const delayMs = slot.policyBackoffMs
+      slot.policyBackoffMs = Math.min(delayMs * 2, POLICY_BACKOFF_MAX_MS)
+      this.log(
+        `[pod] agent signaling closed code=${code} reason=${JSON.stringify(reason ?? '')} — reconnecting session ${slot.sessionId} in ${delayMs}ms`,
+      )
+      slot.reconnectTimer = setTimeout(() => {
+        slot.reconnectTimer = undefined
+        void this.reconnectAgentSignaling(slot)
+      }, delayMs)
     })
   }
 

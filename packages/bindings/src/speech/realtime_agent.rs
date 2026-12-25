@@ -474,7 +474,8 @@ impl JsRealtimeVoiceAgent {
 
     /// Runs the inbound PCM loop natively: reads `track`, pushes frames into `mix_graph` for
     /// `participant_id` (unless globally muted), notifies the track's read tee and feeds the
-    /// agent. Call after `start`.
+    /// agent. Call when `start` begins (not after it resolves): frames read while the provider
+    /// session opens are held natively and sent first once it is open.
     #[napi]
     pub fn start_native_inbound(
         &self,
@@ -537,7 +538,7 @@ impl JsRealtimeVoiceAgent {
                         .map_err(|e| e.to_string())
                 }
             },
-            move || read_agent.is_running(),
+            move || read_agent.accepts_inbound(),
             napi::bindgen_prelude::spawn,
         ));
         Ok(())

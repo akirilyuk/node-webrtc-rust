@@ -34,6 +34,8 @@ const REANCHOR_GAP: Duration = Duration::from_millis(100);
 const REPORT_EVERY_MS: u32 = 250;
 const GAP_FILL_AFTER: Duration = Duration::from_millis(100);
 const CLOSE_BOUND: Duration = Duration::from_secs(2);
+/// Inbound audio held while the provider session opens: 5 s of 48 kHz stereo s16le.
+const PRE_OPEN_MAX_BYTES: usize = 5_000 / FRAME_MS as usize * FRAME_BYTES;
 
 /// Boxed future returned by a [`ToolHandler`].
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -127,6 +129,27 @@ struct PlayState {
     done_index: Option<u32>,
 }
 
+/// Inbound resampler plus the audio that arrived before it existed. Until `start` has opened the
+/// provider (or before `start` runs at all) frames wait in `pending`, bounded by
+/// [`PRE_OPEN_MAX_BYTES`] with the oldest dropped; `start` sends them first, in order, under
+/// this lock, so no later frame can overtake them. `stop` and a failed start discard them.
+#[derive(Default)]
+struct InboundState {
+    resampler: Option<Stereo48kToMono>,
+    pending: VecDeque<Bytes>,
+    pending_bytes: usize,
+    /// Frames dropped from `pending` because it was full.
+    dropped: u64,
+}
+
+impl InboundState {
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.pending_bytes = 0;
+        self.dropped = 0;
+    }
+}
+
 struct PendingTool {
     called_at: Instant,
     timer: Option<AbortHandle>,
@@ -164,7 +187,7 @@ struct Inner {
     write_error_reported: AtomicBool,
     push_error_reported: AtomicBool,
     last_inbound: Mutex<Instant>,
-    inbound: Mutex<Option<Stereo48kToMono>>,
+    inbound: Mutex<InboundState>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     sender: Arc<AudioSender>,
 }
@@ -866,7 +889,7 @@ impl RealtimeVoiceAgent {
                 write_error_reported: AtomicBool::new(false),
                 push_error_reported: AtomicBool::new(false),
                 last_inbound: Mutex::new(Instant::now()),
-                inbound: Mutex::new(None),
+                inbound: Mutex::new(InboundState::default()),
                 tasks: Mutex::new(Vec::new()),
                 sender: Arc::new(AudioSender::new(QUEUE_FRAMES)),
             }),
@@ -896,6 +919,7 @@ impl RealtimeVoiceAgent {
         match self.start_inner(writer).await {
             Ok(()) => Ok(()),
             Err(e) => {
+                lk(&inner.inbound).clear_pending();
                 inner.started.store(false, Ordering::SeqCst);
                 Err(e)
             }
@@ -926,10 +950,33 @@ impl RealtimeVoiceAgent {
             return Err(SpeechError::Config("stopped during start".into()));
         }
         let format = provider.input_format();
-        *lk(&inner.inbound) = Some(Stereo48kToMono::new(format.sample_rate)?);
+        let mut resampler = Stereo48kToMono::new(format.sample_rate)?;
         let now = Instant::now();
         *lk(&inner.t0) = now;
         *lk(&inner.last_inbound) = now;
+        {
+            // Audio that arrived while `open` was in flight goes out first, in 20 ms chunks.
+            // Holding the lock until the resampler is in place keeps later frames behind it.
+            let mut st = lk(&inner.inbound);
+            let mut mono = Vec::with_capacity(st.pending_bytes / 4 + 64);
+            for frame in st.pending.drain(..) {
+                mono.extend_from_slice(&resampler.push(&frame));
+            }
+            st.pending_bytes = 0;
+            let dropped = std::mem::take(&mut st.dropped);
+            let chunk = ((format.sample_rate as usize * FRAME_MS as usize / 1000) * 2).max(2);
+            for c in mono.chunks(chunk) {
+                inner.enqueue_audio(Bytes::copy_from_slice(c));
+            }
+            if dropped > 0 {
+                let msg = format!(
+                    "s2s pre-open inbound buffer full: dropped {dropped} oldest frame(s) while the session opened"
+                );
+                crate::s2s::s2s_debug("agent", "drop", "inbound_audio", &msg);
+                inner.debug_line(&msg);
+            }
+            st.resampler = Some(resampler);
+        }
 
         let on_push_error = {
             let inner = inner.clone();
@@ -979,19 +1026,37 @@ impl RealtimeVoiceAgent {
     }
 
     /// Queues one inbound frame (48 kHz stereo s16le) for the provider; it never awaits the
-    /// vendor. A failed vendor push is reported once as an `Error` event (`push_audio_failed`),
-    /// not as a return value here. Returns `Err` only when the agent is not running or is closed.
+    /// vendor. Frames that arrive before the provider session is open (before or during
+    /// `start`) are held, up to 5 s with the oldest dropped, and sent first once it opens; `stop`
+    /// or a failed start discards them. A failed vendor push is reported once as an `Error`
+    /// event (`push_audio_failed`), not as a return value here. Returns `Err` only when the agent
+    /// is stopped or closed.
     pub async fn process_inbound_pcm(&self, pcm: Bytes, _duration_ms: u32) -> SpeechResult<()> {
         let inner = &self.inner;
-        if !inner.started.load(Ordering::SeqCst) {
-            return Err(SpeechError::NotRunning);
-        }
         if inner.stopped.load(Ordering::SeqCst) || inner.closed.load(Ordering::SeqCst) {
             return Err(inner.closed_error());
         }
         let mono = {
-            let mut g = lk(&inner.inbound);
-            g.as_mut().ok_or(SpeechError::NotRunning)?.push(&pcm)
+            let mut st = lk(&inner.inbound);
+            match st.resampler.as_mut() {
+                Some(r) => r.push(&pcm),
+                None => {
+                    st.pending_bytes += pcm.len();
+                    st.pending.push_back(pcm);
+                    while st.pending_bytes > PRE_OPEN_MAX_BYTES && st.pending.len() > 1 {
+                        if let Some(old) = st.pending.pop_front() {
+                            st.pending_bytes -= old.len();
+                            st.dropped += 1;
+                            if st.dropped == 1 {
+                                eprintln!(
+                                    "[voice] s2s inbound audio held for more than 5 s while the session opens: dropping the oldest frames"
+                                );
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+            }
         };
         *lk(&inner.last_inbound) = Instant::now();
         if mono.is_empty() {
@@ -1048,6 +1113,13 @@ impl RealtimeVoiceAgent {
         }
     }
 
+    /// False once the agent is stopped or closed: the inbound loop may feed it until then,
+    /// also while `start` is still opening the provider session.
+    pub fn accepts_inbound(&self) -> bool {
+        let i = &self.inner;
+        !i.stopped.load(Ordering::SeqCst) && !i.closed.load(Ordering::SeqCst)
+    }
+
     pub fn is_running(&self) -> bool {
         let i = &self.inner;
         i.started.load(Ordering::SeqCst)
@@ -1058,6 +1130,7 @@ impl RealtimeVoiceAgent {
     /// Stops the session; returns within about 2 s even if the provider hangs.
     pub async fn stop(&self) -> SpeechResult<()> {
         let inner = &self.inner;
+        lk(&inner.inbound).clear_pending();
         if !inner.started.load(Ordering::SeqCst) || inner.stopped.swap(true, Ordering::SeqCst) {
             return Ok(());
         }

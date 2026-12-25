@@ -16,28 +16,67 @@ IMAGE="${CI_IMAGE_LOCAL:-node-webrtc-rust-ci-build:local}"
 USE_DOCKER="${CI_VERIFY_RELEASE_TS_IN_DOCKER:-}"
 VERIFY_VERSION="${VERIFY_RELEASE_VERSION:-9.9.9-verify}"
 
+# Global: the EXIT trap runs after run_inner's locals are gone.
+VERSION_BACKUP=""
+
+# Files the version bump rewrites (npm version touches the root lockfile too).
+bumped_files() {
+  (
+    cd "$ROOT"
+    echo package-lock.json
+    find packages \( -name node_modules -o -name dist \) -prune -o -type f -name package.json -print
+  )
+}
+
+snapshot_versions() {
+  local f dir index
+  dir="$(mktemp -d)"
+  while IFS= read -r f; do
+    mkdir -p "$dir/$(dirname "$f")"
+    cp -p "$ROOT/$f" "$dir/$f"
+  done < <(bumped_files)
+  # `npm version` in packages/bindings runs `napi version`, which stages the
+  # bumped files with `git add`. Give this run a private copy of the index so
+  # the caller's index (and its staged edits) is never changed. The copy lives
+  # in $dir/git-index; restore_versions skips it and its lock file.
+  if index="$(git -C "$ROOT" rev-parse --path-format=absolute --git-path index 2>/dev/null)" && [[ -f "$index" ]]; then
+    cp -p "$index" "$dir/git-index"
+    export GIT_INDEX_FILE="$dir/git-index"
+  fi
+  # Set last: a partial snapshot must never be restored over good files.
+  VERSION_BACKUP="$dir"
+}
+
+# Put the saved copies back byte for byte (uncommitted edits survive). No git:
+# the docker mode runs as another user where git may refuse the mounted repo.
+restore_versions() {
+  local status=$?
+  if [[ -z "$VERSION_BACKUP" ]]; then
+    exit "$status"
+  fi
+  if [[ ! -d "$VERSION_BACKUP" ]]; then
+    echo "ERROR: saved copies are missing: $VERSION_BACKUP" >&2
+    exit 1
+  fi
+  local f
+  while IFS= read -r f; do
+    if ! cp -p "$VERSION_BACKUP/$f" "$ROOT/$f"; then
+      echo "ERROR: could not restore $f; saved copies are in $VERSION_BACKUP" >&2
+      exit 1
+    fi
+  done < <(cd "$VERSION_BACKUP" && find . -type f ! -path './git-index*' | sed 's|^\./||')
+  rm -rf "$VERSION_BACKUP"
+  exit "$status"
+}
+
 run_inner() {
   local verify_version="$1"
   local root="$2"
 
   cd "$root"
 
-  restore_versions() {
-    git restore --source=HEAD --staged --worktree \
-      packages/bindings/package.json \
-      packages/bindings/npm/darwin-arm64/package.json \
-      packages/bindings/npm/darwin-x64/package.json \
-      packages/bindings/npm/linux-arm64-gnu/package.json \
-      packages/bindings/npm/linux-x64-gnu/package.json \
-      packages/bindings/npm/linux-x64-musl/package.json \
-      packages/bindings/npm/win32-x64-msvc/package.json \
-      packages/sdk/package.json \
-      packages/signaling/package.json \
-      packages/helpers/package.json \
-      packages/voice-catalog/package.json \
-      2>/dev/null || true
-  }
   trap restore_versions EXIT
+  snapshot_versions
 
   bash "$root/scripts/ci/validate-package-lock-optional-bindings.sh"
 

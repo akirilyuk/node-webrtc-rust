@@ -425,7 +425,7 @@ After publish: `bash scripts/ci/refresh-package-lock-optional-bindings.sh` (or m
 | [`collect-native-tool-identity.sh`](collect-native-tool-identity.sh)                                                                    | fingerprint/manifest jobs                               | Declared + resolved tool identity exports                                                                                                                        |
 | [`check-release-targets.sh`](check-release-targets.sh)                                                                                  | contract tests / CI verify                              | Six-target ↔ npm platform package / optionalDependency completeness                                                                                              |
 | [`native-cache-epoch`](native-cache-epoch)                                                                                              | fingerprint inputs                                      | Manual epoch — bump to force-rebuild all native digests                                                                                                          |
-| [`verify-release-publish-ts.sh`](verify-release-publish-ts.sh)                                                                          | Local release publish TS parity                         | `npm ci --ignore-scripts`, version bump, `build-ts-workspace.sh`                                                                                                 |
+| [`verify-release-publish-ts.sh`](verify-release-publish-ts.sh)                                                                          | Local release publish TS parity                         | `npm ci --ignore-scripts`, version bump, `build-ts-workspace.sh`; leaves the tree unchanged                                                                      |
 | [`build-ts-workspace.sh`](build-ts-workspace.sh)                                                                                        | PR build-ts + integration fallback                      | sdk core → signaling → full sdk                                                                                                                                  |
 | [`run-pr-integration.sh`](run-pr-integration.sh)                                                                                        | PR test job                                             | [`npm-ci-workspace.sh`](npm-ci-workspace.sh), cargo test (incl. speech), optional build:ts, npm test, [`run-sherpa-example-ci.sh e2e`](run-sherpa-example-ci.sh) |
 | [`run-sherpa-example-ci.sh`](run-sherpa-example-ci.sh)                                                                                  | quality (`typecheck`, `vitest`) + test (`e2e`)          | Sherpa `tsc`; **all** `test:roundtrip-counting` Vitest; **all** `start:roundtrip-*` E2E after model download                                                     |
@@ -558,6 +558,7 @@ bash scripts/ci/cargo-via-ci-image.test.sh
 bash scripts/ci/compute-pr-job-gates.test.sh
 bash scripts/ci/pr-workflow-gates.test.sh
 bash scripts/ci/ci-test-image-models.test.sh
+bash scripts/ci/verify-release-publish-ts.test.sh
 ```
 
 Wired at the top of [`verify-checks.sh`](verify-checks.sh).

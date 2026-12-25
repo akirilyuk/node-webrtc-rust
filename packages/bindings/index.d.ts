@@ -1028,7 +1028,8 @@ export declare class JsRealtimeVoiceAgent {
   /**
    * Runs the inbound PCM loop natively: reads `track`, pushes frames into `mix_graph` for
    * `participant_id` (unless globally muted), notifies the track's read tee and feeds the
-   * agent. Call after `start`.
+   * agent. Call when `start` begins (not after it resolves): frames read while the provider
+   * session opens are held natively and sent first once it is open.
    */
   startNativeInbound(track: JsMediaStreamTrack, mixGraph?: JsMixGraph | undefined | null, participantId?: string | undefined | null): void
   /**

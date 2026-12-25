@@ -230,18 +230,31 @@ export class RealtimeVoiceAgent {
    */
   async start(options: RealtimeStartOptions): Promise<void> {
     debugFn(MODULE, 'start')
-    await this.native.start()
-    this.ended = false
-    if (options.inboundMode === 'js') {
-      this.jsInbound = true
-      void this.runJsInboundLoop(options.inboundTrack)
-    } else {
-      this.native.startNativeInbound(
-        options.inboundTrack.native,
-        options.mixGraph?.getNativeGraph() ?? null,
-        options.participantId ?? null,
-      )
+    // Reading starts together with the provider open (WebSocket and session setup, which can
+    // take seconds): the native agent holds what the caller says meanwhile and sends it first
+    // once the session is open. Reading only after open left that audio queued behind the
+    // receiver and burst it into the mix graph and the vendor at once.
+    const opening = this.native.start()
+    try {
+      if (options.inboundMode === 'js') {
+        this.jsInbound = true
+        void this.runJsInboundLoop(options.inboundTrack)
+      } else {
+        this.native.startNativeInbound(
+          options.inboundTrack.native,
+          options.mixGraph?.getNativeGraph() ?? null,
+          options.participantId ?? null,
+        )
+      }
+      await opening
+    } catch (error: unknown) {
+      // Ends the inbound loop and discards the audio held natively.
+      this.jsInbound = false
+      await opening.catch(() => undefined)
+      await this.native.stop().catch(() => undefined)
+      throw error
     }
+    this.ended = false
     this.pullLoop = this.runPullLoop()
   }
 

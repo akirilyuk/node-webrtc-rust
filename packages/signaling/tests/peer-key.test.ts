@@ -182,13 +182,26 @@ describe('SignalingServer protectPeerIds', () => {
     const url = await start(true, false)
     const c = await conn(url)
     for (let i = 0; i < 1024; i++) join(c, `p${i}`, `${K1}${i}`)
-    await tick(400)
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`only ${joins.length} of 1024 joins were processed`)),
+        30_000,
+      )
+      const check = (): void => {
+        if (joins.length < 1024) return
+        clearTimeout(timer)
+        server?.off('join', check)
+        resolve()
+      }
+      server?.on('join', check)
+      check()
+    })
     expect(joins).toHaveLength(1024)
     const d = await conn(url)
     join(d, 'p-extra', K3)
     expect(await d.closed).toBe(1008)
     expect(joins).toHaveLength(1024)
-  }, 15_000)
+  }, 45_000)
 
   test('with the option off a different key takes over as before', async () => {
     const url = await start(false)

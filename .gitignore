@@ -27,3 +27,6 @@ Thumbs.db
 .test-logs/
 .napi-surface-snapshot/
 .npmrc_release
+
+# Git worktrees nested in a checkout
+.worktrees/

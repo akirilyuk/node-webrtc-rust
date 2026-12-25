@@ -8,6 +8,8 @@ export default tseslint.config(
       '**/node_modules/**',
       '**/dist/**',
       '**/target/**',
+      // Git worktrees nested in a checkout lint in their own tree
+      '.worktrees/**',
       'packages/bindings/index.js',
       'packages/bindings/index.d.ts',
       // Browser demo scripts (not part of Node/TS package lint scope)

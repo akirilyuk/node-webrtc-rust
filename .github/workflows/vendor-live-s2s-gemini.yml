@@ -64,6 +64,8 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/ram-target-dir
+
       - name: Require Gemini key
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

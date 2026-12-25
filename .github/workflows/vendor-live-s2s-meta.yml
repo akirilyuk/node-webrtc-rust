@@ -64,6 +64,8 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/ram-target-dir
+
       - name: Require Meta Model API key
         env:
           META_MODEL_API_KEY: ${{ secrets.META_MODEL_API_KEY }}

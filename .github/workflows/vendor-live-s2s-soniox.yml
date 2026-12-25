@@ -64,6 +64,8 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/ram-target-dir
+
       - name: Require Soniox API key
         env:
           SONIOX_API_KEY: ${{ secrets.SONIOX_API_KEY }}

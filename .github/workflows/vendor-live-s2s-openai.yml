@@ -63,6 +63,8 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/ram-target-dir
+
       - name: Require OpenAI key
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_LIVE_KEY }}

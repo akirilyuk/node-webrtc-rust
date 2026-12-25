@@ -30,7 +30,13 @@ case "${1:-}" in
       const l = JSON.parse(fs.readFileSync(lf, 'utf8'));
       l.packages['packages/bindings'].version = v;
       fs.writeFileSync(lf, JSON.stringify(l, null, 2) + '\n');
+      const pf = 'npm/darwin-arm64/package.json';
+      const q = JSON.parse(fs.readFileSync(pf, 'utf8'));
+      q.version = v;
+      fs.writeFileSync(pf, JSON.stringify(q, null, 2) + '\n');
     " "$2"
+    # like the real npm: the package's "version" script (napi version) stages the bumped files
+    git add package.json npm/darwin-arm64/package.json
     ;;
   *) exit 1 ;;
 esac
@@ -119,6 +125,9 @@ R3="$TMP/r3/repo"; mkdir -p "$TMP/r3"; make_repo "$R3"
     const p = JSON.parse(fs.readFileSync('packages/sdk/package.json', 'utf8'));
     p.localEdit = true;
     fs.writeFileSync('packages/sdk/package.json', JSON.stringify(p, null, 2) + '\n');
+    require('child_process').execFileSync('git', ['add', 'packages/sdk/package.json']);
+    p.localUnstaged = true;
+    fs.writeFileSync('packages/sdk/package.json', JSON.stringify(p, null, 2) + '\n');
     const l = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
     l.localEdit = true;
     fs.writeFileSync('package-lock.json', JSON.stringify(l, null, 2) + '\n');
@@ -126,9 +135,14 @@ R3="$TMP/r3/repo"; mkdir -p "$TMP/r3"; make_repo "$R3"
 )
 before_pkg="$(sha "$R3/packages/sdk/package.json")"
 before_lock="$(sha "$R3/package-lock.json")"
+git -C "$R3" diff --cached >"$TMP/r3/cached.before"
+git -C "$R3" diff >"$TMP/r3/diff.before"
+[[ -s "$TMP/r3/cached.before" && -s "$TMP/r3/diff.before" ]] || fail "fixture: expected staged and unstaged edits"
 run_script "$R3" || { cat "$TMP/r3/run.out" >&2; fail "run with local edits exited non-zero"; }
 [[ "$(sha "$R3/packages/sdk/package.json")" == "$before_pkg" ]] || fail "packages/sdk/package.json changed"
 [[ "$(sha "$R3/package-lock.json")" == "$before_lock" ]] || fail "package-lock.json changed"
+git -C "$R3" diff --cached | cmp -s - "$TMP/r3/cached.before" || fail "staged changes differ after the run"
+git -C "$R3" diff | cmp -s - "$TMP/r3/diff.before" || fail "unstaged changes differ after the run"
 echo "ok: uncommitted edits survive"
 
 # 4. the check sees the leak: script without package-lock.json in bumped_files

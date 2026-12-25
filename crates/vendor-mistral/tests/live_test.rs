@@ -18,12 +18,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use node_webrtc_rust_speech::config::{SttConfig, SttVendor, TtsConfig, TtsVendor};
-use node_webrtc_rust_speech::pipeline::{TtsAudioChunk, TtsProgressiveSink, TtsProvider};
+use node_webrtc_rust_speech::pipeline::{
+    SttProvider, TtsAudioChunk, TtsProgressiveSink, TtsProvider,
+};
 use node_webrtc_rust_vendor_live_support::audio::{COUNT_PHRASE, COUNT_WORDS};
 use node_webrtc_rust_vendor_live_support::env::live_env;
 use node_webrtc_rust_vendor_live_support::stt::measure_stt;
 use node_webrtc_rust_vendor_live_support::vad_gate::{silence_stereo_48k, STT_CLIP_TAIL_MS};
-use node_webrtc_rust_vendor_mistral::{resolve_base_url_from_env, MistralStt, MistralTts};
+use node_webrtc_rust_vendor_mistral::{
+    resolve_base_url_from_env, MistralBatchStt, MistralStt, MistralTts,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -209,61 +213,59 @@ async fn tts_3_streams() {
     assert_streams("voxtral-mini-tts-3-0").await;
 }
 
-/// Voxtral TTS speaks the counting phrase; the VAD gate drops the silence padding; the gated
-/// 16 kHz frames stream to the realtime model at real-time pace; one finalize ends the
-/// utterance. Only counts and timings are printed.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transcribe_realtime_3_live_vad_gated_roundtrip() {
-    let Some(key) = live_key() else { return };
-
-    let speech: Vec<u8> = tts(&key, "voxtral-mini-tts-3-0")
+/// Voxtral TTS speaks the counting phrase; 1 s of silence before and a tail longer than the VAD
+/// hangover after, so the speech segment ends.
+async fn counting_clip(key: &str) -> Vec<u8> {
+    let speech: Vec<u8> = tts(key, "voxtral-mini-tts-3-0")
         .synthesize_progressive(COUNT_PHRASE, None)
         .await
         .unwrap_or_else(|err| panic!("voxtral tts failed: {err}"))
         .into_iter()
         .flat_map(|chunk| chunk.pcm)
         .collect();
-    // 1 s of silence before and a tail longer than the VAD hangover after, so the speech
-    // segment ends.
-    let stereo = [
+    [
         silence_stereo_48k(1000),
         speech,
         silence_stereo_48k(STT_CLIP_TAIL_MS),
     ]
-    .concat();
+    .concat()
+}
 
-    let mut stt = MistralStt::new(&SttConfig {
+fn stt_config(key: &str, model: Option<&str>) -> SttConfig {
+    SttConfig {
         provider: SttVendor::Mistral,
-        model: None,
+        model: model.map(str::to_string),
         model_path: None,
         language: Some("en".into()),
-        api_key: Some(key),
+        api_key: Some(key.to_string()),
         endpoint: None,
         transport: None,
-    })
-    .unwrap_or_else(|err| panic!("stt config: {err}"));
+    }
+}
 
-    let sample = measure_stt(&mut stt, &stereo, &COUNT_WORDS)
+/// Gated 16 kHz frames go to `stt` at real-time pace; one finalize ends the utterance. Only
+/// counts and timings are printed.
+async fn assert_stt_roundtrip(stt: &mut dyn SttProvider, stereo: &[u8], label: &str) {
+    let sample = measure_stt(stt, stereo, &COUNT_WORDS)
         .await
         .unwrap_or_else(|err| panic!("stt roundtrip failed: {err}"));
-    use node_webrtc_rust_speech::pipeline::SttProvider;
     let _ = stt.stop().await;
 
-    println!("mistral_stt_open_ms {}", sample.open_ms);
+    println!("mistral_stt_open_ms {label} {}", sample.open_ms);
     println!(
-        "mistral_stt_commit_to_final_ms {}",
+        "mistral_stt_commit_to_final_ms {label} {}",
         sample.finalize_to_final_ms
     );
     println!(
-        "mistral_stt_speech_end_to_final_ms {}",
+        "mistral_stt_speech_end_to_final_ms {label} {}",
         sample.speech_end_to_final_ms
     );
     println!(
-        "mistral_stt_pushed_ms {}/{}",
+        "mistral_stt_pushed_ms {label} {}/{}",
         sample.pushed_ms, sample.total_ms
     );
     println!(
-        "mistral_stt_words {}/{} partials={}",
+        "mistral_stt_words {label} {}/{} partials={}",
         sample.matched_words,
         COUNT_WORDS.len(),
         sample.partials_before_finalize
@@ -280,6 +282,50 @@ async fn transcribe_realtime_3_live_vad_gated_roundtrip() {
         sample.pushed_ms,
         sample.total_ms
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn transcribe_realtime_3_live_vad_gated_roundtrip() {
+    let Some(key) = live_key() else { return };
+    let stereo = counting_clip(&key).await;
+    let mut stt =
+        MistralStt::new(&stt_config(&key, None)).unwrap_or_else(|err| panic!("stt config: {err}"));
+    assert_stt_roundtrip(&mut stt, &stereo, "realtime-3-0").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mistral_realtime_31_live() {
+    let Some(key) = live_key() else { return };
+    let stereo = counting_clip(&key).await;
+    let mut stt = MistralStt::new(&stt_config(
+        &key,
+        Some("voxtral-mini-transcribe-realtime-3-1"),
+    ))
+    .unwrap_or_else(|err| panic!("stt config: {err}"));
+    assert_stt_roundtrip(&mut stt, &stereo, "realtime-3-1").await;
+}
+
+async fn batch_live(model: &str) {
+    let Some(key) = live_key() else { return };
+    let stereo = counting_clip(&key).await;
+    let mut stt = MistralBatchStt::new(&stt_config(&key, Some(model)))
+        .unwrap_or_else(|err| panic!("stt config: {err}"));
+    assert_stt_roundtrip(&mut stt, &stereo, model).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mistral_batch_mini_31_live() {
+    batch_live("voxtral-mini-transcribe-3-1").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mistral_batch_small_31_live() {
+    batch_live("voxtral-small-transcribe-3-1").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mistral_tts_31_live() {
+    assert_streams("voxtral-mini-tts-3-1").await;
 }
 
 #[test]

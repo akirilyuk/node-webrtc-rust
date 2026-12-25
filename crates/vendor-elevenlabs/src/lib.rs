@@ -1,3 +1,5 @@
+#[cfg(feature = "live")]
+mod dialogue;
 mod factory;
 mod matrix;
 mod stt;
@@ -8,9 +10,10 @@ mod ws_connect;
 
 pub use factory::ElevenLabsFactory;
 pub use matrix::{
-    full_body_url, http_stream_url, implemented_tts_transports, tts_delivery_plan,
-    tts_progressive_transport, tts_progressive_transport_for, tts_websocket_allowed,
-    websocket_stream_input_url, DEFAULT_MODEL_ID, HTTP_STREAM_DOC, WS_STREAM_INPUT_DOC,
+    dialogue_websocket_url, full_body_url, http_stream_url, implemented_tts_transports,
+    is_v4_model, tts_delivery_plan, tts_progressive_transport, tts_progressive_transport_for,
+    tts_websocket_allowed, websocket_stream_input_url, DEFAULT_MODEL_ID, DIALOGUE_WS_DOC,
+    HTTP_STREAM_DOC, WS_STREAM_INPUT_DOC,
 };
 pub use stt_matrix::{
     default_stt_model, implemented_stt_transports, realtime_websocket_url,

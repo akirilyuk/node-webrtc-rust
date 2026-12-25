@@ -46,12 +46,16 @@ fn tts(key: &str, transport: &str) -> Box<dyn TtsProvider> {
 }
 
 fn stt(key: &str) -> Box<dyn SttProvider> {
+    stt_with(key, voice_catalog::default_stt_model(ID), None)
+}
+
+fn stt_with(key: &str, model: Option<&str>, language: Option<&str>) -> Box<dyn SttProvider> {
     DeepgramFactory
         .create_stt(&SttConfig {
             provider: SttVendor::Deepgram,
-            model: voice_catalog::default_stt_model(ID).map(str::to_string),
+            model: model.map(str::to_string),
             model_path: None,
-            language: None,
+            language: language.map(str::to_string),
             api_key: Some(key.to_string()),
             endpoint: None,
             transport: None,
@@ -128,6 +132,22 @@ async fn deepgram_tts_live_reuses_socket() {
 /// agent's VAD, streams only the speech and checks the words. The transcript is never printed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deepgram_stt_live_vad_gated_roundtrip() {
+    stt_roundtrip(None, None).await;
+}
+
+/// Flux v1.5 (`/v2/listen`) with the same round trip.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deepgram_flux_v15_live() {
+    stt_roundtrip(Some("flux-general-en-v1.5"), None).await;
+}
+
+/// Flux multilingual v1.5 with an English language hint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deepgram_flux_multi_v15_live() {
+    stt_roundtrip(Some("flux-general-multi-v1.5"), Some("en")).await;
+}
+
+async fn stt_roundtrip(model: Option<&str>, language: Option<&str>) {
     let Some(key) = live_key() else { return };
     let speech: Vec<u8> = tts(&key, "auto")
         .synthesize_progressive(STT_PHRASE, None)
@@ -145,7 +165,10 @@ async fn deepgram_stt_live_vad_gated_roundtrip() {
     ]
     .concat();
 
-    let mut provider = stt(&key);
+    let mut provider = match model {
+        Some(model) => stt_with(&key, Some(model), language),
+        None => stt(&key),
+    };
     let sample = measure_stt(provider.as_mut(), &stereo, &STT_WORDS)
         .await
         .unwrap_or_else(|err| panic!("{ID} stt failed: {err}"));

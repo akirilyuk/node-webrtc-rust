@@ -349,6 +349,22 @@ mod tests {
     }
 
     #[test]
+    fn deepgram_lists_flux_stt_models_and_keeps_the_default() {
+        let models = stt_models("deepgram").unwrap();
+        for id in [
+            "flux-general-en",
+            "flux-general-en-v1.0",
+            "flux-general-en-v1.5",
+            "flux-general-multi",
+            "flux-general-multi-v1.0",
+            "flux-general-multi-v1.5",
+        ] {
+            assert!(models.contains(&id), "missing {id}");
+        }
+        assert_eq!(default_stt_model("deepgram"), Some("nova-2"));
+    }
+
+    #[test]
     fn deepgram_lists_two_tts_transports() {
         assert_eq!(tts_transports("deepgram"), &["websocket", "http"]);
         assert_eq!(default_tts_transport("deepgram"), Some("websocket"));
@@ -365,6 +381,22 @@ mod tests {
     }
 
     #[test]
+    fn elevenlabs_lists_v4_tts_and_scribe_v3_live() {
+        let stt = stt_models("elevenlabs").unwrap();
+        assert!(stt.contains(&"scribe_v3_live"));
+        assert!(stt.contains(&"scribe_v2_realtime"));
+        let tts = tts_models("elevenlabs").unwrap();
+        for id in ["eleven_v4", "eleven_v4_turbo"] {
+            assert!(tts.contains(&id), "missing {id}");
+        }
+        assert_eq!(default_stt_model("elevenlabs"), Some("scribe_v2_realtime"));
+        assert_eq!(
+            default_tts_model("elevenlabs"),
+            Some("eleven_multilingual_v2")
+        );
+    }
+
+    #[test]
     fn mistral_catalog_entry() {
         assert_eq!(default_tts_model("mistral"), Some("voxtral-mini-tts-3-0"));
         assert_eq!(default_tts_voice("mistral"), Some("voice_478"));
@@ -375,18 +407,74 @@ mod tests {
         assert_eq!(tts_voice_ids("mistral"), Some("open"));
         assert_eq!(tts_transports("mistral"), &["http"]);
         assert_eq!(default_tts_transport("mistral"), Some("http"));
-        assert_eq!(stt_transports("mistral"), &["websocket"]);
+        assert_eq!(stt_transports("mistral"), &["websocket", "http"]);
         assert_eq!(default_stt_transport("mistral"), Some("websocket"));
+        assert_eq!(
+            stt_models("mistral"),
+            Some(
+                &[
+                    "voxtral-mini-transcribe-realtime-3-0",
+                    "voxtral-mini-transcribe-realtime-3",
+                    "voxtral-mini-transcribe-realtime-3-1",
+                    "voxtral-mini-transcribe-3-1",
+                    "voxtral-small-transcribe-3-1"
+                ][..]
+            )
+        );
         assert_eq!(
             tts_models("mistral"),
             Some(
                 &[
                     "voxtral-mini-tts-3-0",
                     "voxtral-mini-tts-3",
-                    "voxtral-mini-tts-realtime-3-0"
+                    "voxtral-mini-tts-realtime-3-0",
+                    "voxtral-mini-tts-3-1"
                 ][..]
             )
         );
+    }
+
+    #[test]
+    fn inworld_catalog_entry() {
+        assert_eq!(
+            default_stt_model("inworld"),
+            Some("inworld/inworld-stt-1.5")
+        );
+        assert_eq!(
+            stt_models("inworld"),
+            Some(&["inworld/inworld-stt-1.5", "inworld/inworld-stt-1"][..])
+        );
+        assert_eq!(stt_transports("inworld"), &["websocket"]);
+        assert_eq!(default_stt_transport("inworld"), Some("websocket"));
+    }
+
+    #[test]
+    fn soniox_catalog_entry() {
+        assert_eq!(default_stt_model("soniox"), Some("stt-rt-v6"));
+        assert_eq!(stt_models("soniox"), Some(&["stt-rt-v6", "stt-rt-v5"][..]));
+        assert_eq!(stt_transports("soniox"), &["websocket"]);
+        assert_eq!(default_stt_transport("soniox"), Some("websocket"));
+    }
+
+    #[test]
+    fn speechify_catalog_entry() {
+        assert_eq!(default_stt_model("speechify"), Some("homer-1.0"));
+        assert_eq!(stt_models("speechify"), Some(&["homer-1.0"][..]));
+        assert_eq!(stt_transports("speechify"), &["websocket"]);
+        assert_eq!(default_stt_transport("speechify"), Some("websocket"));
+    }
+
+    #[test]
+    fn gradium_catalog_entry() {
+        assert_eq!(default_tts_model("gradium"), Some("default"));
+        assert_eq!(default_tts_voice("gradium"), None);
+        assert_eq!(tts_voice_ids("gradium"), Some("open"));
+        assert_eq!(
+            tts_models("gradium"),
+            Some(&["default", "gradium-tts-beta-202611"][..])
+        );
+        assert_eq!(tts_transports("gradium"), &["websocket"]);
+        assert_eq!(default_tts_transport("gradium"), Some("websocket"));
     }
 
     #[test]

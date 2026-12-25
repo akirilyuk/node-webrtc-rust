@@ -46,11 +46,30 @@ fn tts(key: &str, transport: &str) -> Box<dyn TtsProvider> {
         .unwrap_or_else(|err| panic!("tts config: {err}"))
 }
 
+fn tts_model(key: &str, model: &str) -> Box<dyn TtsProvider> {
+    ElevenLabsFactory
+        .create_tts(&TtsConfig {
+            provider: TtsVendor::Elevenlabs,
+            model: Some(model.to_string()),
+            model_path: None,
+            voice: None,
+            api_key: Some(key.to_string()),
+            endpoint: None,
+            sentence_case: Default::default(),
+            transport: Some(SpeechTransport::Websocket),
+        })
+        .unwrap_or_else(|err| panic!("tts config: {err}"))
+}
+
 fn stt(key: &str) -> Box<dyn SttProvider> {
+    stt_model(key, voice_catalog::default_stt_model(ID))
+}
+
+fn stt_model(key: &str, model: Option<&str>) -> Box<dyn SttProvider> {
     ElevenLabsFactory
         .create_stt(&SttConfig {
             provider: SttVendor::Elevenlabs,
-            model: voice_catalog::default_stt_model(ID).map(str::to_string),
+            model: model.map(str::to_string),
             model_path: None,
             language: None,
             api_key: Some(key.to_string()),
@@ -136,6 +155,53 @@ async fn elevenlabs_stt_live_vad_gated_roundtrip() {
     let sample = measure_stt(provider.as_mut(), &stereo, &STT_WORDS)
         .await
         .unwrap_or_else(|err| panic!("{ID} stt failed: {err}"));
+    let emits_partials = provider.emits_partials();
+    let _ = provider.stop().await;
+    assert_stt_contract(ID, emits_partials, &sample);
+}
+
+/// Eleven v4 models over the Text to Dialogue socket, vendor default voice.
+async fn assert_v4_live(model: &str) {
+    let Some(key) = live_key() else { return };
+    let provider = tts_model(&key, model);
+    let sample = measure_tts(provider.as_ref(), TEXT)
+        .await
+        .unwrap_or_else(|err| panic!("{ID} {model} synthesis failed: {err}"));
+    assert_tts_contract(&format!("{ID}_{model}"), &sample);
+    assert_eq!(provider.last_transport().as_deref(), Some("ws"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevenlabs_v4_turbo_live() {
+    assert_v4_live("eleven_v4_turbo").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevenlabs_v4_live() {
+    assert_v4_live("eleven_v4").await;
+}
+
+/// Scribe v3 live: same VAD-gated round trip as the default model.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn elevenlabs_scribe_v3_live_live() {
+    let Some(key) = live_key() else { return };
+    let speech: Vec<u8> = tts(&key, "auto")
+        .synthesize_progressive(STT_PHRASE, None)
+        .await
+        .unwrap_or_else(|err| panic!("{ID} phrase synthesis failed: {err}"))
+        .into_iter()
+        .flat_map(|chunk| chunk.pcm)
+        .collect();
+    let stereo = [
+        silence_stereo_48k(1000),
+        speech,
+        silence_stereo_48k(STT_CLIP_TAIL_MS),
+    ]
+    .concat();
+    let mut provider = stt_model(&key, Some("scribe_v3_live"));
+    let sample = measure_stt(provider.as_mut(), &stereo, &STT_WORDS)
+        .await
+        .unwrap_or_else(|err| panic!("{ID} scribe_v3_live stt failed: {err}"));
     let emits_partials = provider.emits_partials();
     let _ = provider.stop().await;
     assert_stt_contract(ID, emits_partials, &sample);

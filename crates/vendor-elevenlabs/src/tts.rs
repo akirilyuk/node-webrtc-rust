@@ -12,9 +12,9 @@ use crate::matrix::{
     POOL_IDLE_TIMEOUT, TCP_KEEPALIVE, WS_CONNECT_TIMEOUT,
 };
 use crate::matrix::{
-    http_stream_url, resolve_tts_transport, tts_delivery_plan, tts_progressive_transport_for,
-    tts_websocket_allowed, websocket_stream_input_url, TtsDeliveryPlan, TtsProgressiveTransport,
-    DEFAULT_BASE_URL, DEFAULT_MODEL_ID,
+    http_stream_url, is_v4_model, resolve_tts_transport, tts_delivery_plan,
+    tts_progressive_transport_for, tts_websocket_allowed, websocket_stream_input_url,
+    TtsDeliveryPlan, TtsProgressiveTransport, DEFAULT_BASE_URL, DEFAULT_MODEL_ID,
 };
 
 const DEFAULT_VOICE_ID: &str = "EXAVITQu4vr4xnSDxMaL";
@@ -119,6 +119,9 @@ impl TtsProvider for ElevenLabsTts {
     }
 
     async fn synthesize(&self, text: &str) -> SpeechResult<Vec<TtsAudioChunk>> {
+        if is_v4_model(&self.model) {
+            return self.synthesize_dialogue(text, None).await;
+        }
         self.synthesize_full_body(text).await
     }
 
@@ -134,6 +137,9 @@ impl TtsProvider for ElevenLabsTts {
                 Ok(chunks)
             }
             TtsProgressiveTransport::HttpStream => self.synthesize_http_stream(text, sink).await,
+            TtsProgressiveTransport::DialogueWebSocket => {
+                self.synthesize_dialogue(text, sink).await
+            }
             TtsProgressiveTransport::WebSocketStreamInput => {
                 #[cfg(feature = "live")]
                 {
@@ -148,6 +154,39 @@ impl TtsProvider for ElevenLabsTts {
 }
 
 impl ElevenLabsTts {
+    /// `eleven_v4*` over the Text to Dialogue socket (see `dialogue.rs`).
+    async fn synthesize_dialogue(
+        &self,
+        text: &str,
+        sink: Option<TtsProgressiveSink>,
+    ) -> SpeechResult<Vec<TtsAudioChunk>> {
+        #[cfg(feature = "live")]
+        {
+            let api_key = self.api_key()?;
+            let chunks = crate::dialogue::synthesize(
+                &self.base_url,
+                &api_key,
+                &self.voice_id(),
+                &self.model,
+                text,
+                sink,
+            )
+            .await?;
+            self.note_transport("ws");
+            Ok(chunks)
+        }
+
+        #[cfg(not(feature = "live"))]
+        {
+            let _ = (text, sink, self.api_key()?);
+            Err(SpeechError::Vendor {
+                vendor: "elevenlabs".into(),
+                message: "live ElevenLabs TTS requires `--features live` on vendor-elevenlabs"
+                    .into(),
+            })
+        }
+    }
+
     async fn synthesize_full_body(&self, text: &str) -> SpeechResult<Vec<TtsAudioChunk>> {
         #[cfg(feature = "live")]
         {
@@ -448,7 +487,7 @@ impl ElevenLabsTts {
 }
 
 #[cfg(feature = "live")]
-fn vendor_error(message: impl Into<String>) -> SpeechError {
+pub(crate) fn vendor_error(message: impl Into<String>) -> SpeechError {
     SpeechError::Vendor {
         vendor: "elevenlabs".into(),
         message: message.into(),
@@ -474,7 +513,7 @@ const MONO_BYTES_PER_MS: usize = (WEBRTC_PCM_SAMPLE_RATE as usize / 1000) * 2;
 /// An odd byte is the first half of the next sample and is carried the same way.
 #[derive(Default)]
 #[cfg_attr(not(feature = "live"), allow(dead_code))]
-struct WholeMsFramer {
+pub(crate) struct WholeMsFramer {
     pending: Vec<u8>,
 }
 
@@ -485,7 +524,7 @@ impl WholeMsFramer {
     }
 
     /// Adds one body piece; returns the whole milliseconds now available, if any.
-    fn push(&mut self, piece: &[u8]) -> Option<Vec<u8>> {
+    pub(crate) fn push(&mut self, piece: &[u8]) -> Option<Vec<u8>> {
         self.pending.extend_from_slice(piece);
         let whole = self.pending.len() - self.pending.len() % MONO_BYTES_PER_MS;
         if whole == 0 {
@@ -497,7 +536,7 @@ impl WholeMsFramer {
 
     /// End of stream: the remaining whole samples (under 1 ms), and whether an odd byte (half a
     /// sample, unplayable) was dropped.
-    fn finish(self) -> (Vec<u8>, bool) {
+    pub(crate) fn finish(self) -> (Vec<u8>, bool) {
         let mut tail = self.pending;
         let odd_byte = tail.len() % 2 == 1;
         if odd_byte {
@@ -507,7 +546,7 @@ impl WholeMsFramer {
     }
 }
 
-fn pcm_chunk_from_mono(mono: &[u8]) -> TtsAudioChunk {
+pub(crate) fn pcm_chunk_from_mono(mono: &[u8]) -> TtsAudioChunk {
     let duration_ms = duration_ms_from_mono_s16le(mono.len(), WEBRTC_PCM_SAMPLE_RATE);
     let pcm = mono_s16le_to_stereo(mono);
     TtsAudioChunk { pcm, duration_ms }

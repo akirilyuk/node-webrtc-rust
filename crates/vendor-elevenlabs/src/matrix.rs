@@ -55,7 +55,18 @@ pub enum TtsDeliveryPlan {
 pub enum TtsProgressiveTransport {
     HttpStream,
     WebSocketStreamInput,
+    /// `wss://…/v1/text-to-dialogue/stream-input`: the only socket that serves `eleven_v4*`.
+    DialogueWebSocket,
     FullBodyPost,
+}
+
+/// Text to Dialogue docs: <https://elevenlabs.io/docs/api-reference/text-to-dialogue/ttd-websocket>
+pub const DIALOGUE_WS_DOC: &str =
+    "https://elevenlabs.io/docs/api-reference/text-to-dialogue/ttd-websocket";
+
+/// `eleven_v4` models are served only over the Text to Dialogue WebSocket.
+pub fn is_v4_model(model: &str) -> bool {
+    model == "eleven_v4" || model == "eleven_v4_turbo"
 }
 
 pub fn tts_delivery_plan(model: &str) -> TtsDeliveryPlan {
@@ -66,8 +77,9 @@ pub fn tts_delivery_plan(model: &str) -> TtsDeliveryPlan {
     }
 }
 
+/// Whether the TTS `stream-input` socket serves `model` (not `eleven_v3`, not `eleven_v4*`).
 pub fn tts_websocket_allowed(model: &str) -> bool {
-    model != "eleven_v3"
+    model != "eleven_v3" && !is_v4_model(model)
 }
 
 /// Progressive transport for the `http` customer transport.
@@ -81,6 +93,9 @@ pub fn tts_progressive_transport_for(
     model: &str,
     transport: SpeechTransport,
 ) -> TtsProgressiveTransport {
+    if is_v4_model(model) {
+        return TtsProgressiveTransport::DialogueWebSocket;
+    }
     if transport == SpeechTransport::Websocket && tts_websocket_allowed(model) {
         return TtsProgressiveTransport::WebSocketStreamInput;
     }
@@ -115,6 +130,14 @@ pub fn resolve_tts_transport(
         voice_catalog::default_tts_transport("elevenlabs"),
     )?
     .ok_or_else(|| SpeechError::Config("elevenlabs tts has no catalog default transport".into()))?;
+    if is_v4_model(model) {
+        if resolved == SpeechTransport::Http {
+            return Err(SpeechError::Config(format!(
+                "{model} models are served only over the Text to Dialogue WebSocket (transport websocket)"
+            )));
+        }
+        return Ok(resolved);
+    }
     if resolved == SpeechTransport::Websocket && !tts_websocket_allowed(model) {
         // The catalog default is `websocket`, but the model decides when the caller asked for
         // `auto`: `eleven_v3` has no `stream-input` socket, so it stays on the full-body POST.
@@ -156,6 +179,22 @@ pub fn websocket_stream_input_url(base_url: &str, voice_id: &str, model_id: &str
     // (mp3_44100_128) and the bytes would be read as 48 kHz PCM: ~1/6 of the real duration, noise.
     format!(
         "{ws_base}/v1/text-to-speech/{voice_id}/stream-input?model_id={model_id}&output_format=pcm_48000"
+    )
+}
+
+/// Text to Dialogue socket URL. Same `output_format` as the other transports; no `language_code`
+/// because the TTS path sends none.
+pub fn dialogue_websocket_url(base_url: &str, model_id: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let ws_base = if let Some(rest) = base.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = base.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        base.to_string()
+    };
+    format!(
+        "{ws_base}/v1/text-to-dialogue/stream-input?model_id={model_id}&output_format=pcm_48000"
     )
 }
 
@@ -228,6 +267,50 @@ mod tests {
         assert_eq!(
             tts_progressive_transport_for("eleven_v3", SpeechTransport::Http),
             TtsProgressiveTransport::FullBodyPost
+        );
+    }
+
+    #[test]
+    fn v4_http_is_a_config_error_naming_text_to_dialogue() {
+        for model in ["eleven_v4", "eleven_v4_turbo"] {
+            match resolve_tts_transport(model, Some(SpeechTransport::Http)) {
+                Err(SpeechError::Config(message)) => {
+                    assert!(message.contains("Text to Dialogue"), "{message}")
+                }
+                other => panic!("expected a Config error, got {other:?}"),
+            }
+            for requested in [None, Some(SpeechTransport::Auto)] {
+                assert_eq!(
+                    resolve_tts_transport(model, requested).unwrap(),
+                    SpeechTransport::Websocket
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v4_websocket_uses_the_dialogue_socket_and_others_are_unchanged() {
+        assert_eq!(
+            tts_progressive_transport_for("eleven_v4_turbo", SpeechTransport::Websocket),
+            TtsProgressiveTransport::DialogueWebSocket
+        );
+        assert_eq!(
+            tts_progressive_transport_for("eleven_v4", SpeechTransport::Websocket),
+            TtsProgressiveTransport::DialogueWebSocket
+        );
+        assert_eq!(
+            tts_progressive_transport_for("eleven_multilingual_v2", SpeechTransport::Websocket),
+            TtsProgressiveTransport::WebSocketStreamInput
+        );
+        assert!(!tts_websocket_allowed("eleven_v4"));
+        assert!(!tts_websocket_allowed("eleven_v4_turbo"));
+    }
+
+    #[test]
+    fn dialogue_url_has_path_model_and_pcm_format() {
+        assert_eq!(
+            dialogue_websocket_url(DEFAULT_BASE_URL, "eleven_v4"),
+            "wss://api.elevenlabs.io/v1/text-to-dialogue/stream-input?model_id=eleven_v4&output_format=pcm_48000"
         );
     }
 

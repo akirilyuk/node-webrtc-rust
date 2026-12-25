@@ -84,7 +84,7 @@ fn sink() -> (TtsProgressiveSink, JoinHandle<SinkStats>) {
 }
 
 /// Runs one transport with a sink attached and checks the streaming contract.
-async fn assert_streams(transport: &str) {
+async fn assert_streams(transport: &str, model: &str) {
     let Some(key) = live_key() else { return };
     let client = client(key);
     let voice = env_voice();
@@ -93,11 +93,11 @@ async fn assert_streams(transport: &str) {
     let started = Instant::now();
     let result = if transport == "ws" {
         client
-            .synthesize_ws(TEXT, voice.as_deref(), MODEL, Some(&sink))
+            .synthesize_ws(TEXT, voice.as_deref(), model, Some(&sink))
             .await
     } else {
         client
-            .synthesize_http(TEXT, voice.as_deref(), MODEL, Some(&sink))
+            .synthesize_http(TEXT, voice.as_deref(), model, Some(&sink))
             .await
     };
     let returned_at = Instant::now();
@@ -111,7 +111,7 @@ async fn assert_streams(transport: &str) {
 
     let first_at = stats.first_at.expect("no sink chunk arrived");
     let ttfa_ms = first_at.duration_since(started).as_millis();
-    println!("fishaudio_ttfa_ms transport={transport} {ttfa_ms}");
+    println!("fishaudio_ttfa_ms transport={transport} model={model} {ttfa_ms}");
 
     assert!(
         stats.chunks >= 2,
@@ -138,12 +138,23 @@ async fn assert_streams(transport: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drama3_live_ws_streams() {
-    assert_streams("ws").await;
+    assert_streams("ws", MODEL).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drama3_live_http_streams() {
-    assert_streams("http").await;
+    assert_streams("http", MODEL).await;
+}
+
+/// The S3 Pro models go through the same `model` header as Drama 3, over the WebSocket.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_pro_live_ws_streams() {
+    assert_streams("ws", "s3-pro").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s3_pro_free_live_ws_streams() {
+    assert_streams("ws", "s3-pro-free").await;
 }
 
 /// Decides whether Fish accepts a request without `reference_id` (plan §9 Q3).

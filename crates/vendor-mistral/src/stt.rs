@@ -35,9 +35,9 @@ use tokio_tungstenite::tungstenite::{client::IntoClientRequest, http::HeaderValu
 
 use crate::error::vendor_error;
 use crate::stt_matrix::{
-    append_json, parse_server_event, realtime_stt_url, resolve_stt_transport, session_update_json,
-    validate_stt_model, ServerEvent, SttTimeouts, APPEND_MAX_BYTES, APPEND_TARGET_BYTES,
-    DEFAULT_STT_MODEL, END_JSON, STREAMING_DELAY_MS,
+    append_json, parse_server_event, realtime_stt_url, session_update_json, ServerEvent,
+    SttTimeouts, APPEND_MAX_BYTES, APPEND_TARGET_BYTES, DEFAULT_STT_MODEL, END_JSON,
+    STREAMING_DELAY_MS,
 };
 
 /// What the provider tells a session task.
@@ -605,12 +605,17 @@ impl MistralStt {
     }
 
     fn build(config: &SttConfig, timeouts: SttTimeouts, delay_ms: u32) -> SpeechResult<Self> {
-        resolve_stt_transport(config.transport)?;
         let model = config
             .model
             .clone()
             .unwrap_or_else(|| DEFAULT_STT_MODEL.to_string());
-        validate_stt_model(&model)?;
+        if crate::stt_matrix::resolve_stt_path(&model, config.transport)?
+            != crate::stt_matrix::SttPath::Realtime
+        {
+            return Err(vendor_error(format!(
+                "`{model}` is a file transcription model; MistralBatchStt serves it"
+            )));
+        }
         let (connecting, _) = watch::channel(0);
         Ok(Self {
             shared: Arc::new(Shared {

@@ -16,6 +16,10 @@
  * | fishaudio-stt | yes     | yes        | Fish STT + Fish Audio TTS     |
  * | mistral    | no         | yes        | OpenAI STT + Mistral TTS      |
  * | mistral-stt | yes       | yes        | Mistral STT + Mistral TTS     |
+ * | inworld    | yes        | no         | Inworld STT + OpenAI TTS      |
+ * | soniox     | yes        | no         | Soniox STT + OpenAI TTS       |
+ * | speechify  | yes        | no         | Speechify STT + OpenAI TTS    |
+ * | gradium    | no         | yes        | OpenAI STT + Gradium TTS      |
  * | assemblyai | yes        | no         | AssemblyAI STT + OpenAI TTS   |
  * | google     | yes        | yes        | Google STT + Google TTS       |
  * | groq       | yes        | yes        | Groq Whisper file + Orpheus   |
@@ -57,6 +61,10 @@ export type LiveVendorId =
   | 'fishaudio-stt'
   | 'mistral'
   | 'mistral-stt'
+  | 'inworld'
+  | 'soniox'
+  | 'speechify'
+  | 'gradium'
   | 'assemblyai'
   | 'google'
   | 'groq'
@@ -113,6 +121,8 @@ function resolveTtsApiKey(tts: TtsConfig): string | undefined {
       return env('FISH_API_KEY')
     case 'mistral':
       return env('MISTRAL_API_KEY')
+    case 'gradium':
+      return env('GRADIUM_API_KEY')
     case 'google':
       return env('GOOGLE_API_KEY')
     case 'groq':
@@ -275,6 +285,62 @@ export const LIVE_VENDOR_PRESETS: Record<LiveVendorId, LiveVendorPreset> = {
     ttsPhrase: 'Mistral Voxtral transcribe and synthesis check.',
     notes:
       'Single MISTRAL_API_KEY. Mistral realtime STT streams partials and a final per utterance. The language is sent only when the STT config sets a two-letter code; otherwise Mistral detects it.',
+  },
+  inworld: {
+    id: 'inworld',
+    label: 'Inworld STT',
+    requiredEnv: ['INWORLD_API_KEY', 'OPENAI_API_KEY'],
+    config: withKeys(
+      // No model: the voice catalog default for the vendor.
+      { provider: 'inworld', language: 'en', apiKey: env('INWORLD_API_KEY') },
+      { provider: 'openai', model: 'tts-1', voice: 'alloy' },
+    ),
+    ttsPhrase: 'Inworld STT speech to text with OpenAI TTS pairing.',
+    notes:
+      'Inworld is STT-only; TTS uses OpenAI for the demo pairing. Inworld returns a final only after the client ends the turn, so VoiceAgent decides when an utterance ends.',
+  },
+  soniox: {
+    id: 'soniox',
+    label: 'Soniox STT',
+    requiredEnv: ['SONIOX_API_KEY', 'OPENAI_API_KEY'],
+    config: withKeys(
+      // No model: the voice catalog default for the vendor.
+      { provider: 'soniox', language: 'en', apiKey: env('SONIOX_API_KEY') },
+      { provider: 'openai', model: 'tts-1', voice: 'alloy' },
+    ),
+    ttsPhrase: 'Soniox STT speech to text with OpenAI TTS pairing.',
+    notes:
+      'Soniox is STT-only; TTS uses OpenAI for the demo pairing. Soniox has no endpoint detection here: VoiceAgent ends each utterance with a finalize.',
+  },
+  speechify: {
+    id: 'speechify',
+    label: 'Speechify STT',
+    requiredEnv: ['SPEECHIFY_API_KEY', 'OPENAI_API_KEY'],
+    config: withKeys(
+      // No model: the voice catalog default for the vendor.
+      { provider: 'speechify', language: 'en', apiKey: env('SPEECHIFY_API_KEY') },
+      { provider: 'openai', model: 'tts-1', voice: 'alloy' },
+    ),
+    ttsPhrase: 'Speechify STT speech to text with OpenAI TTS pairing.',
+    notes:
+      'Speechify Homer dictation is STT-only and English only; TTS uses OpenAI for the demo pairing. The API reference lists dictation as private beta: a 403 means the workspace has no access.',
+  },
+  gradium: {
+    id: 'gradium',
+    label: 'Gradium TTS',
+    requiredEnv: ['GRADIUM_API_KEY', 'GRADIUM_VOICE_ID', 'OPENAI_API_KEY'],
+    config: withKeys(
+      { provider: 'openai', model: 'whisper-1', language: 'en' },
+      // No model: the voice catalog default. Gradium documents no default voice.
+      {
+        provider: 'gradium',
+        voice: process.env.GRADIUM_VOICE_ID,
+        apiKey: env('GRADIUM_API_KEY'),
+      },
+    ),
+    ttsPhrase: 'Gradium streaming synthesis check.',
+    notes:
+      'GRADIUM_VOICE_ID is required (Gradium documents no default voice; list ids with GET /api/voices/?include_catalog=true). STT uses OpenAI for the demo pairing.',
   },
   assemblyai: {
     id: 'assemblyai',

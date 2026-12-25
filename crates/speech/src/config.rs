@@ -681,6 +681,9 @@ pub enum SttVendor {
     Elevenlabs,
     Fishaudio,
     Mistral,
+    Inworld,
+    Soniox,
+    Speechify,
     Google,
     Assemblyai,
     Groq,
@@ -703,6 +706,9 @@ impl SttVendor {
             Self::Elevenlabs => "elevenlabs",
             Self::Fishaudio => "fishaudio",
             Self::Mistral => "mistral",
+            Self::Inworld => "inworld",
+            Self::Soniox => "soniox",
+            Self::Speechify => "speechify",
             Self::Google => "google",
             Self::Assemblyai => "assemblyai",
             Self::Groq => "groq",
@@ -726,6 +732,7 @@ pub enum TtsVendor {
     Cartesia,
     Fishaudio,
     Mistral,
+    Gradium,
     Groq,
     Azure,
     Aws,
@@ -748,6 +755,7 @@ impl TtsVendor {
             Self::Cartesia => "cartesia",
             Self::Fishaudio => "fishaudio",
             Self::Mistral => "mistral",
+            Self::Gradium => "gradium",
             Self::Groq => "groq",
             Self::Azure => "azure",
             Self::Aws => "aws",
@@ -1712,6 +1720,38 @@ mod vendor_wire_tests {
         assert_eq!(parsed, TtsVendor::Mistral);
         assert_eq!(parsed.as_str(), "mistral");
         assert_eq!(serde_json::to_string(&parsed).unwrap(), "\"mistral\"");
+    }
+
+    #[test]
+    fn inworld_stt_vendor_serde_round_trip() {
+        let parsed: SttVendor = serde_json::from_str("\"inworld\"").unwrap();
+        assert_eq!(parsed, SttVendor::Inworld);
+        assert_eq!(parsed.as_str(), "inworld");
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), "\"inworld\"");
+    }
+
+    #[test]
+    fn soniox_stt_vendor_serde_round_trip() {
+        let parsed: SttVendor = serde_json::from_str("\"soniox\"").unwrap();
+        assert_eq!(parsed, SttVendor::Soniox);
+        assert_eq!(parsed.as_str(), "soniox");
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), "\"soniox\"");
+    }
+
+    #[test]
+    fn speechify_stt_vendor_serde_round_trip() {
+        let parsed: SttVendor = serde_json::from_str("\"speechify\"").unwrap();
+        assert_eq!(parsed, SttVendor::Speechify);
+        assert_eq!(parsed.as_str(), "speechify");
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), "\"speechify\"");
+    }
+
+    #[test]
+    fn gradium_tts_vendor_serde_round_trip() {
+        let parsed: TtsVendor = serde_json::from_str("\"gradium\"").unwrap();
+        assert_eq!(parsed, TtsVendor::Gradium);
+        assert_eq!(parsed.as_str(), "gradium");
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), "\"gradium\"");
     }
 
     #[test]

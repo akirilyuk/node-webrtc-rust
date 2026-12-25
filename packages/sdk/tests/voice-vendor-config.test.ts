@@ -1,7 +1,12 @@
 import { describe, expect, test } from 'vitest'
 
 import { VOICE_AGENT_VAD_PRESET, VoiceAgent } from '../src/voice'
-import { toJsSttConfig, toJsTtsConfig } from '../src/voice/VoiceAgent'
+import {
+  STT_VENDOR_VALUES,
+  TTS_VENDOR_VALUES,
+  toJsSttConfig,
+  toJsTtsConfig,
+} from '../src/voice/VoiceAgent'
 import { LIVE_VENDOR_METAS, type LiveVendorId, voiceConfigForVendor } from './voice-vendor-presets'
 
 describe('VoiceAgent vendor config surface', () => {
@@ -73,8 +78,47 @@ describe('VoiceAgent vendor config surface', () => {
     ).not.toThrow()
   })
 
-  test('lists thirteen supported live vendor presets', () => {
-    expect(LIVE_VENDOR_METAS).toHaveLength(13)
+  test.each(['inworld', 'soniox', 'speechify'] as const)(
+    '%s STT config reaches the native config and uses the catalog default model',
+    (provider) => {
+      expect(toJsSttConfig({ provider, language: 'en' })).toMatchObject({
+        provider,
+        language: 'en',
+        model: undefined,
+      })
+      expect(STT_VENDOR_VALUES).toContain(provider)
+      expect(TTS_VENDOR_VALUES).not.toContain(provider)
+    },
+  )
+
+  test('gradium TTS config reaches the native config and uses the catalog default model', () => {
+    expect(toJsTtsConfig({ provider: 'gradium', voice: 'v1' })).toMatchObject({
+      provider: 'gradium',
+      voice: 'v1',
+      model: undefined,
+    })
+    expect(TTS_VENDOR_VALUES).toContain('gradium')
+    expect(STT_VENDOR_VALUES).not.toContain('gradium')
+  })
+
+  test.each([
+    ['inworld', 'inworld'],
+    ['soniox', 'soniox'],
+    ['speechify', 'speechify'],
+  ] as const)('%s preset pairs the vendor STT with OpenAI TTS', (id, provider) => {
+    const cfg = voiceConfigForVendor(id)
+    expect(cfg.stt.provider).toBe(provider)
+    expect(cfg.tts.provider).toBe('openai')
+  })
+
+  test('gradium preset pairs OpenAI STT with Gradium TTS', () => {
+    const cfg = voiceConfigForVendor('gradium')
+    expect(cfg.stt.provider).toBe('openai')
+    expect(cfg.tts.provider).toBe('gradium')
+  })
+
+  test('lists seventeen supported live vendor presets', () => {
+    expect(LIVE_VENDOR_METAS).toHaveLength(17)
     expect(LIVE_VENDOR_METAS.map((m) => m.id).sort()).toEqual(
       [
         'assemblyai',
@@ -86,10 +130,14 @@ describe('VoiceAgent vendor config surface', () => {
         'fishaudio',
         'fishaudio-stt',
         'google',
+        'gradium',
         'groq',
+        'inworld',
         'mistral',
         'mistral-stt',
         'openai',
+        'soniox',
+        'speechify',
       ].sort(),
     )
   })

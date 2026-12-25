@@ -237,6 +237,12 @@ pub enum JsSttVendor {
     Fishaudio,
     #[napi(value = "mistral")]
     Mistral,
+    #[napi(value = "inworld")]
+    Inworld,
+    #[napi(value = "soniox")]
+    Soniox,
+    #[napi(value = "speechify")]
+    Speechify,
     #[napi(value = "google")]
     Google,
     #[napi(value = "assemblyai")]
@@ -264,6 +270,9 @@ impl From<JsSttVendor> for SttVendor {
             JsSttVendor::Elevenlabs => Self::Elevenlabs,
             JsSttVendor::Fishaudio => Self::Fishaudio,
             JsSttVendor::Mistral => Self::Mistral,
+            JsSttVendor::Inworld => Self::Inworld,
+            JsSttVendor::Soniox => Self::Soniox,
+            JsSttVendor::Speechify => Self::Speechify,
             JsSttVendor::Google => Self::Google,
             JsSttVendor::Assemblyai => Self::Assemblyai,
             JsSttVendor::Groq => Self::Groq,
@@ -293,6 +302,8 @@ pub enum JsTtsVendor {
     Fishaudio,
     #[napi(value = "mistral")]
     Mistral,
+    #[napi(value = "gradium")]
+    Gradium,
     #[napi(value = "groq")]
     Groq,
     #[napi(value = "azure")]
@@ -318,6 +329,7 @@ impl From<JsTtsVendor> for TtsVendor {
             JsTtsVendor::Cartesia => Self::Cartesia,
             JsTtsVendor::Fishaudio => Self::Fishaudio,
             JsTtsVendor::Mistral => Self::Mistral,
+            JsTtsVendor::Gradium => Self::Gradium,
             JsTtsVendor::Groq => Self::Groq,
             JsTtsVendor::Azure => Self::Azure,
             JsTtsVendor::Aws => Self::Aws,

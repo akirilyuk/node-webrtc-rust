@@ -37,6 +37,10 @@ const EXPECTED_VENDOR_IDS = [
   'cartesia',
   'fishaudio',
   'mistral',
+  'inworld',
+  'soniox',
+  'speechify',
+  'gradium',
   'assemblyai',
   'google',
   'groq',
@@ -119,12 +123,17 @@ describe('crate-aligned allowlist snapshots', () => {
       'voxtral-mini-tts-3-0',
       'voxtral-mini-tts-3',
       'voxtral-mini-tts-realtime-3-0',
+      'voxtral-mini-tts-3-1',
     ])
     expect(ttsModelAllowlist('mistral')).not.toContain('voxtral-mini-tts-latest')
     expect(sttModelAllowlist('mistral')).toEqual([
       'voxtral-mini-transcribe-realtime-3-0',
       'voxtral-mini-transcribe-realtime-3',
+      'voxtral-mini-transcribe-realtime-3-1',
+      'voxtral-mini-transcribe-3-1',
+      'voxtral-small-transcribe-3-1',
     ])
+    expect(vendor?.label).toBe('Mistral (Voxtral 3 / 3.1)')
     expect(vendor?.ttsVoiceIds).toBe('open')
     // The defaults are valid for their models.
     expect(
@@ -137,6 +146,45 @@ describe('crate-aligned allowlist snapshots', () => {
     expect(
       validateVoiceCatalogChoice('mistral', 'sttModel', 'voxtral-mini-transcribe-realtime-3-0'),
     ).toBeNull()
+  })
+
+  test('inworld, soniox, speechify and gradium catalog entries', () => {
+    const inworld = getVendor('inworld')
+    expect(inworld?.stt).toBe(true)
+    expect(inworld?.tts).toBe(false)
+    expect(inworld?.defaultSttModel).toBe('inworld/inworld-stt-1.5')
+    expect(sttModelAllowlist('inworld')).toEqual([
+      'inworld/inworld-stt-1.5',
+      'inworld/inworld-stt-1',
+    ])
+    expect(sttTransports('inworld')).toEqual(['websocket'])
+    expect(inworld?.defaultSttTransport).toBe('websocket')
+
+    const soniox = getVendor('soniox')
+    expect(soniox?.stt).toBe(true)
+    expect(soniox?.tts).toBe(false)
+    expect(soniox?.defaultSttModel).toBe('stt-rt-v6')
+    expect(sttModelAllowlist('soniox')).toEqual(['stt-rt-v6', 'stt-rt-v5'])
+    expect(sttTransports('soniox')).toEqual(['websocket'])
+    expect(soniox?.defaultSttTransport).toBe('websocket')
+
+    const speechify = getVendor('speechify')
+    expect(speechify?.stt).toBe(true)
+    expect(speechify?.tts).toBe(false)
+    expect(speechify?.defaultSttModel).toBe('homer-1.0')
+    expect(sttModelAllowlist('speechify')).toEqual(['homer-1.0'])
+    expect(sttTransports('speechify')).toEqual(['websocket'])
+    expect(speechify?.defaultSttTransport).toBe('websocket')
+
+    const gradium = getVendor('gradium')
+    expect(gradium?.stt).toBe(false)
+    expect(gradium?.tts).toBe(true)
+    expect(gradium?.defaultTtsModel).toBe('default')
+    expect(gradium?.defaultTtsVoice).toBeUndefined()
+    expect(gradium?.ttsVoiceIds).toBe('open')
+    expect(ttsModelAllowlist('gradium')).toEqual(['default', 'gradium-tts-beta-202611'])
+    expect(ttsTransports('gradium')).toEqual(['websocket'])
+    expect(gradium?.defaultTtsTransport).toBe('websocket')
   })
 
   test('openai STT models', () => {
@@ -160,7 +208,16 @@ describe('crate-aligned allowlist snapshots', () => {
   })
 
   test('deepgram listen models', () => {
-    expect(sttModelAllowlist('deepgram')).toEqual(['nova-2', 'nova-3'])
+    expect(sttModelAllowlist('deepgram')).toEqual([
+      'nova-2',
+      'nova-3',
+      'flux-general-en',
+      'flux-general-en-v1.0',
+      'flux-general-en-v1.5',
+      'flux-general-multi',
+      'flux-general-multi-v1.0',
+      'flux-general-multi-v1.5',
+    ])
   })
 
   test('assemblyai speech models', () => {
@@ -186,6 +243,8 @@ describe('crate-aligned allowlist snapshots', () => {
       's2.1-pro',
       's2.1-pro-free',
       's2-pro',
+      's3-pro',
+      's3-pro-free',
     ])
     expect(ttsModelAllowlist('fishaudio')).not.toContain('s1')
     expect(getVendor('fishaudio')?.stt).toBe(true)
@@ -219,7 +278,10 @@ describe('crate-aligned allowlist snapshots', () => {
   })
 
   test('elevenlabs STT model', () => {
-    expect(sttModelAllowlist('elevenlabs')).toEqual(['scribe_v2_realtime'])
+    expect(sttModelAllowlist('elevenlabs')).toEqual(['scribe_v2_realtime', 'scribe_v3_live'])
+    expect(ttsModelAllowlist('elevenlabs')).toEqual(
+      expect.arrayContaining(['eleven_v4', 'eleven_v4_turbo']),
+    )
   })
 
   test('every vendor has home URL', () => {
@@ -346,10 +408,10 @@ describe('voice catalog transports', () => {
     expect(defaultTtsTransport('cartesia')).toBe('http')
   })
 
-  test('mistral: http TTS and websocket STT, one transport each', () => {
+  test('mistral: http TTS, websocket (realtime) and http (batch) STT', () => {
     expect([...ttsTransports('mistral')]).toEqual(['http'])
     expect(defaultTtsTransport('mistral')).toBe('http')
-    expect([...sttTransports('mistral')]).toEqual(['websocket'])
+    expect([...sttTransports('mistral')]).toEqual(['websocket', 'http'])
     expect(defaultSttTransport('mistral')).toBe('websocket')
   })
 

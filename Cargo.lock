@@ -3791,11 +3791,15 @@ dependencies = [
  "node-webrtc-rust-vendor-elevenlabs",
  "node-webrtc-rust-vendor-fishaudio",
  "node-webrtc-rust-vendor-google",
+ "node-webrtc-rust-vendor-gradium",
  "node-webrtc-rust-vendor-groq",
+ "node-webrtc-rust-vendor-inworld",
  "node-webrtc-rust-vendor-mistral",
  "node-webrtc-rust-vendor-mock",
  "node-webrtc-rust-vendor-openai",
  "node-webrtc-rust-vendor-sherpa-onnx",
+ "node-webrtc-rust-vendor-soniox",
+ "node-webrtc-rust-vendor-speechify",
  "rustls 0.23.40",
  "serde_json",
  "tokio",
@@ -4082,6 +4086,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "node-webrtc-rust-vendor-gradium"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "node-webrtc-rust-speech",
+ "node-webrtc-rust-vendor-live-support",
+ "node-webrtc-rust-voice-catalog",
+ "reqwest 0.12.28",
+ "rustls 0.23.40",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
 name = "node-webrtc-rust-vendor-groq"
 version = "0.1.0"
 dependencies = [
@@ -4095,6 +4117,22 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "node-webrtc-rust-vendor-inworld"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "node-webrtc-rust-speech",
+ "node-webrtc-rust-vendor-live-support",
+ "node-webrtc-rust-voice-catalog",
+ "rustls 0.23.40",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
@@ -4177,6 +4215,38 @@ dependencies = [
  "sherpa-onnx",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "node-webrtc-rust-vendor-soniox"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "node-webrtc-rust-speech",
+ "node-webrtc-rust-vendor-live-support",
+ "node-webrtc-rust-voice-catalog",
+ "rustls 0.23.40",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
+]
+
+[[package]]
+name = "node-webrtc-rust-vendor-speechify"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bytes",
+ "futures-util",
+ "node-webrtc-rust-speech",
+ "node-webrtc-rust-vendor-live-support",
+ "node-webrtc-rust-voice-catalog",
+ "rustls 0.23.40",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

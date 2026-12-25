@@ -144,7 +144,14 @@ mod tests {
         assert!(validate_model_id("s1").is_err());
         assert!(validate_model_id("drama3").is_err());
         assert!(validate_model_id("").is_err());
-        for model in ["drama-3", "s2.1-pro", "s2.1-pro-free", "s2-pro"] {
+        for model in [
+            "drama-3",
+            "s2.1-pro",
+            "s2.1-pro-free",
+            "s2-pro",
+            "s3-pro",
+            "s3-pro-free",
+        ] {
             assert!(validate_model_id(model).is_ok(), "{model}");
         }
     }

@@ -127,7 +127,16 @@ interface VoiceAgentConfig {
     sttGateHoldMs?: number // keep feeding STT after speech end (default 400)
   }
   stt?: {
-    provider: 'openai' | 'deepgram' | 'google' | 'assemblyai' | 'local-sherpa' | 'mock'
+    provider:
+      | 'openai'
+      | 'deepgram'
+      | 'google'
+      | 'assemblyai'
+      | 'inworld'
+      | 'soniox'
+      | 'speechify'
+      | 'local-sherpa'
+      | 'mock'
     model?: string
     modelPath?: string // local-sherpa: ONNX model directory
     language?: string
@@ -142,6 +151,7 @@ interface VoiceAgentConfig {
       | 'cartesia'
       | 'fishaudio'
       | 'mistral'
+      | 'gradium'
       | 'local-sherpa'
       | 'mock'
     model?: string
@@ -168,6 +178,10 @@ Providers are **mix-and-match** per session. **Official API docs:** [`examples/s
 | `cartesia`     | —   | ✓   | `CARTESIA_API_KEY`                                                      | [TTS WebSocket](https://docs.cartesia.ai/api-reference/tts/websocket) · [bytes](https://docs.cartesia.ai/api-reference/tts/bytes)                                                                                                                                                                                   |
 | `fishaudio`    | ✓   | ✓   | `FISH_API_KEY`, optional `FISH_VOICE_ID`                                | [STT realtime (ElevenLabs-compatible socket, finals only)](https://docs.fish.audio/developer-guide/compat/migrate-from-elevenlabs) · [TTS HTTP](https://docs.fish.audio/api-reference/endpoint/openapi-v1/text-to-speech) · [WebSocket fallback](https://docs.fish.audio/api-reference/endpoint/websocket/tts-live) |
 | `mistral`      | ✓   | ✓   | `MISTRAL_API_KEY`                                                       | [Realtime STT (partials + final)](https://docs.mistral.ai/studio/audio/speech-to-text/transcribe-in-realtime) · [TTS (SSE stream)](https://docs.mistral.ai/studio/audio/text-to-speech/generate-speech) · [Voices](https://docs.mistral.ai/studio/audio/text-to-speech/voices)                                      |
+| `inworld`      | ✓   | —   | `INWORLD_API_KEY`                                                       | [Realtime STT (WebSocket)](https://docs.inworld.ai/api-reference/sttAPI/speechtotext/transcribe-stream-websocket)                                                                                                                                                                                                   |
+| `soniox`       | ✓   | —   | `SONIOX_API_KEY`                                                        | [Real-time STT (WebSocket)](https://docs.soniox.com/api-reference/stt/websocket-api)                                                                                                                                                                                                                                |
+| `speechify`    | ✓   | —   | `SPEECHIFY_API_KEY`                                                     | [Dictation (WebSocket, English only, private beta)](https://docs.speechify.ai/build/api-reference/v1/audio/dictation/ws)                                                                                                                                                                                            |
+| `gradium`      | —   | ✓   | `GRADIUM_API_KEY`                                                       | [TTS (WebSocket)](https://docs.gradium.ai/api-reference/endpoint/tts-websocket) — a voice id is required                                                                                                                                                                                                            |
 | `assemblyai`   | ✓   | —   | `ASSEMBLYAI_API_KEY`                                                    | [Streaming STT](https://www.assemblyai.com/docs/speech-to-text/streaming)                                                                                                                                                                                                                                           |
 | `google`       | ✓   | ✓   | `GOOGLE_APPLICATION_CREDENTIALS`                                        | [STT](https://cloud.google.com/speech-to-text/docs) · [TTS](https://cloud.google.com/text-to-speech/docs)                                                                                                                                                                                                           |
 | `groq`         | ✓   | ✓   | `GROQ_API_KEY`                                                          | [STT](https://console.groq.com/docs/speech-to-text) · [TTS](https://console.groq.com/docs/text-to-speech) — file STT, no live partials                                                                                                                                                                              |
@@ -180,19 +194,23 @@ Providers are **mix-and-match** per session. **Official API docs:** [`examples/s
 
 `stt.transport` / `tts.transport` choose how a cloud vendor is reached: `'websocket'`, `'http'` (streamed HTTP; HTTP/2 when the vendor negotiates it, otherwise HTTP/1.1) or `'auto'` (default, the vendor default listed in `@node-webrtc-rust/voice-catalog`). A value the vendor does not offer for that leg fails the config, naming the allowed values. Today's defaults are unchanged; they are measured against the vendors' live APIs in a later change.
 
-| Vendor                 | TTS (default first)        | STT                        |
-| ---------------------- | -------------------------- | -------------------------- |
-| `deepgram`             | `websocket`, `http`        | `websocket`                |
-| `elevenlabs`           | `http`, `websocket`        | `websocket`                |
-| `cartesia`             | `websocket`, `http`        | — (no cloud STT)           |
-| `fishaudio`            | `http`, `websocket`        | `websocket`                |
-| `mistral`              | `http`                     | `websocket`                |
-| `openai`               | `http`                     | the model decides (`auto`) |
-| `assemblyai`           | —                          | `websocket`                |
-| `groq`, `azure`, `aws` | `http`                     | `http`                     |
-| `google`               | the voice decides (`auto`) | the model decides (`auto`) |
+| Vendor                           | TTS (default first)        | STT                                |
+| -------------------------------- | -------------------------- | ---------------------------------- |
+| `deepgram`                       | `websocket`, `http`        | `websocket`                        |
+| `elevenlabs`                     | `http`, `websocket`        | `websocket`                        |
+| `cartesia`                       | `websocket`, `http`        | — (no cloud STT)                   |
+| `fishaudio`                      | `http`, `websocket`        | `websocket`                        |
+| `mistral`                        | `http`                     | `websocket`, `http` (batch models) |
+| `inworld`, `soniox`, `speechify` | —                          | `websocket`                        |
+| `gradium`                        | `websocket`                | —                                  |
+| `openai`                         | `http`                     | the model decides (`auto`)         |
+| `assemblyai`                     | —                          | `websocket`                        |
+| `groq`, `azure`, `aws`           | `http`                     | `http`                             |
+| `google`                         | the voice decides (`auto`) | the model decides (`auto`)         |
 
 Query the same lists in code with `ttsTransports(vendor)`, `sttTransports(vendor)`, `defaultTtsTransport(vendor)` and `defaultSttTransport(vendor)` from `@node-webrtc-rust/voice-catalog`.
+
+Mistral STT: `transport` `auto` or unset follows the model. The batch transcription ids (`voxtral-mini-transcribe-3-1`, `voxtral-small-transcribe-3-1`) use `http` (one `POST /v1/audio/transcriptions` per utterance, no partials); the realtime ids use `websocket`. A realtime id with `http`, or a batch id with `websocket`, fails the config.
 
 #### Internal vendors
 
@@ -352,7 +370,7 @@ dc.onopen = () => {
 
 Full browser + Node demo: [`examples/voice-agent-browser`](../../examples/voice-agent-browser/README.md).
 
-**Live vendors:** default is mock. Presets in [`examples/shared/voice-vendor-presets.ts`](../../examples/shared/voice-vendor-presets.ts) cover `openai`, `deepgram`, `elevenlabs`, `cartesia`, `fishaudio` (also `fishaudio-stt`), `mistral` (also `mistral-stt`), `assemblyai`, `google`, `groq`, `azure`, and `aws`. Browser demos: set `VOICE_VENDOR` + keys — see [`voice-agent-browser/README.md`](../../examples/voice-agent-browser/README.md). Streaming caveats (partials, Flux listen, Azure finals-only): [`VOICE_VENDOR_REFERENCE.md`](../../examples/shared/VOICE_VENDOR_REFERENCE.md#streaming-transport-matrix-voiceagent).
+**Live vendors:** default is mock. Presets in [`examples/shared/voice-vendor-presets.ts`](../../examples/shared/voice-vendor-presets.ts) cover `openai`, `deepgram`, `elevenlabs`, `cartesia`, `fishaudio` (also `fishaudio-stt`), `mistral` (also `mistral-stt`), `inworld`, `soniox`, `speechify`, `gradium`, `assemblyai`, `google`, `groq`, `azure`, and `aws`. Browser demos: set `VOICE_VENDOR` + keys — see [`voice-agent-browser/README.md`](../../examples/voice-agent-browser/README.md). Streaming caveats (partials, Flux listen, Azure finals-only): [`VOICE_VENDOR_REFERENCE.md`](../../examples/shared/VOICE_VENDOR_REFERENCE.md#streaming-transport-matrix-voiceagent).
 
 ### API summary
 

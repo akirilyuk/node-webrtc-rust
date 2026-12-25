@@ -71,7 +71,7 @@ export function toTranscribePcmError(error: unknown): TranscribePcmError {
  *
  * Supported vendors: `local-sherpa`, `openai` (file transcription models), `groq`, `azure` (clips
  * up to 60 s). Vendors only reachable through a realtime streaming socket (`deepgram`,
- * `elevenlabs`, `fishaudio`, `mistral`, `google`, `assemblyai`, `aws`, and OpenAI realtime models)
+ * `elevenlabs`, `fishaudio`, `mistral`, `inworld`, `soniox`, `speechify`, `google`, `assemblyai`, `aws`, and OpenAI realtime models)
  * reject with `unsupported_vendor`. Rejects with {@link TranscribePcmError}.
  */
 export async function transcribePcm(

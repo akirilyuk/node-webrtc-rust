@@ -20,6 +20,8 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
 }
 
+const PEER_KEY_PATTERN = /^[A-Za-z0-9_-]{16,256}$/
+
 /** Required fields per message type: `s` non-empty string, `r` string (empty allowed), `o` object. */
 const FIELDS: Record<string, Array<[string, 's' | 'r' | 'o']>> = {
   join: [
@@ -82,6 +84,12 @@ export function validateSignalingMessage(raw: string): SignalingValidation {
     // Optional; an unknown value is treated as absent, never a reject (backward compatible).
     if (value.participantKind !== 'browser' && value.participantKind !== 'phone') {
       delete value.participantKind
+    }
+  }
+  if (value.type === 'join' && 'peerKey' in value) {
+    // Optional; a value outside 16-256 characters of [A-Za-z0-9_-] is treated as absent, never a reject.
+    if (typeof value.peerKey !== 'string' || !PEER_KEY_PATTERN.test(value.peerKey)) {
+      delete value.peerKey
     }
   }
   if (value.type === 'join' || value.type === 'peer-joined') {

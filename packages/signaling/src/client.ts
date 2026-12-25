@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto'
 import { EventEmitter } from 'events'
 
 import WebSocket from 'ws'
@@ -41,6 +42,7 @@ export class SignalingClient extends EventEmitter {
   private readonly url: string
   private readonly participantKind: SignalingClientOptions['participantKind']
   private readonly resume: boolean
+  private readonly peerKey: string
   private readonly headers: Record<string, string> | undefined
 
   constructor(options: SignalingClientOptions) {
@@ -48,6 +50,7 @@ export class SignalingClient extends EventEmitter {
     this.url = options.url
     this.participantKind = options.participantKind
     this.resume = options.resume === true
+    this.peerKey = options.peerKey ?? randomBytes(32).toString('hex')
     this.headers =
       options.headers && Object.keys(options.headers).length > 0
         ? { ...options.headers }
@@ -88,6 +91,7 @@ export class SignalingClient extends EventEmitter {
         type: 'join',
         room: this.room,
         peerId: this.peerId,
+        peerKey: this.peerKey,
         ...(this.participantKind ? { participantKind: this.participantKind } : {}),
         ...(this.resume ? { resume: true as const } : {}),
       })

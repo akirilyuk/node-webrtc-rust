@@ -49,6 +49,12 @@ export interface SignalingServerOptions {
    * other messages are dropped. Default `false` (forward as received).
    */
   requireJoinedSender?: boolean
+  /**
+   * When `true`, the first join of a peer id that carries a `peerKey` binds the id to that key for
+   * the room's lifetime; a later join of that id without the same key is closed with 1008 and the
+   * existing peer is kept. Joins without a key behave as before. Default `false`.
+   */
+  protectPeerIds?: boolean
 }
 
 /** Options for {@link SignalingClient}. */
@@ -67,6 +73,11 @@ export interface SignalingClientOptions {
    * re-offering. Omit for a join with a new peer connection.
    */
   resume?: boolean
+  /**
+   * Key sent on every `join`. Default: a random value made once per client instance. Pass your own
+   * to rejoin the same peer id from a new instance.
+   */
+  peerKey?: string
   /**
    * Extra HTTP headers sent on the WebSocket upgrade request (Node only). They are not included
    * in connection error metadata.
@@ -129,6 +140,11 @@ export type SignalingMessage =
       participantKind?: ParticipantKind
       /** Optional; only `true` is kept by the validator (anything else is treated as absent). */
       resume?: true
+      /**
+       * Secret the joining client chose for this peer id. Servers with `protectPeerIds` require it
+       * on later joins of the same id. Never forwarded.
+       */
+      peerKey?: string
     }
   | {
       type: 'offer'

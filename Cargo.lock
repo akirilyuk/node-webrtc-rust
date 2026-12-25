@@ -4181,6 +4181,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "node-webrtc-rust-speech",
+ "serde_json",
  "thiserror 1.0.69",
  "tokio",
 ]

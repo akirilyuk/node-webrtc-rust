@@ -96,6 +96,7 @@ if suite_enabled rust; then
     set -euo pipefail
     cargo test --no-run -p node-webrtc-rust-core --lib --test peer_connection_test --test answer_dtls_role
     cargo test --no-run -p node-webrtc-rust-mixer
+    cargo test --no-run -p node-webrtc-rust-vendor-mock
     cargo test --no-run -p node-webrtc-rust-conference
     cargo test --no-run -p node-webrtc-rust-speech
     cargo test --no-run -p node-webrtc-rust-vendor-cartesia --features live --lib --test http_pool_test --test mock_server_test --test vendor_test
@@ -139,6 +140,8 @@ if suite_enabled rust; then
     env WEBRTC_INCLUDE_LOOPBACK_CANDIDATES=1 cargo test -p node-webrtc-rust-core --test answer_dtls_role -- --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo mixer" -- \
     cargo test -p node-webrtc-rust-mixer
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-mock" -- \
+    cargo test -p node-webrtc-rust-vendor-mock
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo conference" -- \
     cargo test -p node-webrtc-rust-conference
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_SPEECH_TIMEOUT_SEC" "cargo speech" -- \

@@ -37,6 +37,9 @@ pub enum JsS2sVendor {
     Meta,
     #[napi(value = "soniox")]
     Soniox,
+    /// Test-only scripted provider; see the vendor-mock crate README.
+    #[napi(value = "mock")]
+    Mock,
 }
 
 impl From<JsS2sVendor> for S2sVendor {
@@ -47,6 +50,7 @@ impl From<JsS2sVendor> for S2sVendor {
             JsS2sVendor::Gemini => Self::Gemini,
             JsS2sVendor::Meta => Self::Meta,
             JsS2sVendor::Soniox => Self::Soniox,
+            JsS2sVendor::Mock => Self::Mock,
         }
     }
 }
@@ -589,6 +593,18 @@ impl JsRealtimeVoiceAgent {
         let result = self.inner.stop().await.map_err(speech_err);
         self.stopped.store(true, Ordering::SeqCst);
         result
+    }
+
+    /// Pushes one inbound frame (48 kHz stereo s16le) into the agent. For the JS inbound loop
+    /// only (a wrapped `readSample`, `NWR_NATIVE_INBOUND=0` or a JS-only mixer); the native
+    /// loop of `startNativeInbound` feeds the agent itself. Rejects when the agent is not
+    /// running.
+    #[napi]
+    pub async fn push_inbound_pcm(&self, data: Buffer, duration_ms: u32) -> Result<()> {
+        self.inner
+            .process_inbound_pcm(Bytes::copy_from_slice(data.as_ref()), duration_ms)
+            .await
+            .map_err(speech_err)
     }
 
     #[napi]

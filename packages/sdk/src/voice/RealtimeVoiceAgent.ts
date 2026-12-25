@@ -6,6 +6,7 @@ import {
   type JsRealtimeVoiceAgentConfig,
 } from '@node-webrtc-rust/bindings'
 
+import type { RemoteAudioTrack } from '../RemoteAudioTrack'
 import { debugFn } from '../debug'
 import { voiceDebugLog } from './debug'
 import { describeGuardError } from './guard-call'
@@ -23,6 +24,16 @@ import type {
 } from './realtime-types'
 
 const MODULE = 'voice::RealtimeVoiceAgent'
+const INBOUND_FRAME_MS = 20
+
+function isStreamEndError(error: unknown): boolean {
+  const message = String(error)
+  return (
+    message.includes('DataChannel is not opened') ||
+    message.includes('ErrClosedPipe') ||
+    message.includes('closed pipe')
+  )
+}
 
 const VENDORS: Record<RealtimeProvider, JsS2sVendor> = {
   openai: JsS2sVendor.Openai,
@@ -30,6 +41,7 @@ const VENDORS: Record<RealtimeProvider, JsS2sVendor> = {
   gemini: JsS2sVendor.Gemini,
   meta: JsS2sVendor.Meta,
   soniox: JsS2sVendor.Soniox,
+  mock: JsS2sVendor.Mock,
 }
 
 /** @internal Maps the SDK config onto the NAPI object (exported for tests). `handler` is never sent. */
@@ -189,6 +201,8 @@ export class RealtimeVoiceAgent {
   private readonly queue: RealtimeEvent[] = []
   private readonly waiters: Array<(event: RealtimeEvent | null) => void> = []
   private ended = false
+  /** True while the JS inbound loop may run (`inboundMode: 'js'`). */
+  private jsInbound = false
 
   /**
    * @param config — provider, model, voice, instructions and tools.
@@ -218,11 +232,16 @@ export class RealtimeVoiceAgent {
     debugFn(MODULE, 'start')
     await this.native.start()
     this.ended = false
-    this.native.startNativeInbound(
-      options.inboundTrack.native,
-      options.mixGraph?.getNativeGraph() ?? null,
-      options.participantId ?? null,
-    )
+    if (options.inboundMode === 'js') {
+      this.jsInbound = true
+      void this.runJsInboundLoop(options.inboundTrack)
+    } else {
+      this.native.startNativeInbound(
+        options.inboundTrack.native,
+        options.mixGraph?.getNativeGraph() ?? null,
+        options.participantId ?? null,
+      )
+    }
     this.pullLoop = this.runPullLoop()
   }
 
@@ -289,9 +308,12 @@ export class RealtimeVoiceAgent {
   /** Closes the provider session and stops reading audio. */
   async stop(): Promise<void> {
     debugFn(MODULE, 'stop')
+    this.jsInbound = false
     try {
       await this.native.stop()
     } finally {
+      // The JS inbound loop is not awaited: it may sit in a `readSample` that only returns when
+      // the next frame arrives. It sees `jsInbound === false` and ends on its own.
       await this.pullLoop
       this.finishIterators()
     }
@@ -302,8 +324,46 @@ export class RealtimeVoiceAgent {
     return this.native
   }
 
+  /**
+   * `inboundMode: 'js'`: reads frames and pushes them natively until stop, `closed` or a push
+   * rejection (the agent is no longer running). A stream-end error (receiver paused) waits and
+   * retries, as the pipeline loop does. Other read errors are logged once, then retried.
+   */
+  private runJsInboundLoop(track: RemoteAudioTrack): Promise<void> {
+    return (async () => {
+      let errorLogged = false
+      while (this.jsInbound) {
+        let pcm: Buffer
+        try {
+          pcm = await track.readSample()
+        } catch (error: unknown) {
+          if (!this.jsInbound) break
+          if (!errorLogged && !isStreamEndError(error)) {
+            errorLogged = true
+            console.error(
+              `[sdk] realtime inbound read failed: ${describeGuardError(error)} (later errors are not logged)`,
+            )
+          }
+          await new Promise((resolve) => setTimeout(resolve, isStreamEndError(error) ? 50 : 20))
+          continue
+        }
+        try {
+          await this.native.pushInboundPcm(pcm, INBOUND_FRAME_MS)
+        } catch (error: unknown) {
+          // Not running or closed: the session is over.
+          voiceDebugLog(
+            MODULE,
+            `pushInboundPcm ended the inbound loop: ${describeGuardError(error)}`,
+          )
+          break
+        }
+      }
+    })()
+  }
+
   private finishIterators(): void {
     this.ended = true
+    this.jsInbound = false
     for (const waiter of this.waiters.splice(0)) waiter(null)
   }
 

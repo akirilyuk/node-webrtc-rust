@@ -19,7 +19,7 @@ use node_webrtc_rust_vendor_gradium::GradiumFactory;
 use node_webrtc_rust_vendor_groq::GroqFactory;
 use node_webrtc_rust_vendor_inworld::InworldFactory;
 use node_webrtc_rust_vendor_mistral::MistralFactory;
-use node_webrtc_rust_vendor_mock::MockFactory;
+use node_webrtc_rust_vendor_mock::{MockFactory, MockS2sFactory};
 use node_webrtc_rust_vendor_openai::OpenAiFactory;
 use node_webrtc_rust_vendor_s2s_fishaudio::FishAudioS2sFactory;
 use node_webrtc_rust_vendor_s2s_gemini::GeminiS2sFactory;
@@ -87,6 +87,8 @@ pub fn default_vendor_registry() -> Arc<VendorRegistry> {
     registry.register_s2s(S2sVendor::Gemini, Arc::new(GeminiS2sFactory));
     registry.register_s2s(S2sVendor::Meta, Arc::new(MetaS2sFactory));
     registry.register_s2s(S2sVendor::Soniox, Arc::new(SonioxS2sFactory));
+    // Offline scripted provider, registered like the `mock` STT/TTS vendors (tests only).
+    registry.register_s2s(S2sVendor::Mock, Arc::new(MockS2sFactory::scripted()));
 
     Arc::new(registry)
 }

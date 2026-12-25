@@ -23,6 +23,8 @@ pub enum S2sVendor {
     Gemini,
     Meta,
     Soniox,
+    /// Offline scripted provider for tests (like the `mock` STT/TTS vendors).
+    Mock,
 }
 
 impl S2sVendor {
@@ -34,6 +36,7 @@ impl S2sVendor {
             Self::Gemini => "gemini",
             Self::Meta => "meta",
             Self::Soniox => "soniox",
+            Self::Mock => "mock",
         }
     }
 }
@@ -268,6 +271,7 @@ mod tests {
             S2sVendor::Gemini,
             S2sVendor::Meta,
             S2sVendor::Soniox,
+            S2sVendor::Mock,
         ] {
             let json = serde_json::to_string(&v).unwrap();
             assert_eq!(json, format!("\"{}\"", v.as_str()));

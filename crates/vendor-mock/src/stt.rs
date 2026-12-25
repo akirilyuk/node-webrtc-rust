@@ -91,6 +91,9 @@ mod tests {
         stt.push_audio(Bytes::from(vec![1_u8; FINAL_THRESHOLD_BYTES]))
             .await
             .unwrap();
+        // The buffer is past half the threshold, so the first poll reports the partial.
+        let first = stt.poll_transcript().await.unwrap();
+        assert!(matches!(first, Some(SttTranscript::Partial(_))));
         let final_text = stt.poll_transcript().await.unwrap();
         assert!(matches!(final_text, Some(SttTranscript::Final(_))));
     }

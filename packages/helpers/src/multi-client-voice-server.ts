@@ -36,8 +36,8 @@ export interface MultiClientVoiceServerOptions {
   signalingPath?: string
   /** Signaling room id (default `demo`). */
   room?: string
-  /** Shared VoiceAgent pipeline config (STT/TTS/VAD). */
-  voiceConfig: VoiceAgentConfig
+  /** Shared VoiceAgent pipeline config (STT/TTS/VAD). Omit it in realtime (speech-to-speech) mode. */
+  voiceConfig?: VoiceAgentConfig
   iceServers: IceServerConfig[]
   /**
    * Process-wide connection cap. Defaults to {@link getProcessVoiceSessionBudget}
@@ -49,6 +49,9 @@ export interface MultiClientVoiceServerOptions {
     VoiceAgentSessionHostOptions,
     | 'clientPeerIdPrefix'
     | 'voiceConfigForPeer'
+    | 'realtimeConfig'
+    | 'realtimeConfigForPeer'
+    | 'realtimeHandler'
     | 'log'
     | 'voiceHandler'
     | 'sessionMode'

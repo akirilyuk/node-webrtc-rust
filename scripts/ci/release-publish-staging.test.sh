@@ -9,7 +9,10 @@
 #   - create a hard link or symlink (ln, cp -l / --link, cp -s / --symbolic-link): `napi artifacts`
 #     rewrites packages/bindings/*.node and npm/*/*.node with writeFile, which truncates a
 #     shared inode and would empty the downloaded original.
-# Negative fixtures prove both checks fire.
+# It also fails when the validate step loses its RAM CARGO_HOME: `cargo metadata` in the native
+# build contract fills an empty registry with ~480 MB in 27,000 files, so the step must export
+# CARGO_HOME=/__w/_ram/... before the first validate call, mkdir it, and remove it in an EXIT trap.
+# Negative fixtures prove every check fires.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -49,6 +52,39 @@ check_staging() {
     bad=1
   fi
   return "$bad"
+}
+
+# Exit 0 when the validate step of workflow file $1 keeps CARGO_HOME on the RAM disk and removes it.
+check_cargo_home_in_ram() {
+  local body export_line validate_line
+  body="$(awk -v first="- name: $FIRST_STEP" '
+    index($0, first) { on = 1; print; next }
+    on && /^[[:space:]]*- name:/ { on = 0 }
+    on { print }
+  ' "$1" | grep -v '^[[:space:]]*#' || true)"
+  if [[ -z "$body" ]]; then
+    echo "validate step not found in $1 (step name changed?)" >&2
+    return 1
+  fi
+  validate_line="$(grep -n 'native-artifact-manifest.sh validate' <<<"$body" | head -n1 | cut -d: -f1 || true)"
+  if [[ -z "$validate_line" ]]; then
+    echo "validate call (native-artifact-manifest.sh validate) not found in $1" >&2
+    return 1
+  fi
+  export_line="$(grep -n 'export CARGO_HOME=/__w/_ram/' <<<"$body" | head -n1 | cut -d: -f1 || true)"
+  if [[ -z "$export_line" || "$export_line" -ge "$validate_line" ]]; then
+    echo "validate step must 'export CARGO_HOME=/__w/_ram/...' before the first native-artifact-manifest.sh validate" >&2
+    return 1
+  fi
+  if ! grep -qF 'mkdir -p "$CARGO_HOME"' <<<"$body"; then
+    echo 'validate step must run: mkdir -p "$CARGO_HOME"' >&2
+    return 1
+  fi
+  if ! grep -qE 'trap .*rm -rf "\$CARGO_HOME".* EXIT' <<<"$body"; then
+    echo 'validate step must remove "$CARGO_HOME" in an EXIT trap' >&2
+    return 1
+  fi
+  return 0
 }
 
 TMP="$(mktemp -d)"
@@ -125,5 +161,59 @@ fixture "$TMP/ln-s.yml" \
   '          ln -s ../../ci-artifacts artifacts
           npx napi artifacts --dir artifacts'
 expect_fail ln-s "$TMP/ln-s.yml"
+
+echo "==> release.yml validate step keeps CARGO_HOME on the RAM disk"
+check_cargo_home_in_ram "$WORKFLOW"
+echo "ok: cargo home in RAM"
+
+# Write $TMP/$1.yml from the real workflow with each (old, new) pair applied once; assert it changed.
+mutate() {
+  local name="$1"
+  shift
+  python3 - "$WORKFLOW" "$TMP/$name.yml" "$@" <<'PY'
+import sys
+src, dst, *pairs = sys.argv[1:]
+s = open(src).read()
+for old, new in zip(pairs[0::2], pairs[1::2]):
+    assert s.count(old) == 1, "mutation target not unique/found: " + old
+    s = s.replace(old, new)
+open(dst, "w").write(s)
+PY
+  if cmp -s "$WORKFLOW" "$TMP/$name.yml"; then
+    echo "FAIL: fixture $name did not change the workflow" >&2
+    exit 1
+  fi
+}
+
+expect_cargo_fail() {
+  local name="$1"
+  if check_cargo_home_in_ram "$TMP/$name.yml" 2>"$TMP/$name.err"; then
+    echo "FAIL: cargo-home guard accepted fixture $name" >&2
+    exit 1
+  fi
+  echo "ok: rejects $name"
+}
+
+EXPORT_LINE='          export CARGO_HOME=/__w/_ram/cargo-home
+'
+TRAP_LINE="          trap 'rm -rf \"\$CARGO_HOME\"' EXIT
+"
+LOOP_END='          if [[ "$missing" -ne 0 ]]; then'
+
+echo "==> fixture: CARGO_HOME export removed"
+mutate no-export "$EXPORT_LINE" ''
+expect_cargo_fail no-export
+
+echo "==> fixture: CARGO_HOME on the node disk"
+mutate disk-home 'export CARGO_HOME=/__w/_ram/cargo-home' 'export CARGO_HOME=/tmp/cargo-home'
+expect_cargo_fail disk-home
+
+echo "==> fixture: export after the validate call"
+mutate late-export "$EXPORT_LINE" '' "$LOOP_END" "${EXPORT_LINE}${LOOP_END}"
+expect_cargo_fail late-export
+
+echo "==> fixture: EXIT trap removed"
+mutate no-trap "$TRAP_LINE" ''
+expect_cargo_fail no-trap
 
 echo "ok: release-publish-staging"

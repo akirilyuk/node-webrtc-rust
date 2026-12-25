@@ -1,0 +1,21 @@
+{
+  "name": "@node-webrtc-rust/example-realtime-voice-agent",
+  "private": true,
+  "version": "0.32.0",
+  "description": "RealtimeVoiceAgent demo: a speech-to-speech model talks to a browser tab and calls a get_time tool",
+  "type": "module",
+  "scripts": {
+    "start": "tsx src/index.ts",
+    "start:dry-run": "tsx src/index.ts --dry-run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@node-webrtc-rust/sdk": "0.32.0",
+    "@node-webrtc-rust/signaling": "0.32.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.0"
+  }
+}

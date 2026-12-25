@@ -41,6 +41,7 @@
 //! | [`stt_pre_roll`] | Pre-roll ring when `gate_stt` is enabled |
 //! | [`pipeline`] | `SttProvider` / `TtsProvider` traits and vendor factory |
 //! | [`pcm`] | Resample and duration helpers |
+//! | [`realtime_agent`] | [`RealtimeVoiceAgent`]: speech-to-speech session over an `S2sProvider` |
 //! | [`tts_buffer`] | Outbound TTS PCM queue |
 //! | [`tts_cache`] | Runner-side TTS phrase cache (`CachingTtsProvider`) |
 //! | [`tts_text`] | Engine input text (sentence-start capitalization) and its letter count |
@@ -59,7 +60,12 @@ pub mod ort_backend;
 pub mod otel;
 pub mod pcm;
 pub mod pipeline;
+pub mod realtime_agent;
+pub mod realtime_conversation;
+pub mod realtime_events;
 pub mod registry;
+pub mod s2s;
+mod s2s_sender;
 pub mod session_recorder;
 #[doc(hidden)]
 pub mod speaker_gate;
@@ -97,13 +103,23 @@ pub use ogg_opus::{
     OGG_OPUS_DEFAULT_DECODE_RATE, OGG_OPUS_FRAME_MS, OGG_OPUS_MAX_DURATION_SECS,
     OGG_OPUS_MAX_INPUT_BYTES,
 };
-pub use pcm::{pcm_rms_i16, stereo_48k_to_mono_16k};
+pub use pcm::{pcm_rms_i16, stereo_48k_to_mono_16k, Stereo48kToMono};
 pub use pipeline::{
     tts_stream_chunks_enabled, FinalizeMode, LanguageIdProvider, LanguageIdResult, SpeakerEmbedder,
     SttOutput, SttProvider, SttTranscript, TtsAudioChunk, TtsOpenWait, TtsProgressiveSink,
     TtsProvider, TtsSynthesis, VendorFactory, DEFAULT_STT_FINALIZE_WAIT_MS,
 };
+pub use realtime_agent::{
+    BoxFuture, RealtimeVoiceAgent, RealtimeVoiceAgentConfig, ToolCallAnswer, ToolCallRequest,
+    ToolHandler, ToolResultSource,
+};
+pub use realtime_conversation::{ConversationItem, TextSource};
+pub use realtime_events::{RealtimeEvent, RealtimeEventBus, RealtimeEventKind};
 pub use registry::VendorRegistry;
+pub use s2s::{
+    s2s_debug, PlaybackReport, S2sAudioFormat, S2sFactory, S2sOutput, S2sProvider,
+    S2sSessionConfig, S2sTool, S2sVendor,
+};
 pub use session_recorder::{
     encode_pcm16le_wav, is_nearly_silent_mono, mix_stereo_timeline, pcm_to_mono_s16,
     resolve_media_clock_offset_ms, serialize_speech_turns_by_wall_time, MediaClockState,

@@ -119,7 +119,7 @@ fn check_live_workflow(id: &str, workflow: &str, has_fullstack: bool) -> Vec<Str
         }
         if let Some(rest) = path.strip_prefix("crates/vendor-") {
             let owner = rest.split('/').next().unwrap_or("");
-            if owner != id && owner != "live-support" {
+            if owner != id && owner != "live-support" && !shares_crate(id, owner) {
                 problems.push(format!(
                     "pull_request `paths` lists another vendor's crate `{path}`"
                 ));
@@ -211,6 +211,12 @@ fn every_live_test_has_a_complete_workflow() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
+/// Fish Audio speech-to-speech runs on the OpenAI crate's Realtime GA session, so its workflow
+/// also triggers on that crate's sources.
+fn shares_crate(id: &str, other: &str) -> bool {
+    id == "s2s-fishaudio" && other == "s2s-openai"
+}
+
 #[test]
 fn pull_request_paths_are_scoped_to_the_vendor() {
     let ids = vendors_with("live_test.rs");
@@ -247,7 +253,7 @@ fn pull_request_paths_are_scoped_to_the_vendor() {
         }
         for other in ids.iter().filter(|o| *o != id) {
             let foreign = format!("crates/vendor-{other}/");
-            if listed.iter().any(|p| p.starts_with(&foreign)) {
+            if !shares_crate(id, other) && listed.iter().any(|p| p.starts_with(&foreign)) {
                 failures.push(format!(
                     "{name}: pull_request `paths` lists vendor-{other}'s crate"
                 ));

@@ -1,0 +1,370 @@
+import {
+  JsRealtimeVoiceAgent as NativeRealtimeVoiceAgent,
+  JsS2sVendor,
+  type JsConversationItem,
+  type JsRealtimeEvent,
+  type JsRealtimeVoiceAgentConfig,
+} from '@node-webrtc-rust/bindings'
+
+import { debugFn } from '../debug'
+import { voiceDebugLog } from './debug'
+import { describeGuardError } from './guard-call'
+import type {
+  ConversationItem,
+  ConversationTextSource,
+  RealtimeAttachOptions,
+  RealtimeEvent,
+  RealtimeEventListener,
+  RealtimeEventType,
+  RealtimeProvider,
+  RealtimeStartOptions,
+  RealtimeTool,
+  RealtimeVoiceAgentConfig,
+} from './realtime-types'
+
+const MODULE = 'voice::RealtimeVoiceAgent'
+
+const VENDORS: Record<RealtimeProvider, JsS2sVendor> = {
+  openai: JsS2sVendor.Openai,
+  fishaudio: JsS2sVendor.Fishaudio,
+  gemini: JsS2sVendor.Gemini,
+  meta: JsS2sVendor.Meta,
+  soniox: JsS2sVendor.Soniox,
+}
+
+/** @internal Maps the SDK config onto the NAPI object (exported for tests). `handler` is never sent. */
+export function toJsRealtimeConfig(config: RealtimeVoiceAgentConfig): JsRealtimeVoiceAgentConfig {
+  const vendor = (VENDORS as Record<string, JsS2sVendor | undefined>)[config.provider]
+  if (vendor === undefined) {
+    throw new Error(
+      `unknown realtime provider '${String(config.provider)}' (expected one of ${Object.keys(VENDORS).join(', ')})`,
+    )
+  }
+  return {
+    vendor,
+    model: config.model,
+    voice: config.voice,
+    instructions: config.instructions,
+    language: config.language,
+    tools: config.tools?.map((tool) => ({
+      name: tool.name,
+      description: tool.description,
+      parametersJson: JSON.stringify(tool.parameters),
+    })),
+    apiKey: config.apiKey,
+    endpoint: config.endpoint,
+    delegateModel: config.delegateModel,
+    userTranscripts: config.userTranscripts,
+    toolTimeoutMs: config.toolTimeoutMs,
+    postSpeechSilenceMs: config.postSpeechSilenceMs,
+    debug: config.debug,
+    rawVendorEvents: config.rawVendorEvents,
+    conversationMaxItems: config.conversationMaxItems,
+  }
+}
+
+function dropUndefined<T extends object>(value: T): T {
+  return Object.fromEntries(Object.entries(value).filter(([, v]) => v !== undefined)) as T
+}
+
+/** @internal Maps a native history item onto the SDK type (exported for tests). */
+export function toConversationItem(item: JsConversationItem): ConversationItem {
+  const base = {
+    id: item.id,
+    startedAtMs: item.startedAtMs,
+    endedAtMs: item.endedAtMs,
+  }
+  switch (item.kind) {
+    case 'user':
+      return dropUndefined({
+        kind: 'user' as const,
+        ...base,
+        text: item.text ?? '',
+        textSource: item.textSource as ConversationTextSource | undefined,
+      })
+    case 'agent':
+      return dropUndefined({
+        kind: 'agent' as const,
+        ...base,
+        text: item.text ?? '',
+        heardText: item.heardText,
+        interrupted: item.interrupted,
+        playedMs: item.playedMs,
+        textSource: item.textSource as ConversationTextSource | undefined,
+      })
+    default:
+      return dropUndefined({
+        kind: 'tool_call' as const,
+        ...base,
+        callId: item.callId ?? '',
+        name: item.name ?? '',
+        arguments: item.arguments ?? '',
+        output: item.output,
+        isError: item.isError,
+        source: item.source,
+        cancelled: item.cancelled,
+      })
+  }
+}
+
+/** @internal Maps a native event onto the SDK union (exported for tests). Unknown kinds return `null`. */
+export function toRealtimeEvent(ev: JsRealtimeEvent): RealtimeEvent | null {
+  switch (ev.type) {
+    case 'session_started':
+    case 'agent_speaking_start':
+    case 'agent_speaking_end':
+      return { type: ev.type }
+    case 'user_transcript_partial':
+    case 'user_transcript_final':
+    case 'agent_transcript_partial':
+    case 'agent_transcript_final':
+      return { type: ev.type, text: ev.text ?? '' }
+    case 'tool_call':
+      return {
+        type: 'tool_call',
+        callId: ev.callId ?? '',
+        name: ev.name ?? '',
+        arguments: ev.arguments ?? '',
+      }
+    case 'tool_result':
+      return dropUndefined({
+        type: 'tool_result' as const,
+        callId: ev.callId ?? '',
+        output: ev.output ?? '',
+        isError: ev.isError === true,
+        source: ev.source ?? '',
+        durationMs: ev.durationMs,
+      })
+    case 'tool_call_cancelled':
+      return { type: 'tool_call_cancelled', callIds: ev.callIds ?? [] }
+    case 'interrupted':
+      return dropUndefined({ type: 'interrupted' as const, playedMs: ev.playedMs })
+    case 'response_end':
+      return dropUndefined({ type: 'response_end' as const, reason: ev.reason })
+    case 'conversation_item':
+      return ev.item ? { type: 'conversation_item', item: toConversationItem(ev.item) } : null
+    case 'vendor_event':
+      return { type: 'vendor_event', json: ev.json ?? '' }
+    case 'usage':
+      return { type: 'usage', json: ev.json ?? '' }
+    case 'error':
+      return dropUndefined({
+        type: 'error' as const,
+        code: ev.code,
+        error: ev.error,
+        fatal: ev.fatal === true,
+      })
+    case 'closed':
+      return dropUndefined({ type: 'closed' as const, reason: ev.reason })
+    default:
+      return null
+  }
+}
+
+function stringifyOutput(value: unknown): string {
+  if (typeof value === 'string') return value
+  return JSON.stringify(value) ?? 'null'
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Speech-to-speech session for one peer connection: the model listens to the caller and
+ * answers in audio, with no separate STT or TTS step.
+ *
+ * Call {@link attach} before {@link start}. Audio runs natively in both directions; the SDK
+ * only moves events and tool calls. {@link VoiceAgent} is not affected by this class.
+ *
+ * @see [VOICE-API.md](../../VOICE-API.md)
+ */
+export class RealtimeVoiceAgent {
+  private readonly native: NativeRealtimeVoiceAgent
+  private readonly tools = new Map<string, RealtimeTool>()
+  private readonly listeners = new Map<RealtimeEventType, Set<(event: never) => void>>()
+  private pullLoop?: Promise<void>
+  /** Set once {@link events} is called; events before that are not queued. */
+  private iterating = false
+  private readonly queue: RealtimeEvent[] = []
+  private readonly waiters: Array<(event: RealtimeEvent | null) => void> = []
+  private ended = false
+
+  /**
+   * @param config — provider, model, voice, instructions and tools.
+   * @throws When `provider` is unknown or a tool's `parameters` cannot be serialized.
+   */
+  constructor(config: RealtimeVoiceAgentConfig) {
+    debugFn(MODULE, 'constructor')
+    const nativeConfig = toJsRealtimeConfig(config)
+    for (const tool of config.tools ?? []) this.tools.set(tool.name, tool)
+    this.native = new NativeRealtimeVoiceAgent(nativeConfig)
+  }
+
+  /**
+   * Binds the outbound track the agent speaks into. Call before {@link start}.
+   * @throws When the session already started.
+   */
+  attach(options: RealtimeAttachOptions): void {
+    debugFn(MODULE, 'attach')
+    this.native.attach(options.outboundTrack.native)
+  }
+
+  /**
+   * Connects to the provider and starts reading the caller's audio natively.
+   * @throws When the provider rejects the session (for example a missing API key).
+   */
+  async start(options: RealtimeStartOptions): Promise<void> {
+    debugFn(MODULE, 'start')
+    await this.native.start()
+    this.ended = false
+    this.native.startNativeInbound(
+      options.inboundTrack.native,
+      options.mixGraph?.getNativeGraph() ?? null,
+      options.participantId ?? null,
+    )
+    this.pullLoop = this.runPullLoop()
+  }
+
+  /** Adds a listener for one event type. */
+  on<T extends RealtimeEventType>(type: T, listener: RealtimeEventListener<T>): this {
+    let set = this.listeners.get(type)
+    if (!set) {
+      set = new Set()
+      this.listeners.set(type, set)
+    }
+    set.add(listener as (event: never) => void)
+    return this
+  }
+
+  /** Removes a listener added with {@link on}. */
+  off<T extends RealtimeEventType>(type: T, listener: RealtimeEventListener<T>): this {
+    this.listeners.get(type)?.delete(listener as (event: never) => void)
+    return this
+  }
+
+  /**
+   * Async iterator over events, ending after `closed`. Events that arrived before the first
+   * call are not replayed; call this before {@link start} to see all of them.
+   */
+  events(): AsyncIterableIterator<RealtimeEvent> {
+    this.iterating = true
+    const iterator: AsyncIterableIterator<RealtimeEvent> = {
+      next: async () => {
+        const queued = this.queue.shift()
+        if (queued) return { value: queued, done: false }
+        if (this.ended) return { value: undefined, done: true }
+        const event = await new Promise<RealtimeEvent | null>((resolve) =>
+          this.waiters.push(resolve),
+        )
+        return event ? { value: event, done: false } : { value: undefined, done: true }
+      },
+      [Symbol.asyncIterator]: () => iterator,
+    }
+    return iterator
+  }
+
+  /**
+   * Answers a tool call. Objects are sent as JSON. Use this for tools without a `handler`.
+   * @param callId — from the `tool_call` event.
+   * @param isError — report the output as a failure to the model.
+   */
+  async submitToolResult(
+    callId: string,
+    output: string | object,
+    isError?: boolean,
+  ): Promise<void> {
+    const text = typeof output === 'string' ? output : JSON.stringify(output)
+    await this.native.submitToolResult(callId, text, isError, 'host')
+  }
+
+  /**
+   * Snapshot of the conversation so far, in start order. Items still in progress are included.
+   * Live updates arrive as `conversation_item` events.
+   */
+  getConversation(): ConversationItem[] {
+    return this.native.conversation().map(toConversationItem)
+  }
+
+  /** Closes the provider session and stops reading audio. */
+  async stop(): Promise<void> {
+    debugFn(MODULE, 'stop')
+    try {
+      await this.native.stop()
+    } finally {
+      await this.pullLoop
+      this.finishIterators()
+    }
+  }
+
+  /** The native agent (tests and advanced use). */
+  getNativeAgent(): NativeRealtimeVoiceAgent {
+    return this.native
+  }
+
+  private finishIterators(): void {
+    this.ended = true
+    for (const waiter of this.waiters.splice(0)) waiter(null)
+  }
+
+  private runPullLoop(): Promise<void> {
+    return (async () => {
+      for (;;) {
+        let raw: JsRealtimeEvent | null
+        try {
+          raw = await this.native.pullEvent()
+        } catch (error: unknown) {
+          voiceDebugLog(MODULE, `pullEvent failed: ${describeGuardError(error)}`)
+          break
+        }
+        if (raw === null) break
+        const event = toRealtimeEvent(raw)
+        if (event === null) continue
+        this.dispatch(event)
+        if (event.type === 'closed') break
+      }
+      this.finishIterators()
+    })()
+  }
+
+  private dispatch(event: RealtimeEvent): void {
+    for (const listener of this.listeners.get(event.type) ?? []) {
+      try {
+        listener(event as never)
+      } catch (error: unknown) {
+        voiceDebugLog(MODULE, `listener for '${event.type}' threw: ${describeGuardError(error)}`)
+      }
+    }
+    if (this.iterating) {
+      const waiter = this.waiters.shift()
+      if (waiter) waiter(event)
+      else this.queue.push(event)
+    }
+    if (event.type === 'tool_call') this.runHandler(event)
+  }
+
+  /** Runs the tool's handler without blocking the pull loop (calls may overlap). */
+  private runHandler(event: Extract<RealtimeEvent, { type: 'tool_call' }>): void {
+    const handler = this.tools.get(event.name)?.handler
+    if (!handler) return
+    void (async () => {
+      let output: string
+      let isError = false
+      try {
+        const args: unknown = event.arguments.trim() === '' ? {} : JSON.parse(event.arguments)
+        output = stringifyOutput(await handler(args, { callId: event.callId }))
+      } catch (error: unknown) {
+        output = errorMessage(error)
+        isError = true
+      }
+      try {
+        await this.native.submitToolResult(event.callId, output, isError, 'handler')
+      } catch (error: unknown) {
+        voiceDebugLog(
+          MODULE,
+          `submitToolResult for ${event.callId} failed: ${describeGuardError(error)}`,
+        )
+      }
+    })()
+  }
+}

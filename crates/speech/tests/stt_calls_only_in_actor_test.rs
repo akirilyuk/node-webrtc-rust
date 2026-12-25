@@ -24,7 +24,9 @@ const PROVIDER_CALLS: &[&str] = &[
 ];
 
 /// Files (relative to `src/`) allowed to call the provider.
-const ALLOWED_FILES: &[&str] = &["stt_actor.rs", "pipeline.rs"];
+/// `s2s_sender.rs` is the speech-to-speech counterpart of the actor: the one agent-owned task that
+/// awaits `push_audio`; `RealtimeVoiceAgent`'s inbound path and gap filler only enqueue into it.
+const ALLOWED_FILES: &[&str] = &["stt_actor.rs", "pipeline.rs", "s2s_sender.rs"];
 
 /// One provider call found outside the allowed files.
 #[derive(Debug, PartialEq, Eq)]

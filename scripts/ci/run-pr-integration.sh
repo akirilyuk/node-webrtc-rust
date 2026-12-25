@@ -106,6 +106,11 @@ if suite_enabled rust; then
     cargo test --no-run -p node-webrtc-rust-vendor-mistral --features live --lib --test live_endpoints --test stt_mock_server_test --test tts_mock_server_test --test batch_stt_mock_server_test
     cargo test --no-run -p node-webrtc-rust-vendor-inworld --features live --lib --test mock_server_test
     cargo test --no-run -p node-webrtc-rust-vendor-soniox --features live --lib --test mock_server_test
+    cargo test --no-run -p node-webrtc-rust-vendor-s2s-openai --features live --lib --test realtime_mock_server_test --test live_mock_server_test --test live_test
+    cargo test --no-run -p node-webrtc-rust-vendor-s2s-fishaudio --features live --lib --test mock_server_test --test live_test
+    cargo test --no-run -p node-webrtc-rust-vendor-s2s-gemini --features live --lib --test mock_server_test --test live_test
+    cargo test --no-run -p node-webrtc-rust-vendor-s2s-meta --features live --lib --test mock_server_test --test live_test
+    cargo test --no-run -p node-webrtc-rust-vendor-s2s-soniox --features live --lib --test mock_server_test --test live_test
     cargo test --no-run -p node-webrtc-rust-vendor-speechify --features live --lib --test mock_server_test
     cargo test --no-run -p node-webrtc-rust-vendor-gradium --features live --lib --test mock_server_test
     cargo test --no-run -p node-webrtc-rust-vendor-azure --features live --lib --test http_pool_test --test mock_server_test --test vendor_test
@@ -157,6 +162,16 @@ if suite_enabled rust; then
     cargo test -p node-webrtc-rust-vendor-inworld --features live --lib --test mock_server_test -- --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-soniox" -- \
     cargo test -p node-webrtc-rust-vendor-soniox --features live --lib --test mock_server_test
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-s2s-openai" -- \
+    cargo test -p node-webrtc-rust-vendor-s2s-openai --features live --lib --test realtime_mock_server_test --test live_mock_server_test -- --test-threads=1
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-s2s-fishaudio" -- \
+    cargo test -p node-webrtc-rust-vendor-s2s-fishaudio --features live --lib --test mock_server_test -- --test-threads=1
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-s2s-gemini" -- \
+    cargo test -p node-webrtc-rust-vendor-s2s-gemini --features live --lib --test mock_server_test -- --test-threads=1
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-s2s-meta" -- \
+    cargo test -p node-webrtc-rust-vendor-s2s-meta --features live --lib --test mock_server_test -- --test-threads=1
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-s2s-soniox" -- \
+    cargo test -p node-webrtc-rust-vendor-s2s-soniox --features live --lib --test mock_server_test -- --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-speechify" -- \
     cargo test -p node-webrtc-rust-vendor-speechify --features live --lib --test mock_server_test -- --test-threads=1
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-gradium" -- \

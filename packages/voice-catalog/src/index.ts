@@ -22,6 +22,8 @@ export type VoiceVendorId =
   | 'azure'
   | 'aws'
   | 'local-sherpa'
+  | 'gemini'
+  | 'meta'
   | 'mock'
 
 /** Concrete speech transport a customer can select (`auto` is the SDK-level alias for the catalog default). */
@@ -70,6 +72,17 @@ export interface VoiceVendorEntry {
   ttsPresetVoices?: TtsPresetVoice[]
   /** Relative to `catalog/` — load via {@link azureTtsVoices} / {@link googleTtsVoices}. */
   ttsVoiceListFile?: string
+  /** True when the vendor offers a speech-to-speech (realtime voice) model. */
+  s2s?: boolean
+  s2sModels?: string[]
+  defaultS2sModel?: string
+  /** Per-model S2S voice list (complete only when `s2sVoiceIds` is `listed`). */
+  s2sVoicesByModel?: Record<string, string[]>
+  s2sVoiceIds?: 'listed' | 'open'
+  defaultS2sVoice?: string
+  /** Backend model for vendors that delegate reasoning (OpenAI Live, Meta Muse). */
+  defaultS2sDelegateModel?: string
+  s2sDocs?: string
   home: string
   sttDocs?: string
   ttsDocs?: string
@@ -126,6 +139,37 @@ export function customerSttProviderIds(): VoiceVendorId[] {
 /** TTS-capable providers for customer configuration (excludes `mock`). */
 export function customerTtsProviderIds(): VoiceVendorId[] {
   return VOICE_VENDORS.filter((entry) => entry.tts && entry.id !== 'mock').map((entry) => entry.id)
+}
+
+/** Providers that offer a speech-to-speech model, in catalog order. */
+export function s2sVendorIds(): VoiceVendorId[] {
+  return VOICE_VENDORS.filter((entry) => entry.s2s === true).map((entry) => entry.id)
+}
+
+/** S2S models of a vendor (empty when it has none). */
+export function s2sModels(vendorId: string): readonly string[] {
+  return getVendor(vendorId)?.s2sModels ?? []
+}
+
+export function defaultS2sModel(vendorId: string): string | undefined {
+  return getVendor(vendorId)?.defaultS2sModel
+}
+
+export function defaultS2sVoice(vendorId: string): string | undefined {
+  return getVendor(vendorId)?.defaultS2sVoice
+}
+
+export function defaultS2sDelegateModel(vendorId: string): string | undefined {
+  return getVendor(vendorId)?.defaultS2sDelegateModel
+}
+
+export function s2sVoiceIds(vendorId: string): 'listed' | 'open' | undefined {
+  return getVendor(vendorId)?.s2sVoiceIds
+}
+
+/** Documented S2S voices of one model (empty when the catalog has no list for it). */
+export function s2sVoicesForModel(vendorId: string, model: string): readonly string[] {
+  return getVendor(vendorId)?.s2sVoicesByModel?.[model] ?? []
 }
 
 export function sttModelAllowlist(vendorId: string): readonly string[] {

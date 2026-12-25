@@ -230,6 +230,71 @@ fn push_frame(out: &mut Vec<u8>, sample: i16) {
     out.extend_from_slice(&bytes);
 }
 
+/// Streaming stereo 48 kHz s16le to mono s16le at `dst_rate` Hz (the speech-to-speech provider
+/// input rate), with linear interpolation.
+///
+/// Channels are averaged, then the mono signal is resampled. Continuous across [`Self::push`]
+/// calls: any split of the input gives the same output as pushing it whole. A trailing partial
+/// stereo frame (under 4 bytes) is carried to the next call. The output position is tracked in
+/// exact integer units (1/`dst_rate` of a source sample), so there is no drift.
+#[derive(Debug, Clone)]
+pub struct Stereo48kToMono {
+    dst_rate: u32,
+    /// Previous mono source sample (the left neighbour of the next output position).
+    last: Option<i16>,
+    /// Next output position past `last`, in 1/`dst_rate` of a source sample; always `< dst_rate`.
+    pos: u32,
+    rem: Vec<u8>,
+}
+
+impl Stereo48kToMono {
+    /// `dst_rate` must be within 8000..=48000 Hz.
+    pub fn new(dst_rate: u32) -> SpeechResult<Self> {
+        if !(8_000..=WEBRTC_PCM_SAMPLE_RATE).contains(&dst_rate) {
+            return Err(SpeechError::Config(format!(
+                "unsupported inbound sample rate {dst_rate} Hz; supported: 8000..=48000"
+            )));
+        }
+        Ok(Self {
+            dst_rate,
+            last: None,
+            pos: 0,
+            rem: Vec::new(),
+        })
+    }
+
+    /// Converts stereo 48 kHz s16le to mono s16le at `dst_rate`.
+    pub fn push(&mut self, stereo_s16le: &[u8]) -> Vec<u8> {
+        let mut input = std::mem::take(&mut self.rem);
+        input.extend_from_slice(stereo_s16le);
+        let whole = input.len() / 4 * 4;
+        self.rem = input.split_off(whole);
+        let mut out = Vec::with_capacity(whole / 4 * self.dst_rate as usize / 48_000 * 2 + 4);
+        for frame in input.as_chunks::<4>().0 {
+            let l = i32::from(i16::from_le_bytes([frame[0], frame[1]]));
+            let r = i32::from(i16::from_le_bytes([frame[2], frame[3]]));
+            let cur = ((l + r) / 2) as i16;
+            match self.last {
+                None => {
+                    self.last = Some(cur);
+                    self.pos = 0;
+                }
+                Some(prev) => {
+                    while self.pos < self.dst_rate {
+                        let (a, b) = (i64::from(prev), i64::from(cur));
+                        let v = a + (b - a) * i64::from(self.pos) / i64::from(self.dst_rate);
+                        out.extend_from_slice(&(v as i16).to_le_bytes());
+                        self.pos += WEBRTC_PCM_SAMPLE_RATE;
+                    }
+                    self.pos -= self.dst_rate;
+                    self.last = Some(cur);
+                }
+            }
+        }
+        out
+    }
+}
+
 /// Duration in ms of 48 kHz stereo s16le bytes (192 bytes per ms), at least 1.
 pub fn duration_ms_from_stereo_48k(byte_len: usize) -> u32 {
     ((byte_len / 192) as u32).max(1)
@@ -238,6 +303,49 @@ pub fn duration_ms_from_stereo_48k(byte_len: usize) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stereo_to_mono_matches_16k_sample_counts() {
+        let mut stereo = Vec::new();
+        for i in 0..960_i16 {
+            stereo.extend_from_slice(&(i * 10).to_le_bytes());
+            stereo.extend_from_slice(&(i * 10).to_le_bytes());
+        }
+        let mut conv = Stereo48kToMono::new(16_000).unwrap();
+        let out = conv.push(&stereo);
+        assert_eq!(out.len() / 2, stereo_48k_to_mono_16k(&stereo).len());
+    }
+
+    #[test]
+    fn stereo_to_mono_24k_is_480_samples_per_20ms() {
+        let stereo = vec![0x10_u8; 3840];
+        let mut conv = Stereo48kToMono::new(24_000).unwrap();
+        assert_eq!(conv.push(&stereo).len(), 960);
+        assert_eq!(conv.push(&stereo).len(), 960);
+    }
+
+    #[test]
+    fn stereo_to_mono_split_equals_whole() {
+        let mut stereo = Vec::new();
+        for i in 0..1000_i16 {
+            stereo.extend_from_slice(&(i * 7).to_le_bytes());
+            stereo.extend_from_slice(&(i * 3).to_le_bytes());
+        }
+        let whole = Stereo48kToMono::new(24_000).unwrap().push(&stereo);
+        let mut split = Stereo48kToMono::new(24_000).unwrap();
+        let mut got = Vec::new();
+        for chunk in stereo.chunks(37) {
+            got.extend(split.push(chunk));
+        }
+        assert_eq!(whole, got);
+    }
+
+    #[test]
+    fn stereo_to_mono_rejects_bad_rate() {
+        assert!(Stereo48kToMono::new(7_999).is_err());
+        assert!(Stereo48kToMono::new(48_001).is_err());
+        assert!(Stereo48kToMono::new(8_000).is_ok());
+    }
 
     #[test]
     fn downsample_reduces_length() {

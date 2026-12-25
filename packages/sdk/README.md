@@ -10,11 +10,12 @@ npm install @node-webrtc-rust/sdk @node-webrtc-rust/signaling @node-webrtc-rust/
 
 ## Exports
 
-| Import path                        | Purpose                                                                                         |
-| ---------------------------------- | ----------------------------------------------------------------------------------------------- |
-| **`@node-webrtc-rust/sdk/voice`**  | **VoiceAgent** — VAD, barge-in, STT/TTS vendors, speech events — [VOICE-API.md](./VOICE-API.md) |
-| `@node-webrtc-rust/sdk`            | W3C-style `RTCPeerConnection`, tracks, data channels                                            |
-| `@node-webrtc-rust/sdk/conference` | Conference room control plane (MCU mixing)                                                      |
+| Import path                                          | Purpose                                                                                                                                                                                   |
+| ---------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **`@node-webrtc-rust/sdk/voice`**                    | **VoiceAgent** — VAD, barge-in, STT/TTS vendors, speech events — [VOICE-API.md](./VOICE-API.md)                                                                                           |
+| `@node-webrtc-rust/sdk/voice` (`RealtimeVoiceAgent`) | Speech-to-speech models (OpenAI, Fish Audio, Gemini, Meta, Soniox): the model hears and answers in audio, with tools — [VOICE-API.md](./VOICE-API.md#realtimevoiceagent-speech-to-speech) |
+| `@node-webrtc-rust/sdk`                              | W3C-style `RTCPeerConnection`, tracks, data channels                                                                                                                                      |
+| `@node-webrtc-rust/sdk/conference`                   | Conference room control plane (MCU mixing)                                                                                                                                                |
 
 **WebRTC parity vs browser:** [`docs/webrtc-api-parity.md`](../../docs/webrtc-api-parity.md)
 

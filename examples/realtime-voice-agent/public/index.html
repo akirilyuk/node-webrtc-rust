@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Realtime voice agent</title>
+    <style>
+      body {
+        font-family: system-ui, sans-serif;
+        max-width: 36rem;
+        margin: 2rem auto;
+        padding: 0 1rem;
+      }
+      button {
+        margin-right: 0.5rem;
+      }
+    </style>
+  </head>
+  <body>
+    <h1>Realtime voice agent</h1>
+    <p>
+      Your microphone goes to a speech-to-speech model through a Node server. Talk, interrupt it
+      mid-sentence, or ask for the time. Transcripts and tool calls are printed in the server
+      terminal.
+    </p>
+    <label>Room <input id="room" type="text" maxlength="32" value="demo" /></label>
+    <button id="connect" type="button">Connect</button>
+    <button id="disconnect" type="button" disabled>Disconnect</button>
+    <p id="status">Disconnected</p>
+    <audio id="agent-audio" autoplay></audio>
+    <script src="/client.js"></script>
+  </body>
+</html>

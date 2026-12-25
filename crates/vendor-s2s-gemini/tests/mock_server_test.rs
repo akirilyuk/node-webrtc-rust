@@ -1,0 +1,1130 @@
+//! Local mock Gemini servers for both protocols.
+//!
+//! Bidi (`gemini-live-1`): URL with the `?key=` parameter and no auth header, the exact `setup`
+//! body, `setupComplete`, audio frames, the ordered mapping of `serverContent`, tool calls and
+//! responses, `toolCallCancellation`, `goAway`, a server close, a bounded `close()`, a 401 and a
+//! close before setup. Interactions (`gemini-live-duplex-1`): the `x-goog-api-key` header (key never
+//! in the URL), the exact `interaction.create` frame, `events` batches, transcripts by source, tool
+//! calls and `function_result`, reconnection and completion events, `interaction.cancel` on close,
+//! and the agent gap filler keeping `input.audio.append` flowing while inbound stalls. The key must
+//! never show up in an error message.
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use node_webrtc_rust_speech::error::SpeechError;
+use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceAgentConfig};
+use node_webrtc_rust_speech::registry::VendorRegistry;
+use node_webrtc_rust_speech::s2s::{
+    S2sFactory, S2sOutput, S2sProvider, S2sSessionConfig, S2sTool, S2sVendor,
+};
+use node_webrtc_rust_vendor_s2s_gemini::GeminiS2sFactory;
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+use tokio_tungstenite::tungstenite::Message;
+
+const KEY: &str = "test-secret-key";
+const BIDI: &str = "gemini-live-1";
+const DUPLEX: &str = "gemini-live-duplex-1";
+const BOUND: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct Seen {
+    uris: Vec<String>,
+    api_key_header: Vec<String>,
+    authorization: Vec<String>,
+}
+
+struct Mock {
+    endpoint: String,
+    seen: Arc<Mutex<Seen>>,
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+
+#[allow(clippy::result_large_err)] // the handshake callback signature is fixed by tungstenite
+async fn start<F, Fut>(behave: F) -> Mock
+where
+    F: Fn(Ws) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let behave = Arc::new(behave);
+    {
+        let seen = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let seen = seen.clone();
+                let behave = behave.clone();
+                tokio::spawn(async move {
+                    let ws = tokio_tungstenite::accept_hdr_async(stream, move |req: &_, resp| {
+                        let req: &tokio_tungstenite::tungstenite::handshake::server::Request = req;
+                        let mut s = seen.lock().unwrap();
+                        s.uris.push(req.uri().to_string());
+                        if let Some(v) = req.headers().get("x-goog-api-key") {
+                            s.api_key_header
+                                .push(v.to_str().unwrap_or_default().to_string());
+                        }
+                        if let Some(v) = req.headers().get("authorization") {
+                            s.authorization
+                                .push(v.to_str().unwrap_or_default().to_string());
+                        }
+                        Ok(resp)
+                    })
+                    .await
+                    .unwrap();
+                    behave(ws).await;
+                });
+            }
+        });
+    }
+    Mock { endpoint, seen }
+}
+
+fn cfg(endpoint: &str, model: &str) -> S2sSessionConfig {
+    let mut c = S2sSessionConfig::new(S2sVendor::Gemini);
+    c.model = Some(model.into());
+    c.api_key = Some(KEY.into());
+    c.endpoint = Some(endpoint.into());
+    c.instructions = Some("be brief".into());
+    c
+}
+
+async fn open(cfg: &S2sSessionConfig) -> Arc<dyn S2sProvider> {
+    let p = GeminiS2sFactory.create(cfg).unwrap();
+    p.open(cfg).await.unwrap();
+    p
+}
+
+async fn send(ws: &mut Ws, v: Value) {
+    ws.send(Message::Text(v.to_string().into())).await.unwrap();
+}
+
+async fn recv(ws: &mut Ws) -> Value {
+    loop {
+        match tokio::time::timeout(BOUND, ws.next()).await.unwrap() {
+            Some(Ok(Message::Text(t))) => return serde_json::from_str(t.as_str()).unwrap(),
+            Some(Ok(_)) => {}
+            other => panic!("mock server: no text frame: {other:?}"),
+        }
+    }
+}
+
+/// Reads the Bidi `setup` frame, answers `setupComplete`, returns the setup frame.
+async fn bidi_handshake(ws: &mut Ws) -> Value {
+    let setup = recv(ws).await;
+    send(ws, json!({"setupComplete": {}})).await;
+    setup
+}
+
+/// Reads the `interaction.create` frame, answers `interaction.created`, returns the create frame.
+async fn duplex_handshake(ws: &mut Ws) -> Value {
+    let create = recv(ws).await;
+    send(
+        ws,
+        json!({"event_type": "interaction.created", "interaction_id": "int_1"}),
+    )
+    .await;
+    create
+}
+
+async fn next(p: &Arc<dyn S2sProvider>) -> S2sOutput {
+    let started = Instant::now();
+    loop {
+        if let Some(o) = p.next_output(Duration::from_millis(100)).await.unwrap() {
+            return o;
+        }
+        assert!(started.elapsed() < BOUND, "no output in time");
+    }
+}
+
+fn b64(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn pcm(bytes: &[u8]) -> Bytes {
+    Bytes::copy_from_slice(bytes)
+}
+
+// ---------------------------------------------------------------- Bidi
+
+#[tokio::test]
+async fn bidi_handshake_url_key_and_setup_body() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let mock = start(move |mut ws| {
+        let tx = tx.clone();
+        async move {
+            let setup = bidi_handshake(&mut ws).await;
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(setup);
+            }
+            let _ = ws.next().await;
+        }
+    })
+    .await;
+    let mut c = cfg(&mock.endpoint, BIDI);
+    c.voice = Some("Puck".into());
+    c.language = Some("en-US".into());
+    c.tools = vec![S2sTool {
+        name: "get_time".into(),
+        description: "Returns the time".into(),
+        parameters: json!({"type": "object", "properties": {}}),
+    }];
+    let p = open(&c).await;
+    let setup = rx.await.unwrap();
+    assert_eq!(
+        setup,
+        json!({"setup": {
+            "model": "models/gemini-live-1",
+            "generationConfig": {
+                "responseModalities": ["AUDIO"],
+                "speechConfig": {
+                    "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": "Puck"}},
+                    "languageCode": "en-US"
+                }
+            },
+            "systemInstruction": {"parts": [{"text": "be brief"}]},
+            "tools": [{"functionDeclarations": [{
+                "name": "get_time", "description": "Returns the time",
+                "parameters": {"type": "object", "properties": {}}}]}],
+            "inputAudioTranscription": {},
+            "outputAudioTranscription": {}
+        }})
+    );
+    {
+        let s = mock.seen.lock().unwrap();
+        assert_eq!(s.uris.len(), 1);
+        assert_eq!(
+            s.uris[0],
+            format!(
+                "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={KEY}"
+            )
+        );
+        assert!(s.authorization.is_empty() && s.api_key_header.is_empty());
+    }
+    assert_eq!(p.input_format().sample_rate, 16000);
+    assert!(p.needs_continuous_input());
+    assert!(p.emits_response_end());
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn bidi_setup_without_voice_has_no_speech_config() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let mock = start(move |mut ws| {
+        let tx = tx.clone();
+        async move {
+            let setup = bidi_handshake(&mut ws).await;
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(setup);
+            }
+            let _ = ws.next().await;
+        }
+    })
+    .await;
+    let mut c = cfg(&mock.endpoint, BIDI);
+    c.user_transcripts = false;
+    let p = open(&c).await;
+    let setup = rx.await.unwrap();
+    assert_eq!(
+        setup["setup"]["generationConfig"],
+        json!({"responseModalities": ["AUDIO"]})
+    );
+    assert!(setup["setup"].get("tools").is_none());
+    assert!(setup["setup"].get("inputAudioTranscription").is_none());
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn bidi_audio_in_and_server_content_out_in_order() {
+    let mock = start(|mut ws| async move {
+        bidi_handshake(&mut ws).await;
+        let frame = recv(&mut ws).await;
+        assert_eq!(
+            frame,
+            json!({"realtimeInput": {"audio": {
+                "data": b64(&[1, 2, 3, 4]), "mimeType": "audio/pcm;rate=16000"}}})
+        );
+        send(
+            &mut ws,
+            json!({"serverContent": {
+                "modelTurn": {"parts": [{"inlineData": {
+                    "data": b64(&[9, 8, 7, 6]), "mimeType": "audio/pcm;rate=24000"}}]},
+                "inputTranscription": {"text": "hel"},
+                "outputTranscription": {"text": "hi"}}}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"serverContent": {"outputTranscription": {"text": " there"}}}),
+        )
+        .await;
+        send(&mut ws, json!({"serverContent": {"turnComplete": true}})).await;
+        send(&mut ws, json!({"usageMetadata": {"totalTokenCount": 7}})).await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, BIDI)).await;
+    p.push_audio(pcm(&[1, 2, 3, 4])).await.unwrap();
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Audio {
+            pcm: pcm(&[9, 8, 7, 6]),
+            sample_rate: 24000,
+            output_index: None
+        }
+    );
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::UserTranscript {
+            text: "hel".into(),
+            is_final: false
+        }
+    );
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::AgentTranscript {
+            text: "hi".into(),
+            is_final: false
+        }
+    );
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::AgentTranscript {
+            text: " there".into(),
+            is_final: false
+        }
+    );
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::ResponseEnd {
+            status: "completed".into()
+        }
+    );
+    match next(&p).await {
+        S2sOutput::Usage { json } => assert!(json.contains("totalTokenCount")),
+        other => panic!("{other:?}"),
+    }
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn bidi_interrupted_and_go_away() {
+    let mock = start(|mut ws| async move {
+        bidi_handshake(&mut ws).await;
+        send(&mut ws, json!({"serverContent": {"interrupted": true}})).await;
+        send(&mut ws, json!({"goAway": {"timeLeft": "50s"}})).await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, BIDI)).await;
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Interrupted { output_index: None }
+    );
+    match next(&p).await {
+        S2sOutput::Error {
+            code,
+            message,
+            fatal,
+        } => {
+            assert_eq!(code.as_deref(), Some("go_away"));
+            assert!(message.contains("50s"));
+            assert!(!fatal);
+        }
+        other => panic!("{other:?}"),
+    }
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn bidi_tool_call_response_and_cancellation() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mock = start(move |mut ws| {
+        let tx = tx.clone();
+        async move {
+            bidi_handshake(&mut ws).await;
+            send(
+                &mut ws,
+                json!({"toolCall": {"functionCalls": [
+                    {"id": "c1", "name": "get_time", "args": {"tz": "utc"}},
+                    {"id": "c2", "name": "lookup", "args": {}},
+                    {"id": "c3", "name": "boom", "args": {}}]}}),
+            )
+            .await;
+            for _ in 0..3 {
+                tx.send(recv(&mut ws).await).unwrap();
+            }
+            send(&mut ws, json!({"toolCallCancellation": {"ids": ["c9"]}})).await;
+            let _ = ws.next().await;
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, BIDI)).await;
+    for (id, name, args) in [
+        ("c1", "get_time", "{\"tz\":\"utc\"}"),
+        ("c2", "lookup", "{}"),
+        ("c3", "boom", "{}"),
+    ] {
+        assert_eq!(
+            next(&p).await,
+            S2sOutput::ToolCall {
+                call_id: id.into(),
+                name: name.into(),
+                arguments: args.into()
+            }
+        );
+    }
+    p.submit_tool_result("c1", "{\"time\":\"12:00\"}", false)
+        .await
+        .unwrap();
+    p.submit_tool_result("c2", "plain text", false)
+        .await
+        .unwrap();
+    p.submit_tool_result("c3", "it broke", true).await.unwrap();
+    let r1 = rx.recv().await.unwrap();
+    assert_eq!(
+        r1,
+        json!({"toolResponse": {"functionResponses": [
+            {"id": "c1", "name": "get_time", "response": {"time": "12:00"}}]}})
+    );
+    let r2 = rx.recv().await.unwrap();
+    assert_eq!(
+        r2["toolResponse"]["functionResponses"][0]["response"],
+        json!({"output": "plain text"})
+    );
+    let r3 = rx.recv().await.unwrap();
+    assert_eq!(
+        r3["toolResponse"]["functionResponses"][0]["response"],
+        json!({"error": "it broke"})
+    );
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::ToolCallCancelled {
+            call_ids: vec!["c9".into()]
+        }
+    );
+    // Answered and unknown ids are rejected.
+    assert!(p.submit_tool_result("c1", "x", false).await.is_err());
+    assert!(p.submit_tool_result("nope", "x", false).await.is_err());
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn bidi_server_close_yields_closed_then_errors_without_the_key() {
+    let mock = start(|mut ws| async move {
+        bidi_handshake(&mut ws).await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: "inactive for 120s".into(),
+            }))
+            .await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, BIDI)).await;
+    match next(&p).await {
+        S2sOutput::Closed { reason } => assert!(reason.contains("1008"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    let err = loop {
+        match p.push_audio(pcm(&[0, 0])).await {
+            Err(e) => break e,
+            Ok(()) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    match err {
+        SpeechError::Vendor { vendor, message } => {
+            assert_eq!(vendor, "gemini");
+            assert_eq!(message, "gemini s2s websocket closed");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn close_against_a_silent_server_returns_within_the_bound() {
+    for model in [BIDI, DUPLEX] {
+        let mock = start(move |mut ws| async move {
+            if model == BIDI {
+                bidi_handshake(&mut ws).await;
+            } else {
+                duplex_handshake(&mut ws).await;
+            }
+            // Never answers the client's close.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        })
+        .await;
+        let p = open(&cfg(&mock.endpoint, model)).await;
+        let t = Instant::now();
+        p.close().await.unwrap();
+        assert!(t.elapsed() < Duration::from_millis(2500), "{model}");
+    }
+}
+
+async fn reject_with(status: tokio_tungstenite::tungstenite::http::StatusCode) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        while let Ok((mut s, _)) = listener.accept().await {
+            let mut buf = [0u8; 2048];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(
+                    format!(
+                        "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        status.as_u16(),
+                        status.canonical_reason().unwrap_or("")
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        }
+    });
+    endpoint
+}
+
+#[tokio::test]
+async fn upgrade_401_is_an_error_without_the_key() {
+    for model in [BIDI, DUPLEX] {
+        let endpoint =
+            reject_with(tokio_tungstenite::tungstenite::http::StatusCode::UNAUTHORIZED).await;
+        let c = cfg(&endpoint, model);
+        let p = GeminiS2sFactory.create(&c).unwrap();
+        let err = p.open(&c).await.unwrap_err().to_string();
+        assert!(err.contains("401"), "{err}");
+        assert!(!err.contains(KEY), "{err}");
+    }
+}
+
+#[tokio::test]
+async fn connection_refused_error_does_not_contain_the_key_or_url() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let c = cfg(&endpoint, BIDI);
+    let p = GeminiS2sFactory.create(&c).unwrap();
+    let err = p.open(&c).await.unwrap_err().to_string();
+    assert!(!err.contains(KEY) && !err.contains("key="), "{err}");
+}
+
+#[tokio::test]
+async fn close_before_setup_complete_is_an_error_with_the_key_scrubbed() {
+    let mock = start(|mut ws| async move {
+        let _ = recv(&mut ws).await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Policy,
+                reason: format!("API key {KEY} not valid").into(),
+            }))
+            .await;
+    })
+    .await;
+    let c = cfg(&mock.endpoint, BIDI);
+    let p = GeminiS2sFactory.create(&c).unwrap();
+    let err = p.open(&c).await.unwrap_err().to_string();
+    assert!(err.contains("not valid"), "{err}");
+    assert!(!err.contains(KEY), "{err}");
+}
+
+#[tokio::test]
+async fn raw_vendor_events_redact_audio_and_never_carry_the_key() {
+    let mock = start(|mut ws| async move {
+        bidi_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"serverContent": {"modelTurn": {"parts": [{"inlineData": {
+                "data": b64(&[1, 2, 3, 4, 5, 6]), "mimeType": "audio/pcm;rate=24000"}}]}}}),
+        )
+        .await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let mut c = cfg(&mock.endpoint, BIDI);
+    c.raw_vendor_events = true;
+    let p = open(&c).await;
+    let mut raws = Vec::new();
+    for _ in 0..2 {
+        if let S2sOutput::VendorEvent { json } = next(&p).await {
+            raws.push(json);
+        }
+    }
+    let all = raws.join("\n");
+    assert!(all.contains("<6 bytes>"), "{all}");
+    assert!(!all.contains(&b64(&[1, 2, 3, 4, 5, 6])) && !all.contains(KEY));
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn bidi_two_turns_with_ping_between() {
+    let mock = start(|mut ws| async move {
+        bidi_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"serverContent": {
+                "modelTurn": {"parts": [{"inlineData": {"data": b64(&[1, 1]), "mimeType": "audio/pcm;rate=24000"}}]},
+                "outputTranscription": {"text": "one"}}}),
+        )
+        .await;
+        send(&mut ws, json!({"serverContent": {"turnComplete": true}})).await;
+        ws.send(Message::Ping(vec![1, 2].into())).await.unwrap();
+        send(
+            &mut ws,
+            json!({"serverContent": {
+                "modelTurn": {"parts": [{"inlineData": {"data": b64(&[2, 2]), "mimeType": "audio/pcm;rate=24000"}}]},
+                "outputTranscription": {"text": "two"}}}),
+        )
+        .await;
+        send(&mut ws, json!({"serverContent": {"turnComplete": true}})).await;
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, BIDI)).await;
+    let mut got = Vec::new();
+    for _ in 0..6 {
+        got.push(next(&p).await);
+    }
+    let audio = |b: &[u8]| S2sOutput::Audio {
+        pcm: pcm(b),
+        sample_rate: 24000,
+        output_index: None,
+    };
+    let text = |t: &str| S2sOutput::AgentTranscript {
+        text: t.into(),
+        is_final: false,
+    };
+    let end = S2sOutput::ResponseEnd {
+        status: "completed".into(),
+    };
+    assert_eq!(
+        got,
+        vec![
+            audio(&[1, 1]),
+            text("one"),
+            end.clone(),
+            audio(&[2, 2]),
+            text("two"),
+            end
+        ]
+    );
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn bidi_server_close_mid_response() {
+    let mock = start(|mut ws| async move {
+        bidi_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"serverContent": {"modelTurn": {"parts": [{"inlineData": {
+                "data": b64(&[3, 3]), "mimeType": "audio/pcm;rate=24000"}}]}}}),
+        )
+        .await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "bye".into(),
+            }))
+            .await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, BIDI)).await;
+    assert!(matches!(next(&p).await, S2sOutput::Audio { .. }));
+    match next(&p).await {
+        S2sOutput::Closed { reason } => assert!(reason.contains("1001"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_closed_error(&p).await;
+}
+
+/// Waits until `push_audio` reports the closed session and checks the error text.
+async fn assert_closed_error(p: &Arc<dyn S2sProvider>) {
+    let err = loop {
+        match p.push_audio(pcm(&[0, 0])).await {
+            Err(e) => break e,
+            Ok(()) => tokio::time::sleep(Duration::from_millis(20)).await,
+        }
+    };
+    match err {
+        SpeechError::Vendor { message, .. } => {
+            assert_eq!(message, "gemini s2s websocket closed")
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn raw_vendor_events_scrub_key_in_server_text() {
+    let mock = start(|mut ws| async move {
+        bidi_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"error": {"status": "INVALID", "message": format!("bad key {KEY} here")}}),
+        )
+        .await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let mut c = cfg(&mock.endpoint, BIDI);
+    c.raw_vendor_events = true;
+    let p = open(&c).await;
+    let mut seen_raw = false;
+    for _ in 0..2 {
+        match next(&p).await {
+            S2sOutput::VendorEvent { json } => {
+                seen_raw = true;
+                assert!(!json.contains(KEY), "{json}");
+            }
+            S2sOutput::Error { message, .. } => assert!(!message.contains(KEY), "{message}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(seen_raw);
+    p.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------- Live Interactions
+
+#[tokio::test]
+async fn duplex_handshake_header_and_create_frame() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let mock = start(move |mut ws| {
+        let tx = tx.clone();
+        async move {
+            let create = duplex_handshake(&mut ws).await;
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(create);
+            }
+            let _ = ws.next().await;
+        }
+    })
+    .await;
+    let mut c = cfg(&mock.endpoint, DUPLEX);
+    c.voice = Some("Fola".into());
+    c.language = Some("en-US".into());
+    c.tools = vec![S2sTool {
+        name: "get_time".into(),
+        description: "Returns the time".into(),
+        parameters: json!({"type": "object", "properties": {}}),
+    }];
+    let p = open(&c).await;
+    assert_eq!(
+        rx.await.unwrap(),
+        json!({
+            "event_type": "interaction.create",
+            "model": "gemini-live-duplex-1",
+            "store": false,
+            "system_instruction": "be brief",
+            "tools": [{"type": "function", "name": "get_time",
+                       "description": "Returns the time",
+                       "parameters": {"type": "object", "properties": {}}}],
+            "generation_config": {"speech_config": [{"voice": "Fola", "language": "en-US"}]}
+        })
+    );
+    {
+        let s = mock.seen.lock().unwrap();
+        assert_eq!(s.uris, vec!["/v1beta/interactions/live".to_string()]);
+        assert_eq!(s.api_key_header, vec![KEY.to_string()]);
+        assert!(s.authorization.is_empty());
+    }
+    assert_eq!(p.input_format().sample_rate, 16000);
+    assert!(p.needs_continuous_input());
+    assert!(!p.emits_response_end());
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn duplex_events_map_in_order_including_batches() {
+    let mock = start(|mut ws| async move {
+        duplex_handshake(&mut ws).await;
+        let frame = recv(&mut ws).await;
+        assert_eq!(
+            frame,
+            json!({"event_type": "input.audio.append", "data": b64(&[1, 2, 3, 4])})
+        );
+        send(
+            &mut ws,
+            json!({"event_type": "output.transcript.start", "transcript_id": "tr_0", "source": "user"}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"events": [
+                {"event_type": "output.transcript.delta", "transcript_id": "tr_0",
+                 "text": "hello", "transcription_type": "interim"},
+                {"event_type": "output.transcript.stop", "transcript_id": "tr_0"},
+                {"event_type": "output.transcript.start", "transcript_id": "tr_1", "source": "model"},
+                {"event_type": "output.audio.start", "stream_id": "out_0",
+                 "mime_type": "audio/pcm;rate=24000"},
+                {"event_type": "output.audio.append", "stream_id": "out_0", "data": b64(&[5, 6])},
+                {"event_type": "output.transcript.delta", "transcript_id": "tr_1", "text": "hi"}
+            ]}),
+        )
+        .await;
+        send(&mut ws, json!({"event_type": "output.interrupted"})).await;
+        send(
+            &mut ws,
+            json!({"event_type": "interaction.status_update", "interaction_id": "int_1",
+                   "status": "in_progress", "usage": {"total_audio_seconds": 3}}),
+        )
+        .await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    p.push_audio(pcm(&[1, 2, 3, 4])).await.unwrap();
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::UserTranscript {
+            text: "hello".into(),
+            is_final: false
+        }
+    );
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Audio {
+            pcm: pcm(&[5, 6]),
+            sample_rate: 24000,
+            output_index: None
+        }
+    );
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::AgentTranscript {
+            text: "hi".into(),
+            is_final: false
+        }
+    );
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Interrupted { output_index: None }
+    );
+    match next(&p).await {
+        S2sOutput::Usage { json } => assert!(json.contains("total_audio_seconds")),
+        other => panic!("{other:?}"),
+    }
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn duplex_tool_call_and_function_result_frames() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mock = start(move |mut ws| {
+        let tx = tx.clone();
+        async move {
+            duplex_handshake(&mut ws).await;
+            send(
+                &mut ws,
+                json!({"event_type": "function_call", "call_id": "c1", "name": "get_time",
+                       "arguments": {"tz": "utc"}}),
+            )
+            .await;
+            send(
+                &mut ws,
+                json!({"event_type": "function_call", "call_id": "c2", "name": "boom",
+                       "arguments": {}}),
+            )
+            .await;
+            for _ in 0..2 {
+                tx.send(recv(&mut ws).await).unwrap();
+            }
+            let _ = ws.next().await;
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::ToolCall {
+            call_id: "c1".into(),
+            name: "get_time".into(),
+            arguments: "{\"tz\":\"utc\"}".into()
+        }
+    );
+    assert!(matches!(next(&p).await, S2sOutput::ToolCall { .. }));
+    p.submit_tool_result("c1", "{\"time\":\"12:00\"}", false)
+        .await
+        .unwrap();
+    p.submit_tool_result("c2", "it broke", true).await.unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        json!({"event_type": "function_result", "call_id": "c1", "name": "get_time",
+               "is_error": false, "result": {"time": "12:00"}})
+    );
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        json!({"event_type": "function_result", "call_id": "c2", "name": "boom",
+               "is_error": true, "result": "it broke"})
+    );
+    assert!(p.submit_tool_result("c1", "x", false).await.is_err());
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn duplex_error_reconnection_and_completion_events() {
+    let mock = start(|mut ws| async move {
+        duplex_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"event_type": "error", "error": {"code": 429, "message": "slow down"}}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"event_type": "interaction.requires_reconnection"}),
+        )
+        .await;
+        send(&mut ws, json!({"event_type": "interaction.completed"})).await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Error {
+            code: Some("429".into()),
+            message: "slow down".into(),
+            fatal: false
+        }
+    );
+    match next(&p).await {
+        S2sOutput::Error { code, fatal, .. } => {
+            assert_eq!(code.as_deref(), Some("requires_reconnection"));
+            assert!(fatal);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::Closed {
+            reason: "completed".into()
+        }
+    );
+}
+
+#[tokio::test]
+async fn duplex_error_before_created_fails_open() {
+    let mock = start(|mut ws| async move {
+        let _ = recv(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"event_type": "error", "error": {"code": "INVALID_ARGUMENT", "message": "bad model"}}),
+        )
+        .await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let c = cfg(&mock.endpoint, DUPLEX);
+    let p = GeminiS2sFactory.create(&c).unwrap();
+    let err = p.open(&c).await.unwrap_err().to_string();
+    assert!(err.contains("bad model") && !err.contains(KEY), "{err}");
+}
+
+#[tokio::test]
+async fn duplex_close_sends_interaction_cancel() {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let mock = start(move |mut ws| {
+        let tx = tx.clone();
+        async move {
+            duplex_handshake(&mut ws).await;
+            let frame = recv(&mut ws).await;
+            if let Some(tx) = tx.lock().unwrap().take() {
+                let _ = tx.send(frame);
+            }
+            while let Some(Ok(_)) = ws.next().await {}
+        }
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    p.close().await.unwrap();
+    assert_eq!(
+        rx.await.unwrap(),
+        json!({"event_type": "interaction.cancel"})
+    );
+}
+
+/// The agent's gap filler keeps `input.audio.append` flowing while inbound audio stalls.
+#[tokio::test]
+async fn duplex_gap_filler_keeps_sending_while_inbound_stalls() {
+    let count = Arc::new(Mutex::new(0usize));
+    let c2 = count.clone();
+    let mock = start(move |mut ws| {
+        let count = c2.clone();
+        async move {
+            duplex_handshake(&mut ws).await;
+            while let Some(Ok(m)) = ws.next().await {
+                if let Message::Text(t) = m {
+                    let v: Value = serde_json::from_str(t.as_str()).unwrap();
+                    if v["event_type"] == "input.audio.append" {
+                        *count.lock().unwrap() += 1;
+                    }
+                }
+            }
+        }
+    })
+    .await;
+    let mut registry = VendorRegistry::new();
+    registry.register_s2s(S2sVendor::Gemini, Arc::new(GeminiS2sFactory));
+    let agent = RealtimeVoiceAgent::new(
+        RealtimeVoiceAgentConfig::new(cfg(&mock.endpoint, DUPLEX)),
+        Arc::new(registry),
+    );
+    agent.attach(Arc::new(|_: Bytes, _: u32| Ok(())));
+    agent.start().await.unwrap();
+    // One inbound frame (20 ms, 48 kHz stereo), then nothing for 1 s.
+    agent
+        .process_inbound_pcm(Bytes::from(vec![0u8; 3840]), 20)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let n = *count.lock().unwrap();
+    agent.stop().await.unwrap();
+    assert!(n >= 5, "only {n} audio frames reached the server");
+}
+
+#[tokio::test]
+async fn duplex_two_turns_with_ping_between() {
+    let mock = start(|mut ws| async move {
+        duplex_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"event_type": "output.audio.append", "data": b64(&[1, 1])}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"event_type": "output.transcript.start", "transcript_id": "t1", "source": "model"}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"event_type": "output.transcript.delta", "transcript_id": "t1", "text": "one"}),
+        )
+        .await;
+        ws.send(Message::Ping(vec![1, 2].into())).await.unwrap();
+        send(
+            &mut ws,
+            json!({"event_type": "output.audio.append", "data": b64(&[2, 2])}),
+        )
+        .await;
+        send(
+            &mut ws,
+            json!({"event_type": "output.transcript.delta", "transcript_id": "t1", "text": "two"}),
+        )
+        .await;
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    let mut got = Vec::new();
+    for _ in 0..4 {
+        got.push(next(&p).await);
+    }
+    let audio = |b: &[u8]| S2sOutput::Audio {
+        pcm: pcm(b),
+        sample_rate: 24000,
+        output_index: None,
+    };
+    let text = |t: &str| S2sOutput::AgentTranscript {
+        text: t.into(),
+        is_final: false,
+    };
+    assert_eq!(
+        got,
+        vec![audio(&[1, 1]), text("one"), audio(&[2, 2]), text("two")]
+    );
+    p.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn duplex_server_close_mid_response() {
+    let mock = start(|mut ws| async move {
+        duplex_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"event_type": "output.audio.append", "data": b64(&[3, 3])}),
+        )
+        .await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Away,
+                reason: "bye".into(),
+            }))
+            .await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    assert!(matches!(next(&p).await, S2sOutput::Audio { .. }));
+    match next(&p).await {
+        S2sOutput::Closed { reason } => assert!(reason.contains("1001"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert_closed_error(&p).await;
+}
+
+#[tokio::test]
+async fn duplex_error_inside_batch_keeps_other_events() {
+    let mock = start(|mut ws| async move {
+        duplex_handshake(&mut ws).await;
+        send(
+            &mut ws,
+            json!({"events": [
+                {"event_type": "function_call", "call_id": "c1", "name": "get_time", "arguments": {}},
+                {"event_type": "error", "error": {"code": 400, "message": format!("bad {KEY}")}}
+            ]}),
+        )
+        .await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    assert_eq!(
+        next(&p).await,
+        S2sOutput::ToolCall {
+            call_id: "c1".into(),
+            name: "get_time".into(),
+            arguments: "{}".into()
+        }
+    );
+    match next(&p).await {
+        S2sOutput::Error {
+            code,
+            message,
+            fatal,
+        } => {
+            assert_eq!(code.as_deref(), Some("400"));
+            assert!(!message.contains(KEY), "{message}");
+            assert!(!fatal);
+        }
+        other => panic!("{other:?}"),
+    }
+    p.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------- Factory
+
+#[test]
+fn factory_rejects_unknown_model_and_other_vendors() {
+    let mut c = S2sSessionConfig::new(S2sVendor::Gemini);
+    c.api_key = Some(KEY.into());
+    c.model = Some("gemini-nope".into());
+    assert!(GeminiS2sFactory.create(&c).is_err());
+    let mut c = S2sSessionConfig::new(S2sVendor::Openai);
+    c.api_key = Some(KEY.into());
+    assert!(GeminiS2sFactory.create(&c).is_err());
+    let mut c = S2sSessionConfig::new(S2sVendor::Gemini);
+    c.api_key = Some(KEY.into());
+    assert!(GeminiS2sFactory.create(&c).is_ok(), "default model");
+}

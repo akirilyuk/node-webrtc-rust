@@ -14,6 +14,25 @@
 /** Main session type — one instance per WebRTC conversation. */
 export { VoiceAgent } from './VoiceAgent.js'
 
+/** Speech-to-speech session (one model listens and answers in audio). */
+export { RealtimeVoiceAgent } from './RealtimeVoiceAgent.js'
+export type {
+  AgentConversationItem,
+  ConversationItem,
+  ConversationTextSource,
+  RealtimeAttachOptions,
+  RealtimeEvent,
+  RealtimeEventListener,
+  RealtimeEventType,
+  RealtimeProvider,
+  RealtimeStartOptions,
+  RealtimeTool,
+  RealtimeToolContext,
+  RealtimeVoiceAgentConfig,
+  ToolCallConversationItem,
+  UserConversationItem,
+} from './realtime-types.js'
+
 /** Load the shared spoken-language-ID model once per process (host boot). */
 export { preloadLanguageId } from './preload.js'
 export { ttsEngineText } from './tts-engine-text.js'

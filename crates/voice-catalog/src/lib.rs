@@ -59,6 +59,17 @@ struct VendorEntryRaw {
     stt_docs: Option<String>,
     tts_docs: Option<String>,
     models_docs: Option<String>,
+    #[serde(default)]
+    s2s: bool,
+    #[serde(default)]
+    s2s_models: Vec<String>,
+    default_s2s_model: Option<String>,
+    #[serde(default)]
+    s2s_voices_by_model: HashMap<String, Vec<String>>,
+    s2s_voice_ids: Option<String>,
+    default_s2s_voice: Option<String>,
+    default_s2s_delegate_model: Option<String>,
+    s2s_docs: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -91,6 +102,12 @@ pub struct VendorEntry {
     pub stt_docs: Option<&'static str>,
     pub tts_docs: Option<&'static str>,
     pub models_docs: Option<&'static str>,
+    /// True when the vendor offers a speech-to-speech (realtime voice) model.
+    pub s2s: bool,
+    pub default_s2s_model: Option<&'static str>,
+    pub default_s2s_voice: Option<&'static str>,
+    pub default_s2s_delegate_model: Option<&'static str>,
+    pub s2s_docs: Option<&'static str>,
     pub default_stt_transport: Option<&'static str>,
     pub default_tts_transport: Option<&'static str>,
     stt_transports: &'static [&'static str],
@@ -101,9 +118,26 @@ pub struct VendorEntry {
     tts_voices_by_model: HashMap<&'static str, &'static [&'static str]>,
     tts_voice_ids: Option<&'static str>,
     tts_preset_voices: &'static [TtsPresetVoice],
+    s2s_models: &'static [&'static str],
+    s2s_voices_by_model: HashMap<&'static str, &'static [&'static str]>,
+    s2s_voice_ids: Option<&'static str>,
 }
 
 impl VendorEntry {
+    pub fn s2s_models(&self) -> &'static [&'static str] {
+        self.s2s_models
+    }
+
+    /// Voices documented for one S2S model, when the catalog has a per-model list.
+    pub fn s2s_voices_by_model(&self, model: &str) -> Option<&'static [&'static str]> {
+        self.s2s_voices_by_model.get(model).copied()
+    }
+
+    /// How S2S voice ids are described by the vendor (`listed`, `open`).
+    pub fn s2s_voice_ids(&self) -> Option<&'static str> {
+        self.s2s_voice_ids
+    }
+
     pub fn stt_models(&self) -> &'static [&'static str] {
         self.stt_models
     }
@@ -188,6 +222,18 @@ fn catalog() -> &'static Catalog {
                 stt_docs: raw.stt_docs.map(leak_str),
                 tts_docs: raw.tts_docs.map(leak_str),
                 models_docs: raw.models_docs.map(leak_str),
+                s2s: raw.s2s,
+                default_s2s_model: raw.default_s2s_model.map(leak_str),
+                default_s2s_voice: raw.default_s2s_voice.map(leak_str),
+                default_s2s_delegate_model: raw.default_s2s_delegate_model.map(leak_str),
+                s2s_docs: raw.s2s_docs.map(leak_str),
+                s2s_models: leak_str_slice(&raw.s2s_models),
+                s2s_voices_by_model: raw
+                    .s2s_voices_by_model
+                    .iter()
+                    .map(|(model, voices)| (leak_str(model.clone()), leak_str_slice(voices)))
+                    .collect(),
+                s2s_voice_ids: raw.s2s_voice_ids.map(leak_str),
                 default_stt_transport: raw.default_stt_transport.map(leak_str),
                 default_tts_transport: raw.default_tts_transport.map(leak_str),
                 stt_transports: leak_str_slice(&raw.stt_transports),
@@ -314,6 +360,43 @@ pub fn default_tts_transport(vendor_id: &str) -> Option<&'static str> {
     vendor(vendor_id).and_then(|v| v.default_tts_transport)
 }
 
+/// S2S models for `vendor_id` (empty when the vendor has none, or is unknown).
+pub fn s2s_models(vendor_id: &str) -> &'static [&'static str] {
+    vendor(vendor_id).map(|v| v.s2s_models()).unwrap_or(&[])
+}
+
+pub fn default_s2s_model(vendor_id: &str) -> Option<&'static str> {
+    vendor(vendor_id).and_then(|v| v.default_s2s_model)
+}
+
+pub fn default_s2s_voice(vendor_id: &str) -> Option<&'static str> {
+    vendor(vendor_id).and_then(|v| v.default_s2s_voice)
+}
+
+pub fn default_s2s_delegate_model(vendor_id: &str) -> Option<&'static str> {
+    vendor(vendor_id).and_then(|v| v.default_s2s_delegate_model)
+}
+
+/// How S2S voice ids are defined (`listed` / `open`); `None` when the vendor has no S2S model.
+pub fn s2s_voice_ids(vendor_id: &str) -> Option<&'static str> {
+    vendor(vendor_id).and_then(|v| v.s2s_voice_ids())
+}
+
+/// Voices documented for one S2S model (`None` when the catalog has no list for it).
+pub fn s2s_voices_for_model(vendor_id: &str, model: &str) -> Option<&'static [&'static str]> {
+    vendor(vendor_id).and_then(|v| v.s2s_voices_by_model(model))
+}
+
+/// Catalog ids of every vendor that offers an S2S model, in catalog order.
+pub fn s2s_vendor_ids() -> Vec<&'static str> {
+    catalog()
+        .vendors
+        .iter()
+        .filter(|v| v.s2s)
+        .map(|v| v.id)
+        .collect()
+}
+
 pub fn stt_docs_url(vendor_id: &str) -> Option<&'static str> {
     vendor(vendor_id).and_then(|v| v.stt_docs)
 }
@@ -330,6 +413,91 @@ mod tests {
     fn vendors_json_parses() {
         let _ = catalog();
         assert!(vendor("openai").is_some());
+    }
+
+    #[test]
+    fn s2s_vendor_ids_lists_the_five_vendors() {
+        assert_eq!(
+            s2s_vendor_ids(),
+            vec!["openai", "fishaudio", "soniox", "gemini", "meta"]
+        );
+    }
+
+    #[test]
+    fn openai_s2s_entry() {
+        assert_eq!(
+            s2s_models("openai"),
+            &[
+                "gpt-live-1.2",
+                "gpt-live-1.1",
+                "gpt-realtime-2.1",
+                "gpt-realtime-2.1-mini"
+            ]
+        );
+        assert_eq!(default_s2s_model("openai"), Some("gpt-live-1.2"));
+        assert_eq!(default_s2s_voice("openai"), Some("marin"));
+        assert_eq!(default_s2s_delegate_model("openai"), Some("gpt-6.3-astra"));
+        assert_eq!(s2s_voice_ids("openai"), Some("listed"));
+        assert_eq!(
+            s2s_voices_for_model("openai", "gpt-live-1.2")
+                .unwrap()
+                .len(),
+            48
+        );
+        assert_eq!(
+            s2s_voices_for_model("openai", "gpt-live-1.1")
+                .unwrap()
+                .len(),
+            48
+        );
+        let rt = s2s_voices_for_model("openai", "gpt-realtime-2.1").unwrap();
+        assert_eq!(rt.len(), 10);
+        assert!(rt.contains(&"cedar"));
+        assert_eq!(
+            s2s_voices_for_model("openai", "gpt-realtime-2.1-mini"),
+            Some(rt)
+        );
+        assert!(s2s_voices_for_model("openai", "unknown").is_none());
+    }
+
+    #[test]
+    fn other_s2s_entries() {
+        assert_eq!(s2s_models("fishaudio"), &["realtime-1-mini"]);
+        assert_eq!(s2s_voice_ids("fishaudio"), Some("open"));
+        assert_eq!(
+            default_s2s_voice("fishaudio"),
+            Some("2321552f1b0d4120b89e59a108bfa9d7")
+        );
+        assert_eq!(
+            s2s_models("gemini"),
+            &["gemini-live-1", "gemini-live-duplex-1"]
+        );
+        assert_eq!(default_s2s_model("gemini"), Some("gemini-live-1"));
+        assert_eq!(default_s2s_voice("gemini"), None);
+        assert_eq!(s2s_models("meta"), &["muse-realtime-voice-1.0"]);
+        assert_eq!(default_s2s_voice("meta"), Some("jade"));
+        assert_eq!(default_s2s_delegate_model("meta"), Some("muse-ember-1.1"));
+        assert_eq!(s2s_models("soniox"), &["omnio-v1"]);
+        assert_eq!(default_s2s_voice("soniox"), None);
+        assert_eq!(s2s_voice_ids("soniox"), Some("open"));
+    }
+
+    #[test]
+    fn s2s_only_vendors_have_no_stt_or_tts() {
+        for id in ["gemini", "meta"] {
+            let v = vendor(id).unwrap();
+            assert!(!v.stt && !v.tts, "{id}");
+            assert!(v.stt_models().is_empty() && v.tts_models().is_empty());
+        }
+    }
+
+    #[test]
+    fn vendor_without_s2s_returns_empty() {
+        assert!(s2s_models("deepgram").is_empty());
+        assert!(s2s_models("no-such-vendor").is_empty());
+        assert_eq!(default_s2s_model("deepgram"), None);
+        assert_eq!(s2s_voice_ids("deepgram"), None);
+        assert!(!s2s_vendor_ids().contains(&"deepgram"));
     }
 
     #[test]

@@ -18,6 +18,11 @@ crates/vendor-fishaudio/* rust,node
 crates/vendor-mistral/* rust,node
 crates/vendor-inworld/* rust,node
 crates/vendor-soniox/* rust,node
+crates/vendor-s2s-openai/* rust,node
+crates/vendor-s2s-fishaudio/* rust,node
+crates/vendor-s2s-gemini/* rust,node
+crates/vendor-s2s-meta/* rust,node
+crates/vendor-s2s-soniox/* rust,node
 crates/vendor-speechify/* rust,node
 crates/vendor-gradium/* rust,node
 crates/vendor-google/* rust,node
@@ -59,6 +64,7 @@ examples/browser-cosine-chat/* node
 examples/conference-room-manual-signaling/* node
 examples/conference-room/* node
 examples/peer-connection/* node
+examples/realtime-voice-agent/* node
 examples/voice-agent-browser/* node
 examples/voice-agent-echo-pod/* node
 examples/voice-agent-local-sherpa-multi-client/* node

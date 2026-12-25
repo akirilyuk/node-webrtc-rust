@@ -895,3 +895,155 @@ async fn q_stop_emits_no_push_error() {
     );
     assert_eq!(events.iter().filter(|e| e.kind == K::Closed).count(), 1);
 }
+
+/// 20 ms of 48 kHz stereo s16le at a constant `level`.
+fn stereo_20ms_level(level: i16) -> Bytes {
+    let mut v = Vec::with_capacity(3840);
+    for _ in 0..1920 {
+        v.extend_from_slice(&level.to_le_bytes());
+    }
+    Bytes::from(v)
+}
+
+fn opening_agent(mock: &MockS2s) -> Arc<RealtimeVoiceAgent> {
+    mock.set_open_delay(Duration::from_millis(500));
+    let mut reg = VendorRegistry::new();
+    reg.register_s2s(
+        S2sVendor::Openai,
+        Arc::new(MockS2sFactory::new(mock.clone())),
+    );
+    let cfg = RealtimeVoiceAgentConfig::new(S2sSessionConfig::new(S2sVendor::Openai));
+    let agent = Arc::new(RealtimeVoiceAgent::new(cfg, Arc::new(reg)));
+    agent.attach(Arc::new(|_, _| Ok(())));
+    agent
+}
+
+/// Mean sample value of each push, in push order.
+fn push_means(pushes: &[Bytes]) -> Vec<f64> {
+    pushes
+        .iter()
+        .map(|p| {
+            let s: Vec<i16> = p
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| i16::from_le_bytes(*c))
+                .collect();
+            s.iter().map(|&x| f64::from(x)).sum::<f64>() / s.len().max(1) as f64
+        })
+        .collect()
+}
+
+#[tokio::test(start_paused = true)]
+async fn x_inbound_during_open_reaches_provider_first_and_in_order() {
+    let mock = MockS2s::new(24_000);
+    let agent = opening_agent(&mock);
+    let starter = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.start().await })
+    };
+    // Two frames before `start` has even been polled, eight while `open` is in flight.
+    for i in 0..2_i16 {
+        agent
+            .process_inbound_pcm(stereo_20ms_level(1000 + i * 1000), 20)
+            .await
+            .expect("frame before start is held");
+    }
+    sleep(Duration::from_millis(10)).await;
+    for i in 2..10_i16 {
+        agent
+            .process_inbound_pcm(stereo_20ms_level(1000 + i * 1000), 20)
+            .await
+            .expect("frame during open is held");
+        sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        mock.pushes().is_empty(),
+        "nothing reaches the vendor before open"
+    );
+    starter.await.unwrap().unwrap();
+    for i in 10..15_i16 {
+        agent
+            .process_inbound_pcm(stereo_20ms_level(1000 + i * 1000), 20)
+            .await
+            .unwrap();
+    }
+    sleep(Duration::from_millis(200)).await;
+    let pushes = mock.pushes();
+    let samples: usize = pushes.iter().map(|p| p.len() / 2).sum();
+    assert!(
+        (15 * 480 - 48..=15 * 480).contains(&samples),
+        "all 15 frames reach the vendor: {samples} samples"
+    );
+    let means = push_means(&pushes);
+    assert!(
+        means[0] > 500.0,
+        "first push is the first held frame: {means:?}"
+    );
+    for w in means.windows(2) {
+        assert!(w[1] > w[0], "pushes keep arrival order: {means:?}");
+    }
+    agent.stop().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn x_inbound_held_during_open_is_discarded_on_stop() {
+    let mock = MockS2s::new(24_000);
+    let agent = opening_agent(&mock);
+    let starter = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.start().await })
+    };
+    sleep(Duration::from_millis(10)).await;
+    for _ in 0..5 {
+        agent
+            .process_inbound_pcm(stereo_20ms_level(1000), 20)
+            .await
+            .unwrap();
+    }
+    agent.stop().await.unwrap();
+    assert!(agent
+        .process_inbound_pcm(stereo_20ms_level(1000), 20)
+        .await
+        .is_err());
+    starter.await.unwrap().expect_err("start must fail");
+    sleep(Duration::from_millis(100)).await;
+    assert!(
+        mock.pushes().is_empty(),
+        "held audio is never sent after stop"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn x_inbound_held_during_open_is_capped_at_5s_oldest_dropped() {
+    let mock = MockS2s::new(24_000);
+    let agent = opening_agent(&mock);
+    mock.set_open_delay(Duration::from_millis(7_000));
+    let starter = {
+        let agent = agent.clone();
+        tokio::spawn(async move { agent.start().await })
+    };
+    sleep(Duration::from_millis(10)).await;
+    // 6 s of audio: the first 50 frames (level 1000) are dropped, 250 frames (level 2000) stay.
+    for i in 0..300 {
+        let level = if i < 50 { 1000 } else { 2000 };
+        agent
+            .process_inbound_pcm(stereo_20ms_level(level), 20)
+            .await
+            .unwrap();
+    }
+    starter.await.unwrap().unwrap();
+    sleep(Duration::from_secs(1)).await;
+    let pushes = mock.pushes();
+    let samples: usize = pushes.iter().map(|p| p.len() / 2).sum();
+    assert!(
+        (250 * 480 - 48..=250 * 480).contains(&samples),
+        "5 s reach the vendor: {samples} samples"
+    );
+    let means = push_means(&pushes);
+    assert!(
+        means.iter().skip(1).all(|m| (m - 2000.0).abs() < 50.0),
+        "only the newest 5 s are kept"
+    );
+    agent.stop().await.unwrap();
+}

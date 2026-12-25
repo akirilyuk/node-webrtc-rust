@@ -385,6 +385,65 @@ describe('RealtimeVoiceAgent inboundMode js', () => {
     await agent.stop()
   })
 
+  test('js mode pushes frames while the provider session is still opening', async () => {
+    const agent = makeAgent()
+    const { push } = liveNative(agent)
+    let opened!: () => void
+    vi.spyOn(agent.getNativeAgent(), 'start').mockImplementation(
+      () => new Promise<void>((resolve) => (opened = resolve)),
+    )
+    const readSample = vi.fn(async () => {
+      await flush()
+      return Buffer.alloc(3840)
+    })
+    const starting = agent.start({
+      inboundTrack: { readSample } as unknown as RemoteAudioTrack,
+      inboundMode: 'js',
+    })
+    await vi.waitFor(() => expect(push.mock.calls.length).toBeGreaterThan(2), { timeout: 2000 })
+    opened()
+    await starting
+    await agent.stop()
+  })
+
+  test('native mode starts the inbound loop before the provider session is open', async () => {
+    const agent = makeAgent()
+    const { startNative } = liveNative(agent)
+    let opened!: () => void
+    vi.spyOn(agent.getNativeAgent(), 'start').mockImplementation(
+      () => new Promise<void>((resolve) => (opened = resolve)),
+    )
+    const starting = agent.start({ inboundTrack: inbound })
+    await flush()
+    expect(startNative).toHaveBeenCalledTimes(1)
+    opened()
+    await starting
+    await agent.stop()
+  })
+
+  test('a failed start stops the inbound loop and the native agent', async () => {
+    const agent = makeAgent()
+    const { push } = liveNative(agent)
+    const native = agent.getNativeAgent()
+    vi.spyOn(native, 'start').mockRejectedValue(new Error('missing api key'))
+    const readSample = vi.fn(async () => {
+      await flush()
+      return Buffer.alloc(3840)
+    })
+    await expect(
+      agent.start({
+        inboundTrack: { readSample } as unknown as RemoteAudioTrack,
+        inboundMode: 'js',
+      }),
+    ).rejects.toThrow('missing api key')
+    expect(native.stop).toHaveBeenCalledTimes(1)
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    const reads = readSample.mock.calls.length
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(readSample.mock.calls.length).toBeLessThanOrEqual(reads + 1)
+    expect(push.mock.calls.length).toBeLessThanOrEqual(reads)
+  })
+
   test('the default mode still starts the native inbound loop', async () => {
     const agent = makeAgent()
     const { push, startNative } = liveNative(agent)

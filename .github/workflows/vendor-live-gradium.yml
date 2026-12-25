@@ -59,6 +59,8 @@ jobs:
 
       - uses: actions/checkout@v4
 
+      - uses: ./.github/actions/ram-target-dir
+
       - name: Require Gradium key
         env:
           GRADIUM_API_KEY: ${{ secrets.GRADIUM_API_KEY }}

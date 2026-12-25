@@ -19,6 +19,7 @@ import type {
 /**
  * WebSocket signaling client for a single room.
  *
+ * Emits `disconnected` with the WebSocket close `(code: number, reason: string)`; listeners may ignore both.
  * Emits `peer-joined`, `offer`, `answer`, and `ice-candidate` events for use
  * with {@link autoNegotiate} or custom negotiation logic.
  */
@@ -110,9 +111,9 @@ export class SignalingClient extends EventEmitter {
       }
     })
     ws.on('message', (raw) => this.handleMessage(raw.toString()))
-    ws.on('close', () => {
+    ws.on('close', (code: number, reason: Buffer) => {
       debugEvent('signaling::SignalingClient', 'disconnected')
-      this.emit('disconnected')
+      this.emit('disconnected', code, reason.toString())
     })
   }
 

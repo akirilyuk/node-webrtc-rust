@@ -38,7 +38,7 @@ snapshot_versions() {
   # `npm version` in packages/bindings runs `napi version`, which stages the
   # bumped files with `git add`. Give this run a private copy of the index so
   # the caller's index (and its staged edits) is never changed. The copy lives
-  # in $dir/git-index; restore_versions skips it.
+  # in $dir/git-index; restore_versions skips it and its lock file.
   if index="$(git -C "$ROOT" rev-parse --path-format=absolute --git-path index 2>/dev/null)" && [[ -f "$index" ]]; then
     cp -p "$index" "$dir/git-index"
     export GIT_INDEX_FILE="$dir/git-index"
@@ -64,7 +64,7 @@ restore_versions() {
       echo "ERROR: could not restore $f; saved copies are in $VERSION_BACKUP" >&2
       exit 1
     fi
-  done < <(cd "$VERSION_BACKUP" && find . -type f ! -path ./git-index | sed 's|^\./||')
+  done < <(cd "$VERSION_BACKUP" && find . -type f ! -path './git-index*' | sed 's|^\./||')
   rm -rf "$VERSION_BACKUP"
   exit "$status"
 }

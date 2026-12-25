@@ -37,6 +37,8 @@ case "${1:-}" in
     " "$2"
     # like the real npm: the package's "version" script (napi version) stages the bumped files
     git add package.json npm/darwin-arm64/package.json
+    # a `git add` that was killed leaves its lock file next to the index
+    if [[ -n "${FAKE_INDEX_LOCK:-}" ]]; then : >"$GIT_INDEX_FILE.lock"; fi
     ;;
   *) exit 1 ;;
 esac
@@ -170,5 +172,12 @@ FAKE_CP_FAIL_ONCE="$TMP/r5/once" run_script "$R5" || rc=$?
 [[ "$(sha "$R5/package-lock.json")" == "$before_lock" ]] || fail "failed snapshot: package-lock.json changed"
 [[ -z "$(git -C "$R5" status --porcelain)" ]] || fail "failed snapshot left changes: $(git -C "$R5" status --porcelain)"
 echo "ok: a failed snapshot changes nothing"
+
+# 6. a leftover index lock is not copied into the repo
+R6="$TMP/r6/repo"; mkdir -p "$TMP/r6"; make_repo "$R6"
+: >"$TMP/r6/build.log"
+FAKE_INDEX_LOCK=1 run_script "$R6" || { cat "$TMP/r6/run.out" >&2; fail "run with an index lock exited non-zero"; }
+[[ -z "$(git -C "$R6" status --porcelain)" ]] || fail "index lock run left changes: $(git -C "$R6" status --porcelain)"
+echo "ok: a leftover index lock is not copied into the repo"
 
 echo "verify-release-publish-ts.test.sh: OK"

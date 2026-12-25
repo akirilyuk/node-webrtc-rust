@@ -1044,8 +1044,9 @@ export declare class JsRealtimeVoiceAgent {
   /**
    * Pushes one inbound frame (48 kHz stereo s16le) into the agent. For the JS inbound loop
    * only (a wrapped `readSample`, `NWR_NATIVE_INBOUND=0` or a JS-only mixer); the native
-   * loop of `startNativeInbound` feeds the agent itself. Rejects when the agent is not
-   * running.
+   * loop of `startNativeInbound` feeds the agent itself. Frames pushed before the provider
+   * session is open (before or during `start`) are held, up to 5 s with the oldest dropped,
+   * and sent first once it opens. Rejects after `stop` or once the session is closed.
    */
   pushInboundPcm(data: Buffer, durationMs: number): Promise<void>
   isRunning(): boolean

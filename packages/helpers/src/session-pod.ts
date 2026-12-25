@@ -7,6 +7,8 @@
  * - Idle session teardown when the last client disconnects
  */
 
+import { randomBytes } from 'node:crypto'
+
 import type { SignalingServer } from '@node-webrtc-rust/signaling'
 import { SignalingClient } from '@node-webrtc-rust/signaling'
 import { AudioMixGraph } from '@node-webrtc-rust/sdk/mix'
@@ -221,6 +223,8 @@ export class SessionPod {
   private readonly preparedSessionJoinGraceMs: number
   private readonly log: (message: string) => void
   private readonly sessionBudget: VoiceSessionBudget
+  /** One signaling peer key per pod, so a re-prepared slot can rejoin a room under `protectPeerIds`. Never logged. */
+  private readonly signalingPeerKey = randomBytes(32).toString('hex')
   /** Lazily created when {@link SessionPodOptions.clientMixGraph} is omitted. */
   private podClientMixGraph?: ClientMixGraph
 
@@ -417,6 +421,7 @@ export class SessionPod {
       url: this.options.signalingUrl,
       room: sessionId,
       peerId: serverPeerId,
+      peerKey: this.signalingPeerKey,
       ...(this.options.signalingHeaders ? { headers: this.options.signalingHeaders } : {}),
     })
     // Resolve before any await another session could interleave with; keep the result local.

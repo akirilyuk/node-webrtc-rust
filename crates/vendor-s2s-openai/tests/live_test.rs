@@ -302,6 +302,15 @@ async fn s2s_openai_live_tool_live() {
             _ => {}
         }
     }
+    // AgentSpeakingEnd follows the vendor stream, but the writer plays agent audio in real time
+    // (received runs seconds ahead of written). Give the writer a bounded window to play the
+    // post-result audio before the agent is stopped, or the check below races playback.
+    if let Some(at_result) = audio_at_result {
+        let drain_deadline = Instant::now() + Duration::from_secs(10);
+        while capture.voiced_ms() <= at_result && Instant::now() < drain_deadline {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
     feeder.abort();
     diag.print(&format!("{ID} tool"), &capture);
     agent.stop().await.expect("stop");

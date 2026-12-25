@@ -453,6 +453,12 @@ jobs:
           NATIVE_TOOL_MODE: declared
         run: |
           set -euo pipefail
+          # `cargo metadata` (native build contract) fills an empty registry: ~480 MB in 27,000 files.
+          # Keep it on /__w/_ram, the RAM disk of nwr-small job pods, not on the shared node disk, and
+          # free the memory before the TypeScript build. Without the RAM mount this is a plain directory.
+          export CARGO_HOME=/__w/_ram/cargo-home
+          mkdir -p "$CARGO_HOME"
+          trap 'rm -rf "$CARGO_HOME"' EXIT
           missing=0
           while IFS= read -r target; do
             dir="ci-artifacts/bindings-${target}"

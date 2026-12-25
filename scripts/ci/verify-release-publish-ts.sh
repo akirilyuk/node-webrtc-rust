@@ -29,12 +29,14 @@ bumped_files() {
 }
 
 snapshot_versions() {
-  local f
-  VERSION_BACKUP="$(mktemp -d)"
+  local f dir
+  dir="$(mktemp -d)"
   while IFS= read -r f; do
-    mkdir -p "$VERSION_BACKUP/$(dirname "$f")"
-    cp -p "$ROOT/$f" "$VERSION_BACKUP/$f"
+    mkdir -p "$dir/$(dirname "$f")"
+    cp -p "$ROOT/$f" "$dir/$f"
   done < <(bumped_files)
+  # Set last: a partial snapshot must never be restored over good files.
+  VERSION_BACKUP="$dir"
 }
 
 # Put the saved copies back byte for byte (uncommitted edits survive). No git:
@@ -43,6 +45,10 @@ restore_versions() {
   local status=$?
   if [[ -z "$VERSION_BACKUP" ]]; then
     exit "$status"
+  fi
+  if [[ ! -d "$VERSION_BACKUP" ]]; then
+    echo "ERROR: saved copies are missing: $VERSION_BACKUP" >&2
+    exit 1
   fi
   local f
   while IFS= read -r f; do

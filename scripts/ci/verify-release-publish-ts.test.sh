@@ -37,6 +37,17 @@ esac
 NPM
 chmod +x "$BIN/npm"
 
+cat >"$BIN/cp" <<'CP'
+#!/usr/bin/env bash
+if [[ -n "${FAKE_CP_FAIL_ONCE:-}" && ! -e "$FAKE_CP_FAIL_ONCE" ]]; then
+  : >"$FAKE_CP_FAIL_ONCE"
+  head -c 5 "$2" >"$3"
+  exit 1
+fi
+exec /bin/cp "$@"
+CP
+chmod +x "$BIN/cp"
+
 # make_repo <dir>: small git repo with the files the script touches.
 make_repo() {
   local d="$1" f
@@ -133,5 +144,17 @@ run_script "$R4" || { cat "$TMP/r4/run.out" >&2; fail "leak fixture run exited n
 [[ "$(git -C "$R4" status --porcelain)" == " M package-lock.json" ]] \
   || fail "leak fixture: expected ' M package-lock.json', got: $(git -C "$R4" status --porcelain)"
 echo "ok: the check sees the leak"
+
+# 5. a failed snapshot changes nothing
+R5="$TMP/r5/repo"; mkdir -p "$TMP/r5"; make_repo "$R5"
+: >"$TMP/r5/build.log"
+before_lock="$(sha "$R5/package-lock.json")"
+rc=0
+FAKE_CP_FAIL_ONCE="$TMP/r5/once" run_script "$R5" || rc=$?
+[[ -e "$TMP/r5/once" ]] || fail "failed snapshot: the cp fault never fired"
+[[ "$rc" == "1" ]] || fail "failed snapshot should exit 1, got $rc"
+[[ "$(sha "$R5/package-lock.json")" == "$before_lock" ]] || fail "failed snapshot: package-lock.json changed"
+[[ -z "$(git -C "$R5" status --porcelain)" ]] || fail "failed snapshot left changes: $(git -C "$R5" status --porcelain)"
+echo "ok: a failed snapshot changes nothing"
 
 echo "verify-release-publish-ts.test.sh: OK"

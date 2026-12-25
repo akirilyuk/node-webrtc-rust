@@ -20,7 +20,8 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.length > 0
 }
 
-const PEER_KEY_PATTERN = /^[A-Za-z0-9_-]{16,256}$/
+/** Allowed form of a `peerKey` (internal; shared by the validator and the client). */
+export const PEER_KEY_PATTERN = /^[A-Za-z0-9_-]{16,256}$/
 
 /** Required fields per message type: `s` non-empty string, `r` string (empty allowed), `o` object. */
 const FIELDS: Record<string, Array<[string, 's' | 'r' | 'o']>> = {

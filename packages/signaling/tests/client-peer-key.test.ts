@@ -44,14 +44,30 @@ describe('SignalingClient peer key', () => {
 
   test('the same instance rejoins after disconnect and connect', async () => {
     const url = await start()
+    const other = new SignalingClient({ url, room: 'r', peerId: 'client-b' })
+    other.on('error', () => undefined)
+    clients.push(other)
+    await other.connect()
     const c = make(url)
     await c.connect()
     await tick()
     c.disconnect()
     await tick()
+    let dropped = false
+    c.once('disconnected', () => {
+      dropped = true
+    })
     await c.connect()
     await tick()
-    expect(joins).toHaveLength(2)
+    expect(dropped).toBe(false)
+    expect(joins.filter((j) => j.peerId === 'client-a')).toHaveLength(2)
+  })
+
+  test('a peerKey outside the allowed form throws', () => {
+    const base = { url: 'ws://127.0.0.1:1', room: 'r' }
+    expect(() => new SignalingClient({ ...base, peerKey: 'short' })).toThrow(TypeError)
+    expect(() => new SignalingClient({ ...base, peerKey: 'x'.repeat(15) + '!' })).toThrow(TypeError)
+    expect(() => new SignalingClient({ ...base, peerKey: 'ab12'.repeat(16) })).not.toThrow()
   })
 
   test('a shared peerKey option lets a second instance replace the first', async () => {

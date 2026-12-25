@@ -5,7 +5,7 @@ import WebSocket from 'ws'
 
 import { createConnectionError, dispatchConnectionError } from '@node-webrtc-rust/sdk'
 import { debugEvent, debugFn } from './debug'
-import { parseSignalingMessage } from './parse-message'
+import { PEER_KEY_PATTERN, parseSignalingMessage } from './parse-message'
 import { assertSdpHasIceCredentials } from './sdp-ice-guard'
 import type {
   AnswerEvent,
@@ -50,6 +50,9 @@ export class SignalingClient extends EventEmitter {
     this.url = options.url
     this.participantKind = options.participantKind
     this.resume = options.resume === true
+    if (options.peerKey !== undefined && !PEER_KEY_PATTERN.test(options.peerKey)) {
+      throw new TypeError('peerKey must be 16-256 characters from A-Z, a-z, 0-9, "_" and "-"')
+    }
     this.peerKey = options.peerKey ?? randomBytes(32).toString('hex')
     this.headers =
       options.headers && Object.keys(options.headers).length > 0

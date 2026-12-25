@@ -75,7 +75,8 @@ export interface SignalingClientOptions {
   resume?: boolean
   /**
    * Key sent on every `join`. Default: a random value made once per client instance. Pass your own
-   * to rejoin the same peer id from a new instance.
+   * to rejoin the same peer id from a new instance. Must be 16-256 characters from `A-Z`, `a-z`,
+   * `0-9`, `_` and `-`; the constructor throws a `TypeError` otherwise.
    */
   peerKey?: string
   /**

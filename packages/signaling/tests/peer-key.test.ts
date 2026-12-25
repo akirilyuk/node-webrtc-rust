@@ -100,6 +100,30 @@ describe('SignalingServer protectPeerIds', () => {
     expect(a.isClosed()).toBe(false)
   })
 
+  test('a key with a bad character counts as absent', async () => {
+    const url = await start()
+    const a = await conn(url)
+    join(a, 'client-a', K1)
+    await tick()
+    const b = await conn(url)
+    join(b, 'client-a', 'a'.repeat(20) + '!')
+    expect(await b.closed).toBe(1008)
+    expect(a.isClosed()).toBe(false)
+  })
+
+  test('a non-string key counts as absent', async () => {
+    const url = await start()
+    const a = await conn(url)
+    join(a, 'client-a', K1)
+    await tick()
+    const b = await conn(url)
+    b.ws.send(
+      JSON.stringify({ type: 'join', room: 'r', peerId: 'client-a', peerKey: 1234567890123456 }),
+    )
+    expect(await b.closed).toBe(1008)
+    expect(a.isClosed()).toBe(false)
+  })
+
   test('the same key replaces the stale socket', async () => {
     const url = await start()
     const a1 = await conn(url)

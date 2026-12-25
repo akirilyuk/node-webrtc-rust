@@ -66,12 +66,12 @@ check_cargo_home_in_ram() {
     echo "validate step not found in $1 (step name changed?)" >&2
     return 1
   fi
-  validate_line="$(grep -n 'native-artifact-manifest.sh validate' <<<"$body" | head -n1 | cut -d: -f1 || true)"
+  validate_line="$(grep -n -m1 'native-artifact-manifest.sh validate' <<<"$body" | cut -d: -f1 || true)"
   if [[ -z "$validate_line" ]]; then
     echo "validate call (native-artifact-manifest.sh validate) not found in $1" >&2
     return 1
   fi
-  export_line="$(grep -n 'export CARGO_HOME=/__w/_ram/' <<<"$body" | head -n1 | cut -d: -f1 || true)"
+  export_line="$(grep -n -m1 'export CARGO_HOME=/__w/_ram/' <<<"$body" | cut -d: -f1 || true)"
   if [[ -z "$export_line" || "$export_line" -ge "$validate_line" ]]; then
     echo "validate step must 'export CARGO_HOME=/__w/_ram/...' before the first native-artifact-manifest.sh validate" >&2
     return 1

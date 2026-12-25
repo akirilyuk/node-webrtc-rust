@@ -1,5 +1,5 @@
 //! Local mock Speechify dictation server. Guards the handshake (path, query, bearer), the lazy
-//! socket per utterance, partial/final handling, `input.close` finalize (answered and
+//! socket per utterance, final handling (the documented partial is not surfaced), `input.close` finalize (answered and
 //! unanswered), the English-only config error, an error frame, an unsolicited `done`, and that two
 //! utterances in a row survive a Ping between them and leave no socket open after `stop`.
 
@@ -234,10 +234,10 @@ async fn handshake_path_query_and_bearer() {
         .push_audio(Bytes::from_static(&[1u8; 640]))
         .await
         .unwrap();
-    assert_eq!(
-        next_transcript(provider.as_mut()).await,
-        SttTranscript::Partial("hel".into())
-    );
+    wait_until("the first audio frame", || {
+        mock.seen.lock().unwrap().binary == 1
+    })
+    .await;
     {
         let seen = mock.seen.lock().unwrap();
         assert_eq!(seen.authorization, vec![format!("Bearer {KEY}")]);
@@ -268,18 +268,28 @@ async fn no_connection_before_the_first_audio() {
 }
 
 #[tokio::test]
-async fn partial_then_final_on_input_close() {
+async fn documented_partial_is_not_surfaced_and_final_comes_on_input_close() {
+    // The mock sends the documented `dictation.partial` on the first audio frame. Speechify
+    // sends it only for a long dictation, so the adapter reports `emits_partials() == false`
+    // and must not forward it (the live contract checks partials == emits_partials()).
     let mock = start(|ws, seen, i| utterance_server(ws, seen, i, None)).await;
     let mut provider = stt(&mock.endpoint, None).unwrap();
     provider.start().await.unwrap();
-    assert!(provider.emits_partials());
+    assert!(!provider.emits_partials());
     provider
         .push_audio(Bytes::from_static(&[1u8; 640]))
         .await
         .unwrap();
+    wait_until("the first audio frame", || {
+        mock.seen.lock().unwrap().binary == 1
+    })
+    .await;
+    // The partial goes out right after the mock reads the frame; give it time to arrive.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
-        next_transcript(provider.as_mut()).await,
-        SttTranscript::Partial("hel".into())
+        provider.poll_transcript().await.unwrap(),
+        None,
+        "the dictation.partial preview must not be surfaced"
     );
     tokio::time::timeout(BOUND, provider.finalize_utterance())
         .await
@@ -309,10 +319,6 @@ async fn push_larger_than_256_kib_goes_out_as_two_binary_frames() {
         .push_audio(Bytes::from(vec![1u8; 256 * 1024 + 2]))
         .await
         .unwrap();
-    assert_eq!(
-        next_transcript(provider.as_mut()).await,
-        SttTranscript::Partial("hel".into())
-    );
     tokio::time::timeout(BOUND, provider.finalize_utterance())
         .await
         .expect("finalize hung")
@@ -357,10 +363,6 @@ async fn two_utterances_survive_a_ping_between_them() {
             .push_audio(Bytes::from_static(&[1u8; 640]))
             .await
             .unwrap();
-        assert_eq!(
-            next_transcript(provider.as_mut()).await,
-            SttTranscript::Partial("hel".into())
-        );
         tokio::time::timeout(BOUND, provider.finalize_utterance())
             .await
             .expect("finalize hung")

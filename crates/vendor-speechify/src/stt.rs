@@ -1,6 +1,8 @@
 //! Speechify Homer dictation STT over a WebSocket. Homer is one utterance per connection: the
 //! socket opens lazily on the first `push_audio` of an utterance, `input.close` ends it and the
 //! terminal `dictation.done` carries the final text. The next utterance opens a new socket.
+//! Finals only: the `dictation.partial` preview is parsed but not forwarded (see
+//! `emits_partials`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -168,12 +170,11 @@ fn handle_text(
     error: &Mutex<Option<String>>,
 ) -> bool {
     match parse_server_frame(text) {
-        ServerFrame::Partial(partial) => {
-            if !partial.is_empty() {
-                let _ = transcript_tx.send(SttTranscript::Partial(partial));
-            }
-            true
-        }
+        // Not surfaced: Speechify sends the `dictation.partial` preview only for a long
+        // dictation ("A short dictation may have no preview before it ends"), so a voice-agent
+        // turn cannot rely on it and `emits_partials()` is false. Forwarding the occasional
+        // preview would make that contract untrue.
+        ServerFrame::Partial(_) => true,
         // Terminal: `closed` after `input.close`, or `idle` / `session_limit` / `shutdown`
         // unsolicited. Either way the final is emitted and the socket dropped.
         ServerFrame::Done {
@@ -283,8 +284,10 @@ impl SttProvider for SpeechifyStt {
         self.started.then(|| "ws".to_string())
     }
 
+    /// Finals only: the documented `dictation.partial` preview is not guaranteed for a short
+    /// dictation (none arrived live for the 4.7 s fixture phrase), so it is not forwarded.
     fn emits_partials(&self) -> bool {
-        true
+        false
     }
 
     /// No persistent stream: true from `start` until `stop`.

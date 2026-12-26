@@ -352,11 +352,12 @@ export interface Attribution {
  *   marker).
  *   `opts.codecSmear: false` turns this off: the tee is before the encoder, so no codec smears a
  *   frame there and the allowance would only hide mixer losses.
- * Injected losses (the injector over c5f/batch4, each tenth and fifth heard frame removed next to
- * an unknown frame): at the tee (`codecSmear: false`) every loss is caught (next to a stand-in:
- * clean 70/70 and 36/36, stalled 881/881 and 399/399) with 0 unchanged recordings flagged. At the
- * sequence (smear on) next-to-stand-in losses are caught 365/382 and 346/350 (clean), 969/984
- * (stalled, loss5); the rest hides in the smear allowance (follow-up). Whatever is left is lost.
+ * Injected losses (c5f/batch5, runs of 5 and 10 heard frames removed next to an unknown frame): at
+ * the tee (`codecSmear: false`) every loss is caught (clean 60/60 and 40/40, stalled 841/841 and
+ * 353/353) with 0 unchanged recordings flagged. On the received sequence this log-only check
+ * catches 364/374 and 349/358 (clean): the rest hides in the smear allowance, which cannot tell a
+ * smeared frame from a lost one. It also flags 7/88 unchanged stalled recordings, see
+ * {@link compareReceived}, which closes both by comparing with the tee.
  */
 /**
  * Frames inserted after the mixer at a burst start (an ambiguous frame before marker 0, never
@@ -616,4 +617,82 @@ function matchPairs(missing: readonly number[], pairs: ReadonlyArray<[number, nu
   return matchSlots(
     missing.map((i) => pairs.flatMap(([a, b], k) => (a === i || b === i ? [k] : []))),
   )
+}
+
+/** One output slot whose received frame the mixer output does not explain. */
+export interface ReceivedFault {
+  /** Position in the tee sequence (negative or past its end: received outside the tee's window). */
+  slot: number
+  tee: DetectedIndex
+  /** `none`: the recording has no frame for this slot. */
+  received: DetectedIndex | 'none'
+}
+
+/**
+ * Compares the received sequence with the mixer output (the pump's tee) of the same burst, frame
+ * by frame. The path after the mixer (Opus, RTP, receiver) delivers one frame per frame written,
+ * so the received sequence is the tee shifted by one constant offset: measured on 396 of 396
+ * recorded bursts, clean and stalled (c5f/batch4 and batch5). A frame lost or replayed after the
+ * mixer shifts every later frame, so it cannot hide in an ambiguous frame next to it.
+ *
+ * The offset is the one most shared markers agree on. At that offset every slot must hold the
+ * tee's own value, except:
+ * - Opus smear: a slot may be received as `ambiguous` when the tee is discontinuous right before
+ *   or right after it (anything but `n, n+1` or silence, silence), or when the log names its
+ *   marker in a `pair` (a merge the tee decoded as one side: the cross-fade is in that frame).
+ *   The mixer need not have logged the discontinuity: a silent output frame between two markers
+ *   loses nothing and is not in the log, yet it smears the marker before it.
+ * - A merge the tee decoded as `ambiguous` may be received as a marker a `pair` names.
+ * The first sounding slot may be received as `ambiguous` only if the frame inserted at the
+ * talkspurt start ({@link ONSET_INSERTED_FRAMES}) comes before it; otherwise that frame would
+ * take the place of a lost first marker.
+ *
+ * What the mixer itself lost is in both sequences and not reported here: `attributeMissing` on the
+ * tee judges that.
+ */
+export function compareReceived(
+  tee: readonly DetectedIndex[],
+  received: readonly DetectedIndex[],
+  base: number,
+  log: readonly AccountingEntryLike[],
+): { offset: number | null; faults: ReceivedFault[] } {
+  const votes = new Map<number, number>()
+  received.forEach((d, pos) => {
+    const at = typeof d === 'number' ? tee.indexOf(d) : -1
+    if (at >= 0) votes.set(pos - at, (votes.get(pos - at) ?? 0) + 1)
+  })
+  let offset: number | null = null
+  for (const [o, n] of votes) if (offset === null || n > votes.get(offset)!) offset = o
+
+  const merged = new Set<number>()
+  for (const e of log) if (e.kind === 'pair') merged.add(e.a - base).add(e.b - base)
+  const teeAt = (slot: number): DetectedIndex => tee[slot] ?? 'silence'
+  const discontinuousBefore = (slot: number): boolean => {
+    const a = teeAt(slot - 1)
+    const b = teeAt(slot)
+    if (typeof a === 'number' && typeof b === 'number') return b !== a + 1
+    return !(a === 'silence' && b === 'silence')
+  }
+  const shift = offset ?? 0
+  const onset = tee.findIndex((d) => d !== 'silence')
+  const faults: ReceivedFault[] = []
+  const end = Math.max(tee.length, received.length - shift)
+  for (let slot = Math.min(0, -shift); slot < end; slot++) {
+    const sent = teeAt(slot)
+    const got: ReceivedFault['received'] | undefined = received[slot + shift]
+    if (slot === onset && got === 'ambiguous' && received[slot + shift - 1] !== 'ambiguous') {
+      faults.push({ slot, tee: sent, received: got })
+      continue
+    }
+    // The two recordings start and stop at slightly different times, in silence.
+    if (got === sent || (got === undefined && sent === 'silence')) continue
+    const smeared =
+      got === 'ambiguous' &&
+      (discontinuousBefore(slot) ||
+        discontinuousBefore(slot + 1) ||
+        (typeof sent === 'number' && merged.has(sent)))
+    const mergedSide = sent === 'ambiguous' && typeof got === 'number' && merged.has(got)
+    if (!smeared && !mergedSide) faults.push({ slot, tee: sent, received: got ?? 'none' })
+  }
+  return { offset, faults }
 }

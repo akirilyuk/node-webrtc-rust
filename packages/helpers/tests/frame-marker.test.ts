@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   analyseSequence,
   attributeMissing,
+  compareReceived,
   detectIndex,
   FrameMarkerGenerator,
   MARKER_FRAME_BYTES,
@@ -573,6 +574,153 @@ describe('frame-marker helper', () => {
         { indices: [18, 19], standIns: 0 },
       ])
       expect(attributeMissing(all([18, 19]), 20, 100, [range(118, 119)]).lost).toEqual([])
+    })
+  })
+
+  describe('compareReceived', () => {
+    /** `0-49` a run of markers, `_` silence, `?` ambiguous, `x12` a repeat count. */
+    const parse = (text: string): DetectedIndex[] =>
+      text.split(' ').flatMap((token): DetectedIndex[] => {
+        const run = /^(\d+)(?:-(\d+))?$/.exec(token)
+        if (run) return seq(Number(run[1]), Number(run[2] ?? run[1]) - Number(run[1]) + 1)
+        const kind = token.startsWith('_') ? 'silence' : 'ambiguous'
+        return Array.from({ length: Number(token.slice(2) || 1) }, () => kind)
+      })
+    const pairs = (reason: string, from: number, to: number) =>
+      Array.from({ length: (to - from + 1) / 2 }, (_, k) => ({
+        reason,
+        kind: 'pair',
+        a: 1 + from + 2 * k,
+        b: 2 + from + 2 * k,
+      }))
+    const conceal = (a: number) => ({
+      reason: 'concealed',
+      kind: 'concealed',
+      a: 1 + a,
+      b: 1 + a,
+    })
+    const without = (d: readonly DetectedIndex[], at: number, n: number) => [
+      ...d.slice(0, at),
+      ...d.slice(at + n),
+    ]
+    const lostByLog = (d: readonly DetectedIndex[], log: Parameters<typeof attributeMissing>[3]) =>
+      attributeMissing(d, 150, 1, log, { capStandIns: true }).lost
+
+    // Recorded: c5f/batch5/clean10, paced-stall-300ms, base 1.
+    const stall300 = {
+      tee: parse('_ 0-49 49 _x13 50-59 ?x12 84-149 149 _x17'),
+      received: parse('_x3 ? 0-49 ? _x12 ? 50-59 ?x12 84-149 ? _x16'),
+      log: [conceal(49), ...pairs('compressed', 60, 83), conceal(149)],
+    }
+    // Recorded: c5f/batch5/stall-4, same-speaker-pause-burst0, base 1.
+    const silentHole = {
+      tee: parse('_ 0-49 49-50 ? 51-81 _ 82-83 ?x2 88-89 ?x9 109-131 ?x7 146-149 149 _x16'),
+      received: parse(
+        '_x10 ? 0-49 ? 50 ? 51-80 ?x2 82-83 ?x2 88-89 ?x9 109-131 ?x7 146-149 ? _x15',
+      ),
+      log: [
+        conceal(49),
+        conceal(50),
+        ...pairs('compressed', 91, 108),
+        ...pairs('compressed', 132, 145),
+        conceal(149),
+        ...pairs('merged', 84, 87),
+        ...pairs('merged', 90, 91),
+      ],
+    }
+
+    it('accepts a recorded clean burst at its constant offset', () => {
+      expect(compareReceived(stall300.tee, stall300.received, 1, stall300.log)).toEqual({
+        offset: 3,
+        faults: [],
+      })
+    })
+
+    it('reports ten recorded frames lost next to an ambiguous frame, which the log-only check misses', () => {
+      const at = stall300.received.indexOf(50)
+      const lossy = without(stall300.received, at, 10)
+      // The ten lost markers borrow the twelve merged frames of the next gap.
+      expect(lostByLog(lossy, stall300.log)).toEqual([])
+      const { faults } = compareReceived(stall300.tee, lossy, 1, stall300.log)
+      expect(faults.length).toBeGreaterThan(0)
+    })
+
+    it('accepts a recorded smear next to an unlogged silent frame, which the log-only check flags', () => {
+      // Marker 81 is in the tee, followed by a silent output frame the log does not name.
+      expect(lostByLog(silentHole.received, silentHole.log)).toEqual([
+        { indices: [81], standIns: 0 },
+      ])
+      expect(
+        compareReceived(silentHole.tee, silentHole.received, 1, silentHole.log).faults,
+      ).toEqual([])
+    })
+
+    it('reports a loss of 1, 2, 5 or 10 frames at every position of a recorded burst', () => {
+      for (const { tee, received, log } of [stall300, silentHole]) {
+        const first = received.indexOf(0)
+        const last = received.lastIndexOf(149)
+        for (const n of [1, 2, 5, 10]) {
+          for (let at = first; at + n - 1 <= last; at++) {
+            if (!received.slice(at, at + n).some((d) => typeof d === 'number')) continue
+            const { faults } = compareReceived(tee, without(received, at, n), 1, log)
+            expect(faults.length, `${n} frames at ${at}`).toBeGreaterThan(0)
+          }
+        }
+      }
+    })
+
+    it('reports ten replayed frames', () => {
+      const { tee, received, log } = stall300
+      const at = received.indexOf(20)
+      const replayed = [...received.slice(0, at + 10), ...received.slice(at)]
+      expect(compareReceived(tee, replayed, 1, log).faults.length).toBeGreaterThan(0)
+    })
+
+    it('an ambiguous frame needs a discontinuity in the tee or a merge of its own marker', () => {
+      const tee = parse('_ 0-19 _')
+      const received = parse('_ ? 0-6 ? 8-19 _')
+      expect(compareReceived(tee, received, 1, [])).toEqual({
+        offset: 1,
+        faults: [{ slot: 8, tee: 7, received: 'ambiguous' }],
+      })
+      // As recorded in c5f/batch5/stall-3 (marker 6): the merge is inside the frame itself.
+      const own = [{ reason: 'merged', kind: 'pair', a: 8, b: 8 }]
+      expect(compareReceived(tee, received, 1, own).faults).toEqual([])
+      const neighbour = [{ reason: 'merged', kind: 'pair', a: 9, b: 9 }]
+      expect(compareReceived(tee, received, 1, neighbour).faults).toHaveLength(1)
+    })
+
+    it('a merge heard as ambiguous at the tee may be received as a side the log names', () => {
+      const tee = parse('_ 0-6 ? 9-19 _')
+      const received = parse('_ ? 0-7 9-19 _')
+      expect(compareReceived(tee, received, 1, pairs('merged', 7, 8)).faults).toEqual([])
+      expect(compareReceived(tee, received, 1, []).faults).toEqual([
+        { slot: 8, tee: 'ambiguous', received: 7 },
+      ])
+    })
+
+    it('silence never stands in for a marker, also next to a discontinuity', () => {
+      const tee = parse('_ 0-9 _ 10-19 _')
+      expect(compareReceived(tee, parse('_ ? 0-8 _ ? 10-19 _'), 1, []).faults).toEqual([
+        { slot: 10, tee: 9, received: 'silence' },
+      ])
+    })
+
+    it('burst start: one inserted ambiguous frame, no second one, and it hides no first marker', () => {
+      const tee = parse('_x3 0-9 _')
+      expect(compareReceived(tee, parse('_x3 ? 0-9 _'), 1, []).faults).toEqual([])
+      expect(compareReceived(tee, parse('_x2 ?x2 0-9 _'), 1, []).faults).toEqual([
+        { slot: 1, tee: 'silence', received: 'ambiguous' },
+      ])
+      expect(compareReceived(tee, parse('_x3 ? 1-9 _'), 1, []).faults).toEqual([
+        { slot: 3, tee: 0, received: 'ambiguous' },
+      ])
+    })
+
+    it('a received sequence with no marker of the tee is all faults', () => {
+      const r = compareReceived(parse('_ 0-4 _'), parse('_x7'), 1, [])
+      expect(r.offset).toBeNull()
+      expect(r.faults.map((f) => f.tee)).toEqual([0, 1, 2, 3, 4])
     })
   })
 

@@ -12,6 +12,14 @@
 //! keeps one speaking span) and dropped after that until the next voiced chunk; otherwise the
 //! playback queue never drains.
 //!
+//! Transcripts are deltas only: "Transcript deltas have no item ID or event that marks a completed
+//! conversational turn, so your application decides how to group them for display" (Live
+//! conversations guide). `emits_transcript_finals()` is therefore `false` and the agent derives one
+//! final per turn from its own grouping (rules: `realtime_conversation` in the speech crate). Each
+//! fragment carries the documented `start_ms` / `end_ms`, because the guide says to "use them
+//! instead of packet arrival times to organize the transcript". Known limit: when the caller and
+//! the agent talk at the same time, one turn can be split into two finals.
+//!
 //! Function tools: nwr always sends `delegation.type:"responses"`, because the default client
 //! delegation expects the client to answer delegation requests with commentary. The server then
 //! sends `response.event {delegation_id, event:{type:"response.output_item.done", item:{type:
@@ -31,7 +39,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use node_webrtc_rust_speech::error::SpeechResult;
 use node_webrtc_rust_speech::s2s::{
-    s2s_debug, S2sAudioFormat, S2sOutput, S2sProvider, S2sSessionConfig,
+    s2s_debug, S2sAudioFormat, S2sOutput, S2sProvider, S2sSessionConfig, S2sSpeaker,
 };
 use serde_json::{json, Map, Value};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -278,6 +286,16 @@ fn is_digital_silence(pcm: &[u8]) -> bool {
     pcm.iter().all(|b| *b == 0)
 }
 
+/// One `session.*_transcript.delta` with its documented `start_ms` / `end_ms`.
+fn transcript(speaker: S2sSpeaker, v: &Value) -> S2sOutput {
+    S2sOutput::TimedTranscript {
+        speaker,
+        text: str_of(v, "delta").to_string(),
+        start_ms: v.get("start_ms").and_then(Value::as_u64),
+        end_ms: v.get("end_ms").and_then(Value::as_u64),
+    }
+}
+
 /// Maps one server event to ordered outputs.
 fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutput> {
     let mut out = Vec::new();
@@ -316,16 +334,10 @@ fn handle_event(shared: &Shared, st: &mut ReaderState, v: &Value) -> Vec<S2sOutp
                 fatal: false,
             }),
         },
-        "session.output_transcript.delta" => out.push(S2sOutput::AgentTranscript {
-            text: str_of(v, "delta").to_string(),
-            is_final: false,
-        }),
+        "session.output_transcript.delta" => out.push(transcript(S2sSpeaker::Agent, v)),
         "session.input_transcript.delta" => {
             if st.user_transcripts {
-                out.push(S2sOutput::UserTranscript {
-                    text: str_of(v, "delta").to_string(),
-                    is_final: false,
-                });
+                out.push(transcript(S2sSpeaker::User, v));
             }
         }
         "response.event" => {
@@ -474,6 +486,11 @@ impl S2sProvider for LiveSession {
     }
 
     /// Live has no response-end event.
+    /// Live has no transcript-done event.
+    fn emits_transcript_finals(&self) -> bool {
+        false
+    }
+
     fn emits_response_end(&self) -> bool {
         false
     }

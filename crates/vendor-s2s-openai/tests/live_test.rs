@@ -77,6 +77,8 @@ struct Diag {
     audio_rate: u64,
     lagged: u64,
     error_codes: Vec<String>,
+    /// Live transcript deltas in arrival order: side and session times, never the text.
+    fragments: Vec<String>,
 }
 
 impl Diag {
@@ -89,6 +91,7 @@ impl Diag {
             audio_rate,
             lagged: 0,
             error_codes: Vec::new(),
+            fragments: Vec::new(),
         }
     }
 
@@ -123,6 +126,10 @@ impl Diag {
             self.audio_delta_bytes += bytes;
         }
         let at = self.started.elapsed().as_millis();
+        if let Some(start) = v.get("start_ms").and_then(|s| s.as_u64()) {
+            let side = ty.trim_start_matches("session.").trim_end_matches(".delta");
+            self.fragments.push(format!("+{at}ms {side} start {start}"));
+        }
         match self.vendor_types.last_mut() {
             Some((last, n, _)) if *last == ty => *n += 1,
             _ => self.vendor_types.push((ty, 1, at)),
@@ -139,6 +146,7 @@ impl Diag {
             self.lagged
         );
         println!("{test} diag error codes: {:?}", self.error_codes);
+        println!("{test} diag fragments: {:?}", self.fragments);
         for (ty, n, at) in &self.vendor_types {
             println!("{test} diag vendor +{at}ms {ty} x{n}");
         }
@@ -182,6 +190,47 @@ fn feed(agent: &Arc<RealtimeVoiceAgent>) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Text of the transcript finals. Never printed.
+#[derive(Default)]
+struct Finals {
+    user: Vec<String>,
+    agent: Vec<String>,
+}
+
+impl Finals {
+    fn record(&mut self, ev: &RealtimeEvent) {
+        let text = ev.text.clone().unwrap_or_default();
+        match ev.kind {
+            RealtimeEventKind::UserTranscriptFinal => self.user.push(text),
+            RealtimeEventKind::AgentTranscriptFinal => self.agent.push(text),
+            _ => {}
+        }
+    }
+
+    fn record_partial(&mut self, ev: &RealtimeEvent) {
+        let text = ev.text.clone().unwrap_or_default();
+        match ev.kind {
+            RealtimeEventKind::UserTranscriptPartial => self.user.push(text),
+            RealtimeEventKind::AgentTranscriptPartial => self.agent.push(text),
+            _ => {}
+        }
+    }
+
+    fn both(&self) -> bool {
+        !self.user.is_empty() && !self.agent.is_empty()
+    }
+
+    fn assert_both(&self) {
+        for (side, finals) in [("user", &self.user), ("agent", &self.agent)] {
+            assert!(!finals.is_empty(), "no {side} transcript final");
+            assert!(
+                finals.iter().all(|t| !t.trim().is_empty()),
+                "blank {side} transcript final"
+            );
+        }
+    }
+}
+
 fn base_config(key: &str, model: Option<&str>, instructions: &str) -> S2sSessionConfig {
     let mut cfg = S2sSessionConfig::new(S2sVendor::Openai);
     cfg.api_key = Some(key.to_string());
@@ -190,7 +239,9 @@ fn base_config(key: &str, model: Option<&str>, instructions: &str) -> S2sSession
     cfg
 }
 
-/// Runs one question/answer round and checks audio, transcript and `AgentSpeakingEnd`.
+/// Runs one question/answer round and checks audio, both transcript finals and
+/// `AgentSpeakingEnd`. Hosts write history from the finals, so partials do not count as a
+/// substitute.
 async fn answer_round(model: Option<&str>) {
     let Some(key) = live_key() else { return };
     let capture = Arc::new(Capture::default());
@@ -211,12 +262,16 @@ async fn answer_round(model: Option<&str>) {
 
     let mut diag = Diag::new(24_000);
     let mut transcript = String::new();
+    let mut finals = Finals::default();
+    let mut partials = Finals::default();
     let mut ended = false;
     let deadline = Instant::now() + OVERALL;
-    while Instant::now() < deadline && !ended {
+    while Instant::now() < deadline && !(ended && finals.both()) {
         let Some(ev) = next_event(&mut events, &mut diag).await else {
             continue;
         };
+        finals.record(&ev);
+        partials.record_partial(&ev);
         match ev.kind {
             RealtimeEventKind::AgentTranscriptPartial | RealtimeEventKind::AgentTranscriptFinal => {
                 transcript.push_str(ev.text.as_deref().unwrap_or(""));
@@ -244,11 +299,37 @@ async fn answer_round(model: Option<&str>) {
         capture.voiced_ms()
     );
     assert!(!transcript.trim().is_empty(), "empty agent transcript");
+    finals.assert_both();
+    if model.is_some_and(|m| m.starts_with("gpt-live")) {
+        // Finals derived from the deltas: together they hold every fragment, in order.
+        while let Ok(ev) = events.try_recv() {
+            finals.record(&ev);
+            partials.record_partial(&ev);
+        }
+        println!(
+            "{ID} finals: user {}, agent {}",
+            finals.user.len(),
+            finals.agent.len()
+        );
+        assert!(
+            finals.user.concat() == partials.user.concat(),
+            "user finals do not hold the full text"
+        );
+        assert!(
+            finals.agent.concat() == partials.agent.concat(),
+            "agent finals do not hold the full text"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s2s_openai_live_12_live() {
     answer_round(Some("gpt-live-1.2")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2s_openai_live_11_live() {
+    answer_round(Some("gpt-live-1.1")).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -274,6 +355,8 @@ async fn s2s_openai_live_tool_live() {
     let feeder = feed(&agent);
 
     let mut diag = Diag::new(24_000);
+    let mut finals = Finals::default();
+    let mut user_final_before_call = false;
     let mut called = false;
     let mut audio_at_result = None;
     let mut ended_after_result = false;
@@ -282,9 +365,11 @@ async fn s2s_openai_live_tool_live() {
         let Some(ev) = next_event(&mut events, &mut diag).await else {
             continue;
         };
+        finals.record(&ev);
         match ev.kind {
             RealtimeEventKind::ToolCall if !called => {
                 called = true;
+                user_final_before_call = !finals.user.is_empty();
                 assert_eq!(ev.name.as_deref(), Some("get_time"));
                 let call_id = ev.call_id.clone().expect("call id");
                 audio_at_result = Some(capture.voiced_ms());
@@ -323,6 +408,14 @@ async fn s2s_openai_live_tool_live() {
         capture.voiced_ms() > audio_at_result.unwrap_or(0),
         "no agent audio after the tool result"
     );
+    while let Ok(ev) = events.try_recv() {
+        finals.record(&ev);
+    }
+    assert!(
+        user_final_before_call,
+        "no user transcript final before the tool call"
+    );
+    finals.assert_both();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

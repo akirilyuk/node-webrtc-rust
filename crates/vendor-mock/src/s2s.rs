@@ -35,6 +35,7 @@ struct State {
     input_rate: u32,
     continuous: AtomicBool,
     emits_response_end: AtomicBool,
+    emits_transcript_finals: AtomicBool,
     /// Set by [`MockS2s::scripted`]: replies to inbound audio and tool results by itself.
     script: Option<Mutex<Script>>,
 }
@@ -94,6 +95,7 @@ impl MockS2s {
                 input_rate,
                 continuous: AtomicBool::new(false),
                 emits_response_end: AtomicBool::new(true),
+                emits_transcript_finals: AtomicBool::new(true),
                 script,
             }),
         }
@@ -108,6 +110,14 @@ impl MockS2s {
     /// Sets what `emits_response_end()` returns (default true).
     pub fn set_emits_response_end(&self, v: bool) {
         self.state.emits_response_end.store(v, Ordering::SeqCst);
+    }
+
+    /// Sets what `emits_transcript_finals()` returns (default true). Set it before the session
+    /// starts: the agent reads it once.
+    pub fn set_emits_transcript_finals(&self, v: bool) {
+        self.state
+            .emits_transcript_finals
+            .store(v, Ordering::SeqCst);
     }
 
     /// Queues an output for the agent's `next_output`.
@@ -250,6 +260,10 @@ impl S2sProvider for MockS2s {
 
     fn emits_response_end(&self) -> bool {
         self.state.emits_response_end.load(Ordering::SeqCst)
+    }
+
+    fn emits_transcript_finals(&self) -> bool {
+        self.state.emits_transcript_finals.load(Ordering::SeqCst)
     }
 
     fn needs_continuous_input(&self) -> bool {

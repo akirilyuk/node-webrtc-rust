@@ -40,5 +40,12 @@ protocol, `gpt-live-*` models the Live protocol.
   `response.create` follows once the delegation has no open call and no response in progress.
 - Live documents no user-speech, cancel, truncate or response-end event. The adapter emits no
   `Interrupted` and no `ResponseEnd` (`emitsResponseEnd` is false), so agent items end on
-  `AgentSpeakingEnd`. Transcripts are deltas only; the conversation log assembles them.
+  `AgentSpeakingEnd`.
+- Transcripts are deltas only, and Live marks no completed turn, so nwr derives one
+  `UserTranscriptFinal` and one `AgentTranscriptFinal` per turn (`emits_transcript_finals` is
+  false). It groups the fragments by their `start_ms`, not by arrival order or silence. A user turn
+  is final when the caller's next turn starts, a tool is called, the agent's turn ends or the
+  session ends. An agent turn is final when its playback ends or the session does.
+- Known limit: when the caller and the agent talk at the same time, one turn can be split into two
+  finals.
 - Live tests: `S2S_OPENAI_LIVE_REQUIRED=1` turns a missing key into a failure.

@@ -24,7 +24,7 @@ use crate::pcm::{MonoToStereo48k, Stereo48kToMono};
 use crate::realtime_conversation::{ConversationItem, ConversationLog};
 use crate::realtime_events::{RealtimeEvent, RealtimeEventBus, RealtimeEventKind};
 use crate::registry::VendorRegistry;
-use crate::s2s::{PlaybackReport, S2sOutput, S2sProvider, S2sSessionConfig};
+use crate::s2s::{PlaybackReport, S2sOutput, S2sProvider, S2sSessionConfig, S2sSpeaker};
 use crate::s2s_sender::{AudioSender, QUEUE_FRAMES};
 
 /// 20 ms of 48 kHz stereo s16le.
@@ -223,12 +223,29 @@ impl Inner {
         self.bus.emit(ev);
     }
 
-    fn emit_items(&self, items: Vec<ConversationItem>) {
+    /// Emits one `ConversationItem` per item. For a vendor without transcript finals, an item's
+    /// first emission is preceded by the transcript final derived from it. The caller holds the
+    /// log lock, so items that the output and writer tasks finish keep their order.
+    fn emit_items(&self, log: &mut ConversationLog, items: Vec<ConversationItem>) {
         for item in items {
+            if let Some(text) = log.take_derived_final(&item) {
+                let kind = match item {
+                    ConversationItem::User { .. } => RealtimeEventKind::UserTranscriptFinal,
+                    _ => RealtimeEventKind::AgentTranscriptFinal,
+                };
+                self.emit_transcript(kind, &text, true);
+            }
             let mut ev = RealtimeEvent::new(RealtimeEventKind::ConversationItem);
             ev.item = Some(item);
             self.emit(ev);
         }
+    }
+
+    fn emit_transcript(&self, kind: RealtimeEventKind, text: &str, is_final: bool) {
+        let mut ev = RealtimeEvent::new(kind);
+        ev.text = Some(text.to_string());
+        ev.is_final = is_final;
+        self.emit(ev);
     }
 
     fn emit_error(&self, code: &str, message: &str, fatal: bool) {
@@ -246,12 +263,12 @@ impl Inner {
         F: FnOnce(&mut ConversationLog, u64) -> Vec<ConversationItem>,
     {
         let now = self.now_ms();
-        let (items, truncated) = {
+        let truncated = {
             let mut log = lk(&self.log);
             let items = f(&mut log, now);
-            (items, log.take_truncation())
+            self.emit_items(&mut log, items);
+            log.take_truncation()
         };
-        self.emit_items(items);
         if truncated {
             self.emit_error(
                 "conversation_truncated",
@@ -342,6 +359,7 @@ impl Inner {
         if lk(&self.pending).contains_key(&call_id) {
             return;
         }
+        self.log_op(|log, now| log.user_turn_done(now));
         let mut ev = RealtimeEvent::new(RealtimeEventKind::ToolCall);
         ev.call_id = Some(call_id.clone());
         ev.name = Some(name.clone());
@@ -439,6 +457,30 @@ impl Inner {
         self.enqueue_full_frames(st);
     }
 
+    fn on_user_transcript(&self, text: &str, is_final: bool, start_ms: Option<u64>) {
+        if is_final {
+            self.emit_transcript(RealtimeEventKind::UserTranscriptFinal, text, true);
+            self.log_op(|log, now| log.user_final(text, now));
+            return;
+        }
+        if !text.is_empty() {
+            // The turns this fragment ends are reported before the fragment itself.
+            self.log_op(|log, now| log.user_fragment_starts(start_ms, now));
+        }
+        self.emit_transcript(RealtimeEventKind::UserTranscriptPartial, text, false);
+        self.log_op(|log, now| log.user_partial(text, start_ms, now));
+    }
+
+    fn on_agent_transcript(&self, text: &str, is_final: bool, start_ms: Option<u64>) {
+        let kind = if is_final {
+            RealtimeEventKind::AgentTranscriptFinal
+        } else {
+            RealtimeEventKind::AgentTranscriptPartial
+        };
+        self.emit_transcript(kind, text, is_final);
+        self.log_op(|log, now| log.agent_text(text, is_final, start_ms, now));
+    }
+
     async fn handle_output(
         self: &Arc<Self>,
         provider: &Arc<dyn S2sProvider>,
@@ -453,7 +495,7 @@ impl Inner {
             } => {
                 let mut item_id = None;
                 self.log_op(|log, now| {
-                    let done = log.agent_activity(now);
+                    let done = log.agent_audio(now);
                     item_id = log.open_agent_id();
                     done
                 });
@@ -489,36 +531,20 @@ impl Inner {
                 self.enqueue_full_frames(st);
             }
             S2sOutput::UserTranscript { text, is_final } => {
-                let kind = if is_final {
-                    RealtimeEventKind::UserTranscriptFinal
-                } else {
-                    RealtimeEventKind::UserTranscriptPartial
-                };
-                let mut ev = RealtimeEvent::new(kind);
-                ev.text = Some(text.clone());
-                ev.is_final = is_final;
-                self.emit(ev);
-                if is_final {
-                    self.log_op(|log, now| log.user_final(&text, now));
-                } else {
-                    self.log_op(|log, now| {
-                        log.user_partial(&text, now);
-                        Vec::new()
-                    });
-                }
+                self.on_user_transcript(&text, is_final, None)
             }
             S2sOutput::AgentTranscript { text, is_final } => {
-                let kind = if is_final {
-                    RealtimeEventKind::AgentTranscriptFinal
-                } else {
-                    RealtimeEventKind::AgentTranscriptPartial
-                };
-                let mut ev = RealtimeEvent::new(kind);
-                ev.text = Some(text.clone());
-                ev.is_final = is_final;
-                self.emit(ev);
-                self.log_op(|log, now| log.agent_text(&text, is_final, now));
+                self.on_agent_transcript(&text, is_final, None)
             }
+            S2sOutput::TimedTranscript {
+                speaker,
+                text,
+                start_ms,
+                ..
+            } => match speaker {
+                S2sSpeaker::User => self.on_user_transcript(&text, false, start_ms),
+                S2sSpeaker::Agent => self.on_agent_transcript(&text, false, start_ms),
+            },
             S2sOutput::AgentHeard { text, .. } => {
                 self.log_op(|log, _| log.agent_heard(&text));
             }
@@ -568,7 +594,7 @@ impl Inner {
                         self.debug_line(&format!("s2s report_playback failed: {e}"));
                     }
                 }
-                self.emit_items(items);
+                self.emit_items(&mut lk(&self.log), items);
             }
             S2sOutput::ResponseEnd { status } => {
                 self.flush_carry(st);
@@ -949,6 +975,7 @@ impl RealtimeVoiceAgent {
             inner.emit_closed("stopped");
             return Err(SpeechError::Config("stopped during start".into()));
         }
+        lk(&inner.log).set_derive_finals(!provider.emits_transcript_finals());
         let format = provider.input_format();
         let mut resampler = Stereo48kToMono::new(format.sample_rate)?;
         let now = Instant::now();

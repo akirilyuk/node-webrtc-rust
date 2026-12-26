@@ -2,7 +2,8 @@
 //! body, two turns across a server Ping, the absence of interruption events, the delegated
 //! tool-result flow, an error event mid-response, `session.closed`, a bounded `close()`, a 401,
 //! `AgentSpeakingEnd` while Live keeps streaming silent output audio, and one speaking span
-//! across a pause inside an answer.
+//! across a pause inside an answer. The last tests drive a `RealtimeVoiceAgent` and check the
+//! transcript finals nwr derives from the deltas.
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,7 +15,7 @@ use node_webrtc_rust_speech::realtime_conversation::ConversationItem;
 use node_webrtc_rust_speech::realtime_events::RealtimeEventKind;
 use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{
-    S2sFactory, S2sOutput, S2sProvider, S2sSessionConfig, S2sTool, S2sVendor,
+    S2sFactory, S2sOutput, S2sProvider, S2sSessionConfig, S2sSpeaker, S2sTool, S2sVendor,
 };
 use node_webrtc_rust_vendor_s2s_openai::OpenAiS2sFactory;
 use serde_json::{json, Value};
@@ -175,6 +176,7 @@ async fn handshake_url_bearer_and_session_start_bodies() {
     let c = cfg(&mock.endpoint);
     let p1 = open(&c).await;
     assert!(!p1.emits_response_end());
+    assert!(!p1.emits_transcript_finals());
     // No delegate model set: the catalog default is used.
     let mut with_tools = cfg(&mock.endpoint);
     with_tools.delegate_model = None;
@@ -251,16 +253,20 @@ async fn two_turns_with_ping_in_between_arrive_in_order() {
         assert_eq!(next(&p).await, audio_out(&[i, 1, 2, 3]));
         assert_eq!(
             next(&p).await,
-            S2sOutput::AgentTranscript {
+            S2sOutput::TimedTranscript {
+                speaker: S2sSpeaker::Agent,
                 text: "He".into(),
-                is_final: false
+                start_ms: Some(0),
+                end_ms: Some(10)
             }
         );
         assert_eq!(
             next(&p).await,
-            S2sOutput::UserTranscript {
+            S2sOutput::TimedTranscript {
+                speaker: S2sSpeaker::User,
                 text: "hi".into(),
-                is_final: false
+                start_ms: Some(0),
+                end_ms: Some(10)
             }
         );
         assert_eq!(
@@ -884,4 +890,147 @@ async fn pause_inside_an_answer_keeps_one_speaking_span() {
     assert_eq!((o.starts, o.ends), (1, 1), "one speaking span");
     assert_eq!(o.agent_items, 1, "one agent conversation item");
     assert!((50..=54).contains(&o.voiced), "voiced frames {}", o.voiced);
+}
+
+fn said(speaker: &str, delta: &str, start_ms: u64) -> Value {
+    json!({"type": format!("session.{speaker}_transcript.delta"), "event_id": "event_transcript",
+           "delta": delta, "start_ms": start_ms, "end_ms": start_ms + 200})
+}
+
+/// 100 ms of voiced agent audio.
+fn voiced() -> Value {
+    let pcm: Vec<u8> = (0..DELTA_100MS / 2)
+        .flat_map(|i| (((i % 48) as i16 - 24) * 400).to_le_bytes())
+        .collect();
+    audio(&pcm)
+}
+
+enum Step {
+    Send(Value),
+    Wait(u64),
+}
+
+/// Streams `script` into a `RealtimeVoiceAgent`, stops it after `run`, and returns every
+/// transcript final, tool call, conversation item and `Closed` in order.
+async fn story(script: Vec<Step>, run: Duration) -> Vec<(RealtimeEventKind, String)> {
+    let script = Arc::new(Mutex::new(Some(script)));
+    let mock = start(move |mut ws| {
+        let script = script.lock().unwrap().take().unwrap();
+        async move {
+            handshake(&mut ws).await;
+            for step in script {
+                match step {
+                    Step::Send(v) => send(&mut ws, v).await,
+                    Step::Wait(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    })
+    .await;
+    let mut registry = VendorRegistry::new();
+    registry.register_s2s(S2sVendor::Openai, Arc::new(OpenAiS2sFactory));
+    let agent = RealtimeVoiceAgent::new(
+        RealtimeVoiceAgentConfig::new(cfg(&mock.endpoint)),
+        Arc::new(registry),
+    );
+    agent.attach(Arc::new(|_, _| Ok(())));
+    let mut events = agent.subscribe_events();
+    agent.start().await.unwrap();
+    tokio::time::sleep(run).await;
+    agent.stop().await.unwrap();
+    let mut out = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        let text = match (&ev.kind, &ev.item) {
+            (RealtimeEventKind::UserTranscriptFinal, _)
+            | (RealtimeEventKind::AgentTranscriptFinal, _) => ev.text.unwrap(),
+            (RealtimeEventKind::ToolCall, _) => ev.name.unwrap(),
+            (RealtimeEventKind::Closed, _) => String::new(),
+            (_, Some(ConversationItem::User { text, .. })) => format!("user: {text}"),
+            (_, Some(ConversationItem::Agent { text, .. })) => format!("agent: {text}"),
+            _ => continue,
+        };
+        out.push((ev.kind, text));
+    }
+    out
+}
+
+fn events(expected: &[(RealtimeEventKind, &str)]) -> Vec<(RealtimeEventKind, String)> {
+    expected.iter().map(|(k, t)| (*k, t.to_string())).collect()
+}
+
+/// Order seen live: the first output fragment arrives, then one more input fragment that lies
+/// before it on the session timeline.
+#[tokio::test]
+async fn late_input_fragment_joins_its_turn_and_each_side_gets_one_final() {
+    use RealtimeEventKind as K;
+    use Step::{Send, Wait};
+    let got = story(
+        vec![
+            Send(said("input", "What is", 1000)),
+            Send(said("input", " the the", 1400)),
+            Send(said("output", "It", 5000)),
+            Wait(100),
+            Send(said("input", " weather?", 4600)),
+            Send(voiced()),
+            Send(said("output", " is  sunny.", 5200)),
+        ],
+        Duration::from_millis(1500),
+    )
+    .await;
+    assert_eq!(
+        got,
+        events(&[
+            (K::UserTranscriptFinal, "What is the the weather?"),
+            (K::ConversationItem, "user: What is the the weather?"),
+            (K::AgentTranscriptFinal, "It is  sunny."),
+            (K::ConversationItem, "agent: It is  sunny."),
+            (K::Closed, ""),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn delegated_tool_call_follows_the_user_final() {
+    use RealtimeEventKind as K;
+    let got = story(
+        vec![
+            Step::Send(said("input", "What time is it?", 1000)),
+            Step::Send(nested("d1", "response.created")),
+            Step::Send(call_event("d1", "c1")),
+        ],
+        Duration::from_millis(400),
+    )
+    .await;
+    assert_eq!(
+        got[..3],
+        events(&[
+            (K::UserTranscriptFinal, "What time is it?"),
+            (K::ConversationItem, "user: What time is it?"),
+            (K::ToolCall, "lookup"),
+        ])
+    );
+    let finals = got.iter().filter(|(k, _)| *k == K::UserTranscriptFinal);
+    assert_eq!(finals.count(), 1, "{got:?}");
+}
+
+#[tokio::test]
+async fn hang_up_mid_reply_still_yields_both_finals_before_closed() {
+    use RealtimeEventKind as K;
+    let mut script = vec![
+        Step::Send(said("input", "Tell me a story", 1000)),
+        Step::Send(said("output", "Once upon", 3000)),
+    ];
+    script.extend((0..20).map(|_| Step::Send(voiced())));
+    let got = story(script, Duration::from_millis(500)).await;
+    assert_eq!(
+        got,
+        events(&[
+            (K::UserTranscriptFinal, "Tell me a story"),
+            (K::ConversationItem, "user: Tell me a story"),
+            (K::AgentTranscriptFinal, "Once upon"),
+            (K::ConversationItem, "agent: Once upon"),
+            (K::Closed, ""),
+        ])
+    );
 }

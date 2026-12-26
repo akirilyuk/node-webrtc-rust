@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceAgentConfig};
-use node_webrtc_rust_speech::realtime_events::RealtimeEventKind;
+use node_webrtc_rust_speech::realtime_events::{RealtimeEvent, RealtimeEventKind};
 use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{S2sSessionConfig, S2sTool, S2sVendor};
 use node_webrtc_rust_vendor_live_support::env::live_env;
@@ -82,6 +82,38 @@ fn feed(agent: &Arc<RealtimeVoiceAgent>) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Text of the transcript finals. Never printed.
+#[derive(Default)]
+struct Finals {
+    user: Vec<String>,
+    agent: Vec<String>,
+}
+
+impl Finals {
+    fn record(&mut self, ev: &RealtimeEvent) {
+        let text = ev.text.clone().unwrap_or_default();
+        match ev.kind {
+            RealtimeEventKind::UserTranscriptFinal => self.user.push(text),
+            RealtimeEventKind::AgentTranscriptFinal => self.agent.push(text),
+            _ => {}
+        }
+    }
+
+    fn both(&self) -> bool {
+        !self.user.is_empty() && !self.agent.is_empty()
+    }
+
+    fn assert_both(&self) {
+        for (side, finals) in [("user", &self.user), ("agent", &self.agent)] {
+            assert!(!finals.is_empty(), "no {side} transcript final");
+            assert!(
+                finals.iter().all(|t| !t.trim().is_empty()),
+                "blank {side} transcript final"
+            );
+        }
+    }
+}
+
 fn base_config(key: &str, model: Option<&str>, instructions: &str) -> S2sSessionConfig {
     let mut cfg = S2sSessionConfig::new(S2sVendor::Fishaudio);
     cfg.api_key = Some(key.to_string());
@@ -90,7 +122,9 @@ fn base_config(key: &str, model: Option<&str>, instructions: &str) -> S2sSession
     cfg
 }
 
-/// Runs one question/answer round and checks audio, transcript and `AgentSpeakingEnd`.
+/// Runs one question/answer round and checks audio, both transcript finals and
+/// `AgentSpeakingEnd`. Hosts write history from the finals, so partials do not count as a
+/// substitute.
 async fn answer_round(model: Option<&str>) {
     let Some(key) = live_key() else { return };
     let capture = Arc::new(Capture::default());
@@ -110,12 +144,14 @@ async fn answer_round(model: Option<&str>) {
     let feeder = feed(&agent);
 
     let mut transcript = String::new();
+    let mut finals = Finals::default();
     let mut ended = false;
     let deadline = Instant::now() + OVERALL;
-    while Instant::now() < deadline && !ended {
+    while Instant::now() < deadline && !(ended && finals.both()) {
         let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(1), events.recv()).await else {
             continue;
         };
+        finals.record(&ev);
         match ev.kind {
             RealtimeEventKind::AgentTranscriptPartial | RealtimeEventKind::AgentTranscriptFinal => {
                 transcript.push_str(ev.text.as_deref().unwrap_or(""));
@@ -142,6 +178,7 @@ async fn answer_round(model: Option<&str>) {
         capture.voiced_ms()
     );
     assert!(!transcript.trim().is_empty(), "empty agent transcript");
+    finals.assert_both();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

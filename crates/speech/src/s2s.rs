@@ -140,6 +140,13 @@ pub struct S2sAudioFormat {
     pub sample_rate: u32,
 }
 
+/// Who spoke a [`S2sOutput::TimedTranscript`] fragment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum S2sSpeaker {
+    User,
+    Agent,
+}
+
 /// One ordered output item from a provider.
 #[derive(Debug, Clone, PartialEq)]
 pub enum S2sOutput {
@@ -158,6 +165,17 @@ pub enum S2sOutput {
     AgentTranscript {
         text: String,
         is_final: bool,
+    },
+    /// A transcript delta that carries the vendor's own session timeline (OpenAI Live). Handled
+    /// like a non-final [`S2sOutput::UserTranscript`] / [`S2sOutput::AgentTranscript`]; the times
+    /// decide which turn it belongs to.
+    TimedTranscript {
+        speaker: S2sSpeaker,
+        text: String,
+        /// Fragment start, ms since the vendor session began (inclusive).
+        start_ms: Option<u64>,
+        /// Fragment end, ms since the vendor session began (exclusive).
+        end_ms: Option<u64>,
     },
     ToolCall {
         call_id: String,
@@ -221,6 +239,13 @@ pub trait S2sProvider: Send + Sync {
     /// False when the vendor has no response-end event (OpenAI Live): the agent then finishes
     /// an agent item when playback drains.
     fn emits_response_end(&self) -> bool {
+        true
+    }
+
+    /// False when the vendor only sends transcript deltas and never a final (OpenAI Live): the
+    /// agent then emits `UserTranscriptFinal` / `AgentTranscriptFinal` itself, from the turns it
+    /// assembles for the conversation log.
+    fn emits_transcript_finals(&self) -> bool {
         true
     }
 

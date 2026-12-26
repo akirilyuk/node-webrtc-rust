@@ -402,7 +402,7 @@ impl JsVoiceAgent {
 
     /// Multi-party listener: another agent's reply is (or is no longer) playing to this client;
     /// barge-in gates treat it as this agent speaking.
-    /// Calls take effect in call order, also when they are not awaited.
+    /// Calls of this method keep their order, also when not awaited, and do not wait for others.
     #[napi(ts_return_type = "Promise<void>")]
     pub fn set_shared_reply_active(&self, env: Env, active: bool) -> Result<JsObject> {
         env.execute_tokio_future(self.ordered_set_shared_reply_active(active), |env, ()| {
@@ -1050,6 +1050,28 @@ mod tests {
         }
         let first = tokio::spawn(first_made);
         (first.await.unwrap(), second.await.unwrap())
+    }
+
+    /// `setSharedReplyActive` and `setLanguageIdEnabled` wait for the earlier calls of their queue.
+    #[tokio::test]
+    async fn shared_reply_and_language_id_wait_for_earlier_calls() {
+        async fn waits_for<F>(earlier: crate::speech::call_order::CallTurn, call: F)
+        where
+            F: std::future::Future<Output = napi::Result<()>> + Send + 'static,
+        {
+            let call = tokio::spawn(call);
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!call.is_finished(), "the call did not wait for its turn");
+            drop(earlier);
+            call.await.unwrap().unwrap();
+        }
+        let js = mock_agent();
+        let earlier = js.shared_reply_order.ticket();
+        waits_for(earlier, js.ordered_set_shared_reply_active(true)).await;
+        let earlier = js.call_order.ticket();
+        waits_for(earlier, js.ordered_set_language_id_enabled(false)).await;
     }
 
     /// A toggle that still waits for its turn does not hold up `setSharedReplyActive`.

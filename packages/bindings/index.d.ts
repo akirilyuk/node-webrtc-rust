@@ -1099,7 +1099,7 @@ export declare class JsVoiceAgent {
   /**
    * Multi-party listener: another agent's reply is (or is no longer) playing to this client;
    * barge-in gates treat it as this agent speaking.
-   * Calls take effect in call order, also when they are not awaited.
+   * Calls of this method keep their order, also when not awaited, and do not wait for others.
    */
   setSharedReplyActive(active: boolean): Promise<void>
   /**

@@ -39,11 +39,13 @@ pub fn ws_base(endpoint: &str) -> String {
     }
 }
 
-/// The voice id is required and has no default (`GET /v1/interaction-models` lists them).
-pub fn require_voice(cfg: &S2sSessionConfig) -> SpeechResult<&str> {
+/// The configured voice id, else the catalog default. `create` requires a voice and the server has
+/// no default of its own (`GET /v1/interaction-models` lists the ids).
+pub fn voice_or_default(cfg: &S2sSessionConfig) -> SpeechResult<&str> {
     cfg.voice
         .as_deref()
         .filter(|v| !v.is_empty())
+        .or_else(|| node_webrtc_rust_voice_catalog::default_s2s_voice("soniox"))
         .ok_or_else(|| {
             SpeechError::Config("soniox omnio needs a voice id (GET /v1/interaction-models)".into())
         })

@@ -448,7 +448,7 @@ The catalog (`@node-webrtc-rust/voice-catalog`, `s2sVendorIds()`, `s2sModels(id)
 | `fishaudio` | `realtime-1-mini`                                                           | `FISH_API_KEY`       | `2321552f1b0d4120b89e59a108bfa9d7` (Reese)              |
 | `gemini`    | `gemini-live-1`, `gemini-live-duplex-1`                                     | `GEMINI_API_KEY`     | none: the vendor default applies                        |
 | `meta`      | `muse-realtime-voice-1.0`                                                   | `META_MODEL_API_KEY` | `jade`                                                  |
-| `soniox`    | `omnio-v1`                                                                  | `SONIOX_API_KEY`     | none: Soniox requires a `voice`, so always pass one     |
+| `soniox`    | `omnio-v1`                                                                  | `SONIOX_API_KEY`     | `Emma`                                                  |
 
 `gpt-live-*` models use the Live protocol, `gpt-realtime-*` models the Realtime protocol. Fish Audio uses the Realtime protocol with its own key.
 
@@ -458,7 +458,7 @@ The catalog (`@node-webrtc-rust/voice-catalog`, `s2sVendorIds()`, `s2sModels(id)
 - OpenAI `gpt-realtime-*`: when `voice` is unset the agent sends none, so the server default (`alloy`) applies. The `marin` catalog default belongs to Live and is not applied here.
 - Fish Audio and Gemini: any voice id the vendor accepts (`s2sVoiceIds: 'open'`).
 - Meta: an unknown voice id silently falls back to `jade`.
-- Soniox: list the ids with `GET https://api.soniox.com/v1/interaction-models` (`voices[].id`). `voice` and `instructions` are both required: the session is refused without them, and `instructions` is limited to 32000 characters.
+- Soniox: `Emma` unless you set `voice`. List the other ids with `GET https://api.soniox.com/v1/interaction-models` (`voices[].id`). `instructions` is required: the session is refused without it, and it is limited to 32000 characters.
 - Gemini: both models close an idle session (Bidi after 120 s), so the agent sends silence whenever the inbound track has had no audio for 100 ms; the host does not need to send it. `stop()` on `gemini-live-duplex-1` sends `interaction.cancel`, which ends the server-side interaction and its per-minute billing; Bidi closes the socket.
 
 ### Events

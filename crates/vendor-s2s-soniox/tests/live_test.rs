@@ -1,7 +1,9 @@
 //! Live Soniox Omnio speech-to-speech checks against the real API. Run with `--features live`.
 //!
-//! `omnio-v1` over `wss://interactions-rt.soniox.com/v1/interactions-websocket`. The voice is the
-//! first `voices[].id` of `omnio-v1` from `GET https://api.soniox.com/v1/interaction-models`.
+//! `omnio-v1` over `wss://interactions-rt.soniox.com/v1/interactions-websocket`. No voice is
+//! set, as in a project without a voice setting, so the catalog default is what gets tested. It must
+//! also be one of the `voices[].id` of `omnio-v1` in
+//! `GET https://api.soniox.com/v1/interaction-models`.
 //!
 //! Needs `SONIOX_API_KEY`. Without a key each test prints a note and returns, unless
 //! `S2S_SONIOX_LIVE_REQUIRED=1`, which turns a missing key into a panic so CI can never go
@@ -17,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceAgentConfig};
-use node_webrtc_rust_speech::realtime_events::RealtimeEventKind;
+use node_webrtc_rust_speech::realtime_events::{RealtimeEvent, RealtimeEventKind};
 use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{S2sSessionConfig, S2sTool, S2sVendor};
 use node_webrtc_rust_vendor_live_support::env::live_env;
@@ -83,42 +85,70 @@ fn feed(agent: &Arc<RealtimeVoiceAgent>) -> tokio::task::JoinHandle<()> {
     })
 }
 
-/// First voice id of `omnio-v1` (documented: `models[].voices[].id`).
-fn first_voice(key: &str) -> String {
-    let body: serde_json::Value = tokio::task::block_in_place(|| {
-        tokio::runtime::Handle::current().block_on(async {
-            reqwest::Client::new()
-                .get("https://api.soniox.com/v1/interaction-models")
-                .bearer_auth(key)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-                .unwrap_or_else(|e| panic!("{ID} model list failed: {}", e.without_url()))
-                .json()
-                .await
-                .expect("model list json")
-        })
-    });
-    body["models"]
+/// The catalog default voice is in the model's own list (documented: `models[].voices[].id`).
+#[tokio::test]
+async fn s2s_soniox_default_voice_is_listed_live() {
+    let Some(key) = live_key() else { return };
+    let body: serde_json::Value = reqwest::Client::new()
+        .get("https://api.soniox.com/v1/interaction-models")
+        .bearer_auth(key)
+        .send()
+        .await
+        .and_then(|r| r.error_for_status())
+        .unwrap_or_else(|e| panic!("{ID} model list failed: {}", e.without_url()))
+        .json()
+        .await
+        .expect("model list json");
+    let voices: Vec<&str> = body["models"]
         .as_array()
         .and_then(|m| m.iter().find(|m| m["id"] == "omnio-v1"))
         .and_then(|m| m["voices"].as_array())
-        .and_then(|v| v.first())
-        .and_then(|v| v["id"].as_str())
         .unwrap_or_else(|| panic!("{ID}: no voices for omnio-v1"))
-        .to_string()
+        .iter()
+        .filter_map(|v| v["id"].as_str())
+        .collect();
+    let default = node_webrtc_rust_voice_catalog::default_s2s_voice("soniox").expect("default");
+    assert!(voices.contains(&default), "{default} not in {voices:?}");
+}
+
+/// Which non-empty final transcripts arrived.
+#[derive(Default)]
+struct Finals {
+    user: bool,
+    agent: bool,
+}
+
+impl Finals {
+    fn note(&mut self, ev: &RealtimeEvent) {
+        if ev.text.as_deref().unwrap_or("").trim().is_empty() {
+            return;
+        }
+        match ev.kind {
+            RealtimeEventKind::UserTranscriptFinal => self.user = true,
+            RealtimeEventKind::AgentTranscriptFinal => self.agent = true,
+            _ => {}
+        }
+    }
+
+    fn both(&self) -> bool {
+        self.user && self.agent
+    }
+
+    fn check(&self) {
+        assert!(self.user, "no UserTranscriptFinal with text");
+        assert!(self.agent, "no AgentTranscriptFinal with text");
+    }
 }
 
 fn base_config(key: &str, model: Option<&str>, instructions: &str) -> S2sSessionConfig {
     let mut cfg = S2sSessionConfig::new(S2sVendor::Soniox);
-    cfg.voice = Some(first_voice(key));
     cfg.api_key = Some(key.to_string());
     cfg.model = model.map(str::to_string);
     cfg.instructions = Some(instructions.to_string());
     cfg
 }
 
-/// Runs one question/answer round and checks audio, transcript and `AgentSpeakingEnd`.
+/// Runs one question/answer round and checks audio, both final transcripts and `AgentSpeakingEnd`.
 async fn answer_round(model: Option<&str>) {
     let Some(key) = live_key() else { return };
     let capture = Arc::new(Capture::default());
@@ -137,17 +167,15 @@ async fn answer_round(model: Option<&str>) {
         .unwrap_or_else(|e| panic!("{ID} start failed: {e}"));
     let feeder = feed(&agent);
 
-    let mut transcript = String::new();
+    let mut finals = Finals::default();
     let mut ended = false;
     let deadline = Instant::now() + OVERALL;
-    while Instant::now() < deadline && !ended {
+    while Instant::now() < deadline && !(ended && finals.both()) {
         let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(1), events.recv()).await else {
             continue;
         };
+        finals.note(&ev);
         match ev.kind {
-            RealtimeEventKind::AgentTranscriptPartial | RealtimeEventKind::AgentTranscriptFinal => {
-                transcript.push_str(ev.text.as_deref().unwrap_or(""));
-            }
             RealtimeEventKind::AgentSpeakingEnd => ended = true,
             RealtimeEventKind::Error if ev.fatal => {
                 panic!("{ID} fatal error: {:?}", ev.error)
@@ -169,7 +197,7 @@ async fn answer_round(model: Option<&str>) {
         "agent audio {} ms",
         capture.voiced_ms()
     );
-    assert!(!transcript.trim().is_empty(), "empty agent transcript");
+    finals.check();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -199,14 +227,16 @@ async fn s2s_soniox_tool_live() {
         .unwrap_or_else(|e| panic!("{ID} start failed: {e}"));
     let feeder = feed(&agent);
 
+    let mut finals = Finals::default();
     let mut called = false;
     let mut audio_at_result = None;
     let mut ended_after_result = false;
     let deadline = Instant::now() + OVERALL;
-    while Instant::now() < deadline && !ended_after_result {
+    while Instant::now() < deadline && !(ended_after_result && finals.both()) {
         let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_secs(1), events.recv()).await else {
             continue;
         };
+        finals.note(&ev);
         match ev.kind {
             RealtimeEventKind::ToolCall if !called => {
                 called = true;
@@ -238,4 +268,5 @@ async fn s2s_soniox_tool_live() {
         capture.voiced_ms() > audio_at_result.unwrap_or(0),
         "no agent audio after the tool result"
     );
+    finals.check();
 }

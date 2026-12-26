@@ -353,7 +353,7 @@ impl S2sProvider for SonioxSession {
     }
 
     async fn open(&self, cfg: &S2sSessionConfig) -> SpeechResult<()> {
-        let voice = protocol::require_voice(cfg)?;
+        let voice = protocol::voice_or_default(cfg)?;
         let instructions = protocol::require_instructions(cfg)?;
         if self
             .inner

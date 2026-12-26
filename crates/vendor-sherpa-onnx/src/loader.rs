@@ -18,6 +18,7 @@ use crate::lid_model_paths::{
 };
 use crate::model_paths::resolve_model_paths;
 use crate::native_calls::NativeCallGuard;
+use crate::onnx_metadata::online_transducer_model_type;
 use crate::tts_model_paths::{resolve_tts_model_paths, TtsModelFamily};
 
 pub(crate) fn stt_num_threads() -> i32 {
@@ -202,12 +203,23 @@ pub fn create_online_recognizer(config: &SttConfig) -> SpeechResult<OnlineRecogn
             parse_f32_env("SHERPA_STT_RULE3_MIN_UTTERANCE_LENGTH").unwrap_or(20.0);
     }
     recognizer_config.decoding_method = Some("greedy_search".into());
+    // Without `model_type`, sherpa-onnx builds a whole ONNX Runtime session of the encoder just to
+    // read this string, drops it, and builds the encoder again (double load). Read it from the
+    // file's metadata (about 1 ms) and pass it so the model loads once.
+    let model_type = online_transducer_model_type(&paths.encoder);
+    recognizer_config.model_config.model_type = model_type.clone();
 
+    let started = Instant::now();
     let recognizer =
         OnlineRecognizer::create(&recognizer_config).ok_or_else(|| SpeechError::Vendor {
             vendor: "local-sherpa".into(),
             message: "failed to create OnlineRecognizer".into(),
         })?;
+    voice_debug(format!(
+        "STT recognizer load: {} ms (model_type hint={})",
+        started.elapsed().as_millis(),
+        model_type.as_deref().unwrap_or("none")
+    ));
 
     STT_RECOGNIZER_CREATE_COUNT.fetch_add(1, Ordering::SeqCst);
     Ok(recognizer)

@@ -15,8 +15,7 @@
  * agent while it speaks, and ask "what time is it?" to see the tool round trip in this terminal.
  *
  * Other providers: REALTIME_PROVIDER=fishaudio|gemini|meta|soniox with the key named in
- * `KEY_ENV` below. REALTIME_MODEL and REALTIME_VOICE override the catalog defaults
- * (Soniox needs REALTIME_VOICE: it has no default voice).
+ * `KEY_ENV` below. REALTIME_MODEL and REALTIME_VOICE override the catalog defaults.
  *
  * APIs demonstrated
  * - `RealtimeVoiceAgent`: `attach`, `start`, `on`, `stop`.

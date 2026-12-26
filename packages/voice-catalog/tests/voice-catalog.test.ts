@@ -114,7 +114,7 @@ describe('speech-to-speech catalog entries', () => {
     expect(defaultS2sVoice('meta')).toBe('jade')
     expect(defaultS2sDelegateModel('meta')).toBe('muse-ember-1.1')
     expect(s2sModels('soniox')).toEqual(['omnio-v1'])
-    expect(defaultS2sVoice('soniox')).toBeUndefined()
+    expect(defaultS2sVoice('soniox')).toBe('Emma')
     expect(s2sVoiceIds('soniox')).toBe('open')
   })
 

@@ -478,7 +478,7 @@ mod tests {
         assert_eq!(default_s2s_voice("meta"), Some("jade"));
         assert_eq!(default_s2s_delegate_model("meta"), Some("muse-ember-1.1"));
         assert_eq!(s2s_models("soniox"), &["omnio-v1"]);
-        assert_eq!(default_s2s_voice("soniox"), None);
+        assert_eq!(default_s2s_voice("soniox"), Some("Emma"));
         assert_eq!(s2s_voice_ids("soniox"), Some("open"));
     }
 

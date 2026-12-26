@@ -31,7 +31,7 @@ impl S2sFactory for SonioxS2sFactory {
                 "unknown soniox s2s model: {model}"
             )));
         }
-        crate::protocol::require_voice(cfg)?;
+        crate::protocol::voice_or_default(cfg)?;
         let key = match cfg.api_key.as_deref().filter(|k| !k.is_empty()) {
             Some(k) => k.to_string(),
             None => std::env::var("SONIOX_API_KEY")

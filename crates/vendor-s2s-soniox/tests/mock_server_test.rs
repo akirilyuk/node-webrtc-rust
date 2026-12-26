@@ -5,7 +5,7 @@
 //! turns with a Ping between, `agent_output_cancel` -> `Interrupted` plus a `done:true` position,
 //! the tool round trip (result, error, `tool_cancel`), an error mid-response, a server close
 //! mid-response, `stop` on `close()` bounded against a silent server, auth failures without the
-//! key, a missing voice, raw event redaction, and the position cadence through a real
+//! key, the default voice, raw event redaction, and the position cadence through a real
 //! `RealtimeVoiceAgent`.
 
 use std::sync::{Arc, Mutex};
@@ -258,22 +258,32 @@ async fn handshake_create_frame_bearer_header_and_binary_audio_bounds() {
     p.close().await.unwrap();
 }
 
+/// The documented `create` requires a voice, so an unset one is sent as the catalog default.
 #[tokio::test]
-async fn missing_voice_or_instructions_is_a_config_error() {
-    let mut c = cfg("http://127.0.0.1:1");
-    c.voice = None;
-    match SonioxS2sFactory.create(&c) {
-        Err(SpeechError::Config(m)) => assert_eq!(
-            m,
-            "soniox omnio needs a voice id (GET /v1/interaction-models)"
-        ),
-        other => panic!("{:?}", other.map(|_| ())),
+async fn unset_voice_sends_the_catalog_default() {
+    for unset in [None, Some(String::new())] {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let rec = sent.clone();
+        let mock = start(move |mut ws| {
+            let rec = rec.clone();
+            async move {
+                let create = handshake(&mut ws).await;
+                rec.lock().unwrap().push(create["voice"].clone());
+                while let Some(Ok(_)) = ws.next().await {}
+            }
+        })
+        .await;
+        let mut c = cfg(&mock.endpoint);
+        c.voice = unset;
+        let p = open(&c).await;
+        wait_for("create", || !sent.lock().unwrap().is_empty()).await;
+        assert_eq!(*sent.lock().unwrap(), vec![json!("Emma")]);
+        p.close().await.unwrap();
     }
-    c.voice = Some(String::new());
-    assert!(matches!(
-        SonioxS2sFactory.create(&c),
-        Err(SpeechError::Config(_))
-    ));
+}
+
+#[tokio::test]
+async fn missing_instructions_or_unknown_model_is_a_config_error() {
     let mut c = cfg("http://127.0.0.1:1");
     c.instructions = None;
     let p = SonioxS2sFactory.create(&c).unwrap();

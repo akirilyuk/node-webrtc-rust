@@ -26,7 +26,7 @@ Without a key, `start` exits with `Missing OPENAI_API_KEY`.
 | ------------------- | --------------------------------------------------------------- |
 | `REALTIME_PROVIDER` | `openai` (default), `fishaudio`, `gemini`, `meta` or `soniox`   |
 | `REALTIME_MODEL`    | Model id from the voice catalog. Omit for the provider default. |
-| `REALTIME_VOICE`    | Voice id. Soniox has no default voice, so it needs one.         |
+| `REALTIME_VOICE`    | Voice id. Omit for the provider default.                        |
 | `PORT`              | Server port, default 3005                                       |
 
 Key variables: `OPENAI_API_KEY`, `FISH_API_KEY`, `GEMINI_API_KEY`, `META_MODEL_API_KEY`, `SONIOX_API_KEY`.

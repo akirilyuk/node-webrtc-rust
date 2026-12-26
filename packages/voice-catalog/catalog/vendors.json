@@ -517,6 +517,7 @@
       "s2sModels": ["omnio-v1"],
       "defaultS2sModel": "omnio-v1",
       "s2sVoiceIds": "open",
+      "defaultS2sVoice": "Emma",
       "s2sDocs": "https://docs.soniox.com/api-reference/interactions/websocket-api.mdx"
     },
     {

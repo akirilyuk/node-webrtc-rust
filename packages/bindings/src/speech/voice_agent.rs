@@ -17,6 +17,7 @@ use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 
 use crate::media::{JsLocalAudioTrack, JsMediaStreamTrack};
 use crate::mixer::JsMixGraph;
+use crate::speech::call_order::CallOrder;
 use crate::speech::events::{speech_event_to_js, wire_speech_callback};
 use crate::speech::registry::default_vendor_registry;
 use crate::speech::types::{
@@ -70,6 +71,8 @@ pub struct JsVoiceAgent {
     starts_pending: AtomicU64,
     /// Native inbound PCM loop task (see `start_native_inbound`).
     native_inbound: std::sync::Mutex<Option<InboundPumpHandles>>,
+    /// Orders the toggles (`set_stt_enabled`, STT holds, ...) in call order.
+    call_order: CallOrder,
     /// Test hook: notified when a `stop()` has entered, before its native call.
     #[cfg(test)]
     stop_entered_hook: Notify,
@@ -144,6 +147,7 @@ impl JsVoiceAgent {
             lifecycle: Mutex::new(()),
             starts_pending: AtomicU64::new(0),
             native_inbound: std::sync::Mutex::new(None),
+            call_order: CallOrder::default(),
             #[cfg(test)]
             stop_entered_hook: Notify::new(),
             #[cfg(test)]
@@ -394,10 +398,24 @@ impl JsVoiceAgent {
 
     /// Multi-party listener: another agent's reply is (or is no longer) playing to this client;
     /// barge-in gates treat it as this agent speaking.
-    #[napi]
-    pub async fn set_shared_reply_active(&self, active: bool) -> Result<()> {
-        self.inner.set_shared_reply_active(active).await;
-        Ok(())
+    /// Calls take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn set_shared_reply_active(&self, env: Env, active: bool) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_set_shared_reply_active(active), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_set_shared_reply_active(
+        &self,
+        active: bool,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move {
+            agent.set_shared_reply_active(active).await;
+            Ok(())
+        })
     }
 
     /// Cancels every `sendTextToTts` called before this call (queued or on its way to the
@@ -473,20 +491,48 @@ impl JsVoiceAgent {
     }
 
     /// When `false`, inbound PCM still runs VAD but skips STT and user speech events.
-    #[napi]
-    pub async fn set_stt_enabled(&self, enabled: bool) -> Result<()> {
-        self.inner.set_stt_enabled(enabled).await;
-        Ok(())
+    /// Calls take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn set_stt_enabled(&self, env: Env, enabled: bool) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_set_stt_enabled(enabled), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_set_stt_enabled(
+        &self,
+        enabled: bool,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move {
+            agent.set_stt_enabled(enabled).await;
+            Ok(())
+        })
     }
 
     /// Switch spoken-language ID on or off for later utterances. Enabling needs
     /// `languageId.modelPath` in the agent config.
-    #[napi]
-    pub async fn set_language_id_enabled(&self, enabled: bool) -> Result<()> {
-        self.inner
-            .set_language_id_enabled(enabled)
-            .await
-            .map_err(speech_err)
+    /// Calls take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn set_language_id_enabled(&self, env: Env, enabled: bool) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_set_language_id_enabled(enabled), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_set_language_id_enabled(
+        &self,
+        enabled: bool,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move {
+            agent
+                .set_language_id_enabled(enabled)
+                .await
+                .map_err(speech_err)
+        })
     }
 
     #[napi]
@@ -530,19 +576,33 @@ impl JsVoiceAgent {
     }
 
     /// Start a host STT hold: stop feeding/polling the current STT and buffer user PCM.
-    #[napi]
-    pub async fn begin_stt_hold(&self, options: JsBeginSttHoldOptions) -> Result<()> {
+    /// Calls take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn begin_stt_hold(&self, env: Env, options: JsBeginSttHoldOptions) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_begin_stt_hold(options), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_begin_stt_hold(
+        &self,
+        options: JsBeginSttHoldOptions,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
         use node_webrtc_rust_speech::stt_hold::{BeginSttHoldOptions, SttHoldMode};
-        self.inner
-            .begin_stt_hold(BeginSttHoldOptions {
-                mode: match options.mode {
-                    JsSttHoldMode::BufferReplay => SttHoldMode::BufferReplay,
-                    JsSttHoldMode::FirstUtterance => SttHoldMode::FirstUtterance,
-                },
-                max_buffer_ms: options.max_buffer_ms,
-            })
-            .await
-            .map_err(speech_err)
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move {
+            agent
+                .begin_stt_hold(BeginSttHoldOptions {
+                    mode: match options.mode {
+                        JsSttHoldMode::BufferReplay => SttHoldMode::BufferReplay,
+                        JsSttHoldMode::FirstUtterance => SttHoldMode::FirstUtterance,
+                    },
+                    max_buffer_ms: options.max_buffer_ms,
+                })
+                .await
+                .map_err(speech_err)
+        })
     }
 
     /// End the hold after `update_stt`; `replay` decodes held audio through the new STT.
@@ -568,9 +628,20 @@ impl JsVoiceAgent {
     }
 
     /// Abort the hold: the old STT resumes and receives the buffered audio.
-    #[napi]
-    pub async fn cancel_stt_hold(&self) -> Result<()> {
-        self.inner.cancel_stt_hold().await.map_err(speech_err)
+    /// Calls take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn cancel_stt_hold(&self, env: Env) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_cancel_stt_hold(), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_cancel_stt_hold(
+        &self,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move { agent.cancel_stt_hold().await.map_err(speech_err) })
     }
 
     /// Re-transcribe the last utterance PCM on the current STT provider (after `update_stt`).
@@ -854,6 +925,7 @@ mod tests {
             lifecycle: tokio::sync::Mutex::new(()),
             starts_pending: AtomicU64::new(0),
             native_inbound: std::sync::Mutex::new(None),
+            call_order: crate::speech::call_order::CallOrder::default(),
             stop_entered_hook: Notify::new(),
             start_waiting_hook: Notify::new(),
         }
@@ -954,6 +1026,69 @@ mod tests {
             js.stopped.load(Ordering::SeqCst),
             "the agent is stopped but `stopped` is false"
         );
+    }
+
+    /// Spawns `first_spawned` and lets it run until it waits, then spawns `second_spawned`: the
+    /// call made first is spawned last, so only the call order can put it first.
+    async fn run_swapped<A, B>(
+        first_made: A,
+        second_made: B,
+    ) -> (napi::Result<()>, napi::Result<()>)
+    where
+        A: std::future::Future<Output = napi::Result<()>> + Send + 'static,
+        B: std::future::Future<Output = napi::Result<()>> + Send + 'static,
+    {
+        let second = tokio::spawn(second_made);
+        // Runs until `second_made` waits for its predecessor.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let first = tokio::spawn(first_made);
+        (first.await.unwrap(), second.await.unwrap())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unawaited_stt_toggles_apply_in_call_order() {
+        let js = mock_agent();
+        let f1 = js.ordered_set_stt_enabled(false);
+        let f2 = js.ordered_set_stt_enabled(true);
+        let (r1, r2) = run_swapped(f1, f2).await;
+        r1.unwrap();
+        r2.unwrap();
+        assert!(js.inner.stt_enabled().await, "the second call must win");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unawaited_hold_then_cancel_leaves_no_hold() {
+        use crate::speech::types::JsSttHoldMode;
+        let (js, _hold) = held_agent().await;
+        js.start(None).await.unwrap();
+        let f1 = js.ordered_begin_stt_hold(crate::speech::types::JsBeginSttHoldOptions {
+            mode: JsSttHoldMode::BufferReplay,
+            max_buffer_ms: None,
+        });
+        let f2 = js.ordered_cancel_stt_hold();
+        let (r1, r2) = run_swapped(f1, f2).await;
+        r1.unwrap();
+        r2.unwrap();
+        assert!(
+            js.ordered_cancel_stt_hold().await.is_err(),
+            "no hold is left active"
+        );
+        js.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_call_does_not_block_the_next() {
+        let (js, _hold) = held_agent().await;
+        js.start(None).await.unwrap();
+        let f1 = js.ordered_cancel_stt_hold();
+        let f2 = js.ordered_set_stt_enabled(false);
+        let (r1, r2) = run_swapped(f1, f2).await;
+        assert!(r1.is_err(), "cancel without a hold fails");
+        r2.unwrap();
+        assert!(!js.inner.stt_enabled().await);
+        js.stop().await.unwrap();
     }
 
     #[test]

@@ -1099,6 +1099,7 @@ export declare class JsVoiceAgent {
   /**
    * Multi-party listener: another agent's reply is (or is no longer) playing to this client;
    * barge-in gates treat it as this agent speaking.
+   * Calls take effect in call order, also when they are not awaited.
    */
   setSharedReplyActive(active: boolean): Promise<void>
   /**
@@ -1118,11 +1119,15 @@ export declare class JsVoiceAgent {
   setOnSpeechEvent(callback: (...args: any[]) => any): void
   /** Processes one inbound PCM frame (48 kHz stereo) through VAD/STT. */
   processInboundPcm(data: Buffer, durationMs: number): Promise<void>
-  /** When `false`, inbound PCM still runs VAD but skips STT and user speech events. */
+  /**
+   * When `false`, inbound PCM still runs VAD but skips STT and user speech events.
+   * Calls take effect in call order, also when they are not awaited.
+   */
   setSttEnabled(enabled: boolean): Promise<void>
   /**
    * Switch spoken-language ID on or off for later utterances. Enabling needs
    * `languageId.modelPath` in the agent config.
+   * Calls take effect in call order, also when they are not awaited.
    */
   setLanguageIdEnabled(enabled: boolean): Promise<void>
   sttEnabled(): Promise<boolean>
@@ -1135,14 +1140,20 @@ export declare class JsVoiceAgent {
   updateStt(config: JsSttConfig): Promise<void>
   /** Apply a new TTS config before the next synthesis job. */
   updateTts(config: JsTtsConfig, options?: JsUpdateTtsOptions | undefined | null): Promise<void>
-  /** Start a host STT hold: stop feeding/polling the current STT and buffer user PCM. */
+  /**
+   * Start a host STT hold: stop feeding/polling the current STT and buffer user PCM.
+   * Calls take effect in call order, also when they are not awaited.
+   */
   beginSttHold(options: JsBeginSttHoldOptions): Promise<void>
   /**
    * End the hold after `update_stt`; `replay` decodes held audio through the new STT.
    * Resolves with how the hold ended (`released_empty` when nothing was replayed).
    */
   releaseSttHold(options: JsReleaseSttHoldOptions): Promise<JsSttHoldRelease>
-  /** Abort the hold: the old STT resumes and receives the buffered audio. */
+  /**
+   * Abort the hold: the old STT resumes and receives the buffered audio.
+   * Calls take effect in call order, also when they are not awaited.
+   */
   cancelSttHold(): Promise<void>
   /** Re-transcribe the last utterance PCM on the current STT provider (after `update_stt`). */
   replayLastUtterance(): Promise<void>

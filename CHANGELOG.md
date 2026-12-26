@@ -8,6 +8,22 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.33.3] - 2026-12-26
+
+### Fixed
+
+- **speech-to-speech:** `RealtimeVoiceAgent` never emitted `user_transcript_final` or
+  `agent_transcript_final` with OpenAI `gpt-live-*` and Gemini models. Gemini Live Interactions marks
+  the end of a transcript, which is now the final. OpenAI Live and Gemini BidiGenerateContent send
+  transcript deltas only, so nwr derives one final per turn, before the turn's tool call and
+  `conversation_item`, and also when the session ends in the middle of a reply. The derived user
+  final comes when the agent's turn ends or a tool is called. Where one
+  caller turn ends and the next begins is an nwr heuristic for these models. With OpenAI Live, words
+  the caller says after the agent has finished start a new turn only after a pause of at least
+  1000 ms since their earlier words, and words spoken over the agent join the previous turn.
+- **speech / voice-catalog:** A Soniox speech-to-speech session without a `voice` no longer fails to start with "soniox omnio needs a voice id". Soniox requires a voice and has no default of its own, so the catalog now has one (`defaultS2sVoice('soniox')` is `Emma`) and the adapter sends it when `voice` is unset.
+- **speech:** The local sherpa-onnx streaming STT encoder was loaded twice on every recognizer create, because sherpa builds a throwaway ONNX Runtime session to read `model_type` when none is set. nwr now reads `model_type` from the encoder file's metadata (about 1 ms, five known values only) and passes it, so the model loads once. Measured on `kroko-en`, macOS arm64: load 758-850 ms down to about 400-460 ms, same transcripts. An unreadable or unknown value falls back to the old behaviour.
+
 ## [0.33.2] - 2026-12-25
 
 ### Fixed

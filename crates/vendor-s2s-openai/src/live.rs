@@ -17,8 +17,9 @@
 //! conversations guide). `emits_transcript_finals()` is therefore `false` and the agent derives one
 //! final per turn from its own grouping (rules: `realtime_conversation` in the speech crate). Each
 //! fragment carries the documented `start_ms` / `end_ms`, because the guide says to "use them
-//! instead of packet arrival times to organize the transcript". Known limit: when the caller and
-//! the agent talk at the same time, one turn can be split into two finals.
+//! instead of packet arrival times to organize the transcript". Known limits: words the caller says
+//! over the agent's speech join the previous user turn, and the user final comes at the end of the
+//! agent turn or at a tool call.
 //!
 //! Function tools: nwr always sends `delegation.type:"responses"`, because the default client
 //! delegation expects the client to answer delegation requests with commentary. The server then
@@ -485,12 +486,12 @@ impl S2sProvider for LiveSession {
         NAME
     }
 
-    /// Live has no response-end event.
     /// Live has no transcript-done event.
     fn emits_transcript_finals(&self) -> bool {
         false
     }
 
+    /// Live has no response-end event.
     fn emits_response_end(&self) -> bool {
         false
     }

@@ -5,22 +5,24 @@
 //! # Turns of a vendor without transcript finals
 //!
 //! With [`ConversationLog::set_derive_finals`] the log also decides when an assembled turn is
-//! final. Fragment times (`start_ms`, the vendor's session timeline) decide what belongs together;
-//! arrival order and silence never do. `T` is the `start_ms` of the first agent transcript
-//! fragment that follows a user turn.
+//! final. Fragment times on the vendor's session timeline decide what belongs together, never
+//! silence or gaps between arrivals.
 //!
-//! - Agent activity makes the user turn pending, not final. It becomes final at the first of: a
-//!   user fragment with `start_ms >= T` (which starts the next user turn), a tool call, the end of
-//!   the agent turn, the end of the session. While `T` is unknown (audio came first) every user
-//!   fragment is appended.
-//! - A user turn that starts while the agent is still talking belongs to the next agent turn. It
-//!   becomes final with the current one only when the agent's transcript went on after the user's
-//!   last fragment (the user said something short and the agent kept talking).
-//! - An agent turn is final where its item closes. One that never got audio has no playback to
-//!   end it, so the next user turn closes it.
-//! - Text that provably belongs to a turn that is already final (a user fragment before `T`, an
-//!   agent fragment before the user speech that followed it) is appended to that item, which is
-//!   returned again under the same id. It gets no second final.
+//! - User fragments are collected while the agent talks: both sides may talk at once, and the last
+//!   words of a question often overlap the first words of the answer.
+//! - When the agent turn closes, `E` is the `end_ms` of its last transcript fragment. User
+//!   fragments with `start_ms < E` are the user turn that is now final. Fragments with
+//!   `start_ms >= E` were said after the agent's text ended: they stay open as the next user turn.
+//!   Without times, or when the agent turn has no transcript, every fragment is in the final turn.
+//! - A tool call and the end of the session also make the user turn final.
+//! - An agent turn is final where its item closes.
+//! - Text that belongs to a turn that is already final (a user fragment before `E`, an agent
+//!   fragment before the user speech that followed it) is appended to that item, which is returned
+//!   again under the same id. It gets no second final.
+//!
+//! Limits: words that overlap the agent's speech join the previous user turn, and the user final
+//! comes only at the end of the agent turn or at a tool call. Partials of the next user turn can
+//! therefore precede the final of the previous one.
 
 use std::collections::HashSet;
 
@@ -81,15 +83,28 @@ struct Entry {
     open: bool,
     /// Agent items: the vendor's response end arrived (playback may still be running).
     response_done: bool,
-    /// User items (derived finals): an agent turn started after this one.
-    answered: bool,
-    /// User items (derived finals): `start_ms` of the first agent fragment that followed.
-    reply_start_ms: Option<u64>,
-    /// Agent items: response audio arrived for this item.
-    has_audio: bool,
-    /// Vendor `start_ms` of the first and the last fragment, when the vendor sends one.
+    /// Open user items (derived finals): the fragments the text is made of.
+    fragments: Vec<Fragment>,
+    /// Final user items (derived finals): `E` of the agent turn that was open at that point.
+    closed_before_ms: Option<u64>,
+    /// User items: vendor `start_ms` of the first fragment.
     first_start_ms: Option<u64>,
-    last_start_ms: Option<u64>,
+    /// Agent items: vendor `end_ms` of the last fragment (`E`).
+    last_end_ms: Option<u64>,
+}
+
+struct Fragment {
+    text: String,
+    start_ms: Option<u64>,
+    /// Arrival, ms since the agent started.
+    at: u64,
+}
+
+/// Vendor times of a transcript fragment, ms since the vendor session began.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FragmentTimes {
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
 }
 
 impl Entry {
@@ -101,14 +116,12 @@ impl Entry {
         matches!(self.item, ConversationItem::Agent { .. })
     }
 
-    fn append(&mut self, delta: &str, start_ms: Option<u64>) {
+    fn append(&mut self, delta: &str) {
         if let ConversationItem::User { text, .. } | ConversationItem::Agent { text, .. } =
             &mut self.item
         {
             text.push_str(delta);
         }
-        self.first_start_ms = self.first_start_ms.or(start_ms);
-        self.last_start_ms = start_ms.or(self.last_start_ms);
     }
 }
 
@@ -193,11 +206,10 @@ impl ConversationLog {
             item,
             open,
             response_done: false,
-            answered: false,
-            reply_start_ms: None,
-            has_audio: false,
+            fragments: Vec::new(),
+            closed_before_ms: None,
             first_start_ms: None,
-            last_start_ms: None,
+            last_end_ms: None,
         });
         while self.items.len() > self.max_items {
             self.items.remove(0);
@@ -213,78 +225,92 @@ impl ConversationLog {
         self.items.iter().rposition(|e| e.open && e.is_agent())
     }
 
-    fn close_user(&mut self, i: usize, now: u64) -> Option<ConversationItem> {
+    fn push_user(&mut self, text: &str, now: u64) {
+        let id = self.new_id();
+        self.push(
+            ConversationItem::User {
+                id,
+                text: text.to_string(),
+                started_at_ms: now,
+                ended_at_ms: now,
+                text_source: TextSource::AssembledDeltas,
+            },
+            true,
+        );
+    }
+
+    /// Derived finals: adds a fragment to the open user turn, or starts one.
+    fn add_user_fragment(&mut self, f: Fragment) {
+        let i = match self.open_user() {
+            Some(i) => {
+                self.items[i].append(&f.text);
+                i
+            }
+            None => {
+                self.push_user(&f.text, f.at);
+                self.items.len() - 1
+            }
+        };
         let e = &mut self.items[i];
-        e.open = false;
-        let answered = e.answered;
+        if let ConversationItem::User { ended_at_ms, .. } = &mut e.item {
+            *ended_at_ms = f.at;
+        }
+        e.first_start_ms = e.first_start_ms.or(f.start_ms);
+        e.fragments.push(f);
+    }
+
+    /// Derived finals: the open user turn is final, except its fragments that start at or after
+    /// `agent_end_ms`, which are returned.
+    fn close_user(
+        &mut self,
+        agent_end_ms: Option<u64>,
+    ) -> (Option<ConversationItem>, Vec<Fragment>) {
+        let Some(i) = self.open_user().filter(|_| self.derive_finals) else {
+            return (None, Vec::new());
+        };
+        let e = &mut self.items[i];
+        let (next, turn): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut e.fragments).into_iter().partition(|f| {
+                f.start_ms
+                    .zip(agent_end_ms)
+                    .is_some_and(|(start, end)| start >= end)
+            });
+        let Some(last) = turn.last() else {
+            // Said entirely after the agent's text: the whole turn stays open.
+            e.fragments = next;
+            return (None, Vec::new());
+        };
         if let ConversationItem::User {
             text, ended_at_ms, ..
         } = &mut e.item
         {
-            if text.is_empty() {
-                return None;
-            }
-            if !answered {
-                *ended_at_ms = now;
-            }
+            *text = turn.iter().map(|f| f.text.as_str()).collect();
+            *ended_at_ms = last.at;
         }
-        Some(self.items[i].item.clone())
-    }
-
-    /// Derived finals: agent item `agent` is about to finish, so the user turn it answered is
-    /// final (see the module docs).
-    fn close_answered_user(&mut self, agent: usize, now: u64) -> Option<ConversationItem> {
-        if !self.derive_finals {
-            return None;
-        }
-        let u = self.open_user()?;
-        let (user, reply) = (&self.items[u], &self.items[agent]);
-        let is_final = if u < agent {
-            user.answered
-        } else {
-            !user.answered
-                && user
-                    .last_start_ms
-                    .zip(reply.last_start_ms)
-                    .is_some_and(|(user, agent)| agent > user)
-        };
-        if is_final {
-            self.close_user(u, now)
-        } else {
-            None
-        }
+        e.open = false;
+        e.closed_before_ms = agent_end_ms;
+        (Some(e.item.clone()), next)
     }
 
     /// Derived finals: a tool call makes the user turn that caused it final.
-    pub fn user_turn_done(&mut self, now: u64) -> Vec<ConversationItem> {
-        match self.open_user() {
-            Some(u) if self.derive_finals => self.close_user(u, now).into_iter().collect(),
-            _ => Vec::new(),
+    pub fn user_turn_done(&mut self) -> Vec<ConversationItem> {
+        let (done, _) = self.close_user(None);
+        if done.is_some() {
+            let agent_end_ms = self.open_agent().and_then(|a| self.items[a].last_end_ms);
+            if let Some(u) = self.items.iter().rposition(Entry::is_user) {
+                self.items[u].closed_before_ms = agent_end_ms;
+            }
         }
+        done.into_iter().collect()
     }
 
-    /// Derived finals: a user fragment that starts at `start_ms` is about to be added. Finishes
-    /// the turns it ends: the pending user turn, and an agent turn that never got audio.
-    pub fn user_fragment_starts(
-        &mut self,
-        start_ms: Option<u64>,
-        now: u64,
-    ) -> Vec<ConversationItem> {
-        let mut done = Vec::new();
-        let Some(start) = start_ms.filter(|_| self.derive_finals) else {
-            return done;
-        };
-        if let Some(u) = self.open_user() {
-            let e = &self.items[u];
-            if e.answered && e.reply_start_ms.is_some_and(|t| start >= t) {
-                done.extend(self.close_user(u, now));
-            }
-        }
-        if let Some(a) = self.open_agent() {
-            let e = &self.items[a];
-            if !e.has_audio && e.first_start_ms.is_some_and(|t| start >= t) {
-                done.push(self.close_agent(a, false, now));
-            }
+    /// Finishes agent item `i`. With derived finals the user turn it answered comes first.
+    fn finish_agent(&mut self, i: usize, interrupted: bool, now: u64) -> Vec<ConversationItem> {
+        let (user, next) = self.close_user(self.items[i].last_end_ms);
+        let mut done: Vec<_> = user.into_iter().collect();
+        done.push(self.close_agent(i, interrupted, now));
+        for f in next {
+            self.add_user_fragment(f);
         }
         done
     }
@@ -294,39 +320,34 @@ impl ConversationLog {
     pub fn user_partial(
         &mut self,
         delta: &str,
-        start_ms: Option<u64>,
+        times: FragmentTimes,
         now: u64,
     ) -> Vec<ConversationItem> {
-        if let Some(i) = self.open_user() {
-            self.items[i].append(delta, start_ms);
+        if !self.derive_finals {
+            match self.open_user() {
+                Some(i) => self.items[i].append(delta),
+                None => self.push_user(delta, now),
+            }
             return Vec::new();
         }
-        if self.derive_finals {
-            if delta.is_empty() {
-                return Vec::new();
-            }
+        if delta.is_empty() {
+            return Vec::new();
+        }
+        if self.open_user().is_none() {
             if let Some(i) = self.items.iter().rposition(Entry::is_user) {
-                let reply = self.items[i].reply_start_ms;
-                if start_ms.zip(reply).is_some_and(|(s, t)| s < t) {
-                    self.items[i].append(delta, start_ms);
-                    return vec![self.items[i].item.clone()];
+                let e = &mut self.items[i];
+                let late = times.start_ms.zip(e.closed_before_ms);
+                if late.is_some_and(|(start, end)| start < end) {
+                    e.append(delta);
+                    return vec![e.item.clone()];
                 }
             }
         }
-        let id = self.new_id();
-        self.push(
-            ConversationItem::User {
-                id,
-                text: String::new(),
-                started_at_ms: now,
-                ended_at_ms: now,
-                text_source: TextSource::AssembledDeltas,
-            },
-            true,
-        );
-        if let Some(e) = self.items.last_mut() {
-            e.append(delta, start_ms);
-        }
+        self.add_user_fragment(Fragment {
+            text: delta.to_string(),
+            start_ms: times.start_ms,
+            at: now,
+        });
         Vec::new()
     }
 
@@ -361,26 +382,11 @@ impl ConversationLog {
         vec![item]
     }
 
-    /// Response audio: [`Self::agent_activity`], and the open agent item now has audio.
-    pub fn agent_audio(&mut self, now: u64) -> Vec<ConversationItem> {
-        let done = self.agent_activity(now);
-        if let Some(i) = self.open_agent() {
-            self.items[i].has_audio = true;
-        }
-        done
-    }
-
-    /// First audio or text of a response: finishes an open assembled user item (with derived
-    /// finals it only becomes pending), then starts the agent item when none is open.
+    /// First audio or text of a response: finishes an open assembled user item (not with derived
+    /// finals, see the module docs), then starts the agent item when none is open.
     pub fn agent_activity(&mut self, now: u64) -> Vec<ConversationItem> {
         let mut done = Vec::new();
-        let need_new = match self.open_agent() {
-            None => true,
-            Some(i) => self.items[i].response_done,
-        };
-        // With derived finals only a new agent turn answers the user: activity of a turn that is
-        // already running says nothing about a user who started to talk during it.
-        let open_user = self.open_user().filter(|_| need_new || !self.derive_finals);
+        let open_user = self.open_user().filter(|_| !self.derive_finals);
         if let Some(i) = open_user {
             let empty = matches!(&self.items[i].item, ConversationItem::User { text, .. } if text.is_empty());
             if empty {
@@ -389,14 +395,14 @@ impl ConversationLog {
                 if let ConversationItem::User { ended_at_ms, .. } = &mut self.items[i].item {
                     *ended_at_ms = now;
                 }
-                if self.derive_finals {
-                    self.items[i].answered = true;
-                } else {
-                    self.items[i].open = false;
-                    done.push(self.items[i].item.clone());
-                }
+                self.items[i].open = false;
+                done.push(self.items[i].item.clone());
             }
         }
+        let need_new = match self.open_agent() {
+            None => true,
+            Some(i) => self.items[i].response_done,
+        };
         if need_new {
             let id = self.new_id();
             self.push(
@@ -431,28 +437,24 @@ impl ConversationLog {
         &mut self,
         text: &str,
         is_final: bool,
-        start_ms: Option<u64>,
+        times: FragmentTimes,
         now: u64,
     ) -> Vec<ConversationItem> {
         if self.derive_finals && !is_final {
             if text.is_empty() {
                 return Vec::new();
             }
-            if let Some(i) = self.late_agent_item(start_ms) {
-                self.items[i].append(text, start_ms);
+            if let Some(i) = self.late_agent_item(times.start_ms) {
+                self.items[i].append(text);
                 return vec![self.items[i].item.clone()];
             }
         }
         let done = self.agent_activity(now);
         if let Some(i) = self.open_agent() {
             if !is_final {
-                self.items[i].append(text, start_ms);
-                if self.derive_finals {
-                    if let Some(u) = self.items[..i].iter().rposition(Entry::is_user) {
-                        let u = &mut self.items[u];
-                        u.reply_start_ms = u.reply_start_ms.or(start_ms);
-                    }
-                }
+                let e = &mut self.items[i];
+                e.append(text);
+                e.last_end_ms = times.end_ms.or(e.last_end_ms);
             } else if let ConversationItem::Agent {
                 text: t,
                 text_source,
@@ -549,9 +551,7 @@ impl ConversationLog {
         if require_response_done && !self.items[i].response_done {
             return Vec::new();
         }
-        let mut done: Vec<_> = self.close_answered_user(i, now).into_iter().collect();
-        done.push(self.close_agent(i, false, now));
-        done
+        self.finish_agent(i, false, now)
     }
 
     /// Interruption: finishes every open agent item as interrupted. `current` (the item being
@@ -562,13 +562,8 @@ impl ConversationLog {
         played_ms: u32,
         now: u64,
     ) -> Vec<ConversationItem> {
-        let open: Vec<usize> = (0..self.items.len())
-            .filter(|&i| {
-                self.items[i].open && matches!(self.items[i].item, ConversationItem::Agent { .. })
-            })
-            .collect();
         let mut done = Vec::new();
-        for i in open {
+        while let Some(i) = self.items.iter().position(|e| e.open && e.is_agent()) {
             let is_current = matches!(
                 (&self.items[i].item, current),
                 (ConversationItem::Agent { id, .. }, Some(c)) if id == c
@@ -576,8 +571,7 @@ impl ConversationLog {
             if is_current {
                 self.add_played(i, played_ms);
             }
-            done.extend(self.close_answered_user(i, now));
-            done.push(self.close_agent(i, true, now));
+            done.extend(self.finish_agent(i, true, now));
         }
         done
     }
@@ -587,11 +581,7 @@ impl ConversationLog {
     /// response (already response-done and still playing).
     pub fn agent_end_newest(&mut self, now: u64) -> Vec<ConversationItem> {
         match self.open_agent() {
-            Some(i) if !self.items[i].response_done => {
-                let mut done: Vec<_> = self.close_answered_user(i, now).into_iter().collect();
-                done.push(self.close_agent(i, false, now));
-                done
-            }
+            Some(i) if !self.items[i].response_done => self.finish_agent(i, false, now),
             _ => Vec::new(),
         }
     }
@@ -671,6 +661,12 @@ impl ConversationLog {
     /// Finishes every open item (session end): tools as cancelled, agent as not interrupted.
     pub fn finish_all(&mut self, now: u64) -> Vec<ConversationItem> {
         let mut done = Vec::new();
+        if self.derive_finals {
+            while let Some(i) = self.items.iter().position(|e| e.open && e.is_agent()) {
+                done.extend(self.finish_agent(i, false, now));
+            }
+            done.extend(self.close_user(None).0);
+        }
         let mut empty_users = Vec::new();
         for (i, e) in self.items.iter_mut().enumerate() {
             if !e.open {
@@ -684,9 +680,7 @@ impl ConversationLog {
                         empty_users.push(i);
                         continue;
                     }
-                    if !e.answered {
-                        *ended_at_ms = now;
-                    }
+                    *ended_at_ms = now;
                 }
                 ConversationItem::Agent { ended_at_ms, .. } => *ended_at_ms = now,
                 ConversationItem::ToolCall {

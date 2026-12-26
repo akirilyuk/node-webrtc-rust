@@ -959,21 +959,23 @@ fn events(expected: &[(RealtimeEventKind, &str)]) -> Vec<(RealtimeEventKind, Str
     expected.iter().map(|(k, t)| (*k, t.to_string())).collect()
 }
 
-/// Order seen live: the first output fragment arrives, then one more input fragment that lies
-/// before it on the session timeline.
+/// Timeline seen live (run 51918106647): the answer starts at 4400 ms, before the caller's last
+/// words at 4600 and 4800 ms.
 #[tokio::test]
-async fn late_input_fragment_joins_its_turn_and_each_side_gets_one_final() {
+async fn overlapping_question_and_answer_give_one_final_per_side() {
     use RealtimeEventKind as K;
     use Step::{Send, Wait};
     let got = story(
         vec![
             Send(said("input", "What is", 1000)),
-            Send(said("input", " the the", 1400)),
-            Send(said("output", "It", 5000)),
+            Send(said("input", " the the", 4000)),
+            Send(said("output", "It", 4400)),
             Wait(100),
-            Send(said("input", " weather?", 4600)),
+            Send(said("input", " weather", 4600)),
+            Send(said("output", " is ", 4600)),
             Send(voiced()),
-            Send(said("output", " is  sunny.", 5200)),
+            Send(said("input", " today?", 4800)),
+            Send(said("output", " sunny.", 4800)),
         ],
         Duration::from_millis(1500),
     )
@@ -981,8 +983,8 @@ async fn late_input_fragment_joins_its_turn_and_each_side_gets_one_final() {
     assert_eq!(
         got,
         events(&[
-            (K::UserTranscriptFinal, "What is the the weather?"),
-            (K::ConversationItem, "user: What is the the weather?"),
+            (K::UserTranscriptFinal, "What is the the weather today?"),
+            (K::ConversationItem, "user: What is the the weather today?"),
             (K::AgentTranscriptFinal, "It is  sunny."),
             (K::ConversationItem, "agent: It is  sunny."),
             (K::Closed, ""),
@@ -1030,6 +1032,42 @@ async fn hang_up_mid_reply_still_yields_both_finals_before_closed() {
             (K::ConversationItem, "user: Tell me a story"),
             (K::AgentTranscriptFinal, "Once upon"),
             (K::ConversationItem, "agent: Once upon"),
+            (K::Closed, ""),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn question_during_the_playback_drain_is_a_turn_of_its_own() {
+    use RealtimeEventKind as K;
+    use Step::{Send, Wait};
+    let got = story(
+        vec![
+            Send(said("input", "What time is it?", 1000)),
+            Send(said("output", "Noon.", 3000)),
+            Send(voiced()),
+            Send(voiced()),
+            Wait(100),
+            Send(said("input", "And", 3200)),
+            Wait(1200),
+            Send(said("input", " tomorrow?", 3600)),
+            Send(said("output", "Noon too.", 6000)),
+            Send(voiced()),
+        ],
+        Duration::from_millis(2800),
+    )
+    .await;
+    assert_eq!(
+        got,
+        events(&[
+            (K::UserTranscriptFinal, "What time is it?"),
+            (K::ConversationItem, "user: What time is it?"),
+            (K::AgentTranscriptFinal, "Noon."),
+            (K::ConversationItem, "agent: Noon."),
+            (K::UserTranscriptFinal, "And tomorrow?"),
+            (K::ConversationItem, "user: And tomorrow?"),
+            (K::AgentTranscriptFinal, "Noon too."),
+            (K::ConversationItem, "agent: Noon too."),
             (K::Closed, ""),
         ])
     );

@@ -43,9 +43,11 @@ protocol, `gpt-live-*` models the Live protocol.
   `AgentSpeakingEnd`.
 - Transcripts are deltas only, and Live marks no completed turn, so nwr derives one
   `UserTranscriptFinal` and one `AgentTranscriptFinal` per turn (`emits_transcript_finals` is
-  false). It groups the fragments by their `start_ms`, not by arrival order or silence. A user turn
-  is final when the caller's next turn starts, a tool is called, the agent's turn ends or the
-  session ends. An agent turn is final when its playback ends or the session does.
-- Known limit: when the caller and the agent talk at the same time, one turn can be split into two
-  finals.
+  false). User fragments are collected while the agent talks, because the end of a question often
+  overlaps the start of the answer. When the agent's turn closes, fragments that start before the
+  `end_ms` of its last transcript fragment are the finished user turn, and later ones start the next
+  turn. A tool call and the end of the session also finish the user turn. An agent turn is final
+  when its playback ends or the session does.
+- Known limits: words the caller says over the agent's speech join the previous user turn, and the
+  user final arrives only at the end of the agent's turn or at a tool call.
 - Live tests: `S2S_OPENAI_LIVE_REQUIRED=1` turns a missing key into a failure.

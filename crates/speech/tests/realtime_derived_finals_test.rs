@@ -139,49 +139,114 @@ async fn one_final_per_side_with_the_exact_text_before_its_item() {
     assert_eq!(h.story(), ["closed"], "no second final at session end");
 }
 
-/// CI run 51847453826: the first output fragment came at +5353 ms, the last input fragment at
-/// +5545 ms.
+const PHRASE_STARTS: [u64; 8] = [1600, 1800, 2200, 2600, 3200, 3400, 3600, 4000];
+
+/// Fragment times of CI run 51918106647: the answer starts at 4400, before the caller's last words
+/// (4600 and 4800 with `gpt-live-1.2`, 4600 with `gpt-live-1.1`).
 #[tokio::test(start_paused = true)]
-async fn user_fragment_before_t_joins_the_pending_turn() {
-    let mut h = harness(false).await;
-    h.user("What is the", 1000);
-    h.agent("It is", 5000);
-    h.settle().await;
-    h.user(" weather?", 4999);
-    h.audio(200);
-    h.playback_ends().await;
-    assert_eq!(
-        h.story(),
-        [
-            "U:What is the weather?",
-            "u:What is the weather?",
-            "A:It is",
-            "a:It is"
-        ]
-    );
+async fn live_timelines_give_one_user_final_with_the_full_text() {
+    use S2sSpeaker::{Agent, User};
+    let v12 = [
+        (Agent, 4400),
+        (User, 4600),
+        (Agent, 4600),
+        (User, 4800),
+        (Agent, 4800),
+        (Agent, 5000),
+        (Agent, 5200),
+    ];
+    let v11 = [(Agent, 4400), (User, 4600), (Agent, 4600)];
+    for overlap in [&v12[..], &v11[..]] {
+        let mut h = harness(false).await;
+        let (mut user, mut agent) = (String::new(), String::new());
+        let phrase = PHRASE_STARTS.iter().map(|at| (User, *at));
+        for (speaker, at) in phrase.chain(overlap.iter().copied()) {
+            let text = format!(" w{at}");
+            match speaker {
+                User => user.push_str(&text),
+                Agent => agent.push_str(&text),
+            }
+            h.said(speaker, &text, at);
+            if speaker == Agent {
+                h.audio(200);
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        h.playback_ends().await;
+        h.agent.stop().await.unwrap();
+        assert_eq!(
+            h.story(),
+            [
+                format!("U:{user}"),
+                format!("u:{user}"),
+                format!("A:{agent}"),
+                format!("a:{agent}"),
+                "closed".into(),
+            ]
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]
-async fn user_fragment_at_t_starts_the_next_turn() {
+async fn question_after_the_agent_text_but_before_playback_drains_is_its_own_turn() {
     let mut h = harness(false).await;
     h.user("first", 1000);
-    h.audio(1000);
     h.agent("reply", 5000);
-    h.user("second", 5000);
+    h.audio(1000);
     h.settle().await;
-    assert_eq!(h.story(), ["U:first", "u:first"]);
-    // The agent keeps talking over it, then the caller goes on: still one turn.
-    h.audio(100);
-    h.user(" part", 5400);
+    // E is 5200: the first words overlap the reply, the rest is a new question.
+    h.user(" question", 5199);
+    h.user("and", 5200);
+    h.user(" the second", 5600);
+    h.settle().await;
+    assert!(
+        h.story().is_empty(),
+        "final only when the agent turn closes"
+    );
     h.playback_ends().await;
-    assert_eq!(h.story(), ["A:reply", "a:reply"]);
+    assert_eq!(
+        h.story(),
+        ["U:first question", "u:first question", "A:reply", "a:reply"]
+    );
+    h.user(" one?", 6000);
     h.agent("answer", 9000);
     h.audio(100);
     h.playback_ends().await;
     assert_eq!(
         h.story(),
-        ["U:second part", "u:second part", "A:answer", "a:answer"]
+        [
+            "U:and the second one?",
+            "u:and the second one?",
+            "A:answer",
+            "a:answer"
+        ]
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn hang_up_during_playback_also_finalises_the_next_question() {
+    let mut h = harness(false).await;
+    h.user("first", 1000);
+    h.agent("reply", 5000);
+    h.audio(5000);
+    h.user("second", 5300);
+    h.settle().await;
+    h.agent.stop().await.unwrap();
+    assert_eq!(
+        h.story(),
+        ["U:first", "u:first", "A:reply", "a:reply", "U:second", "u:second", "closed"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_turn_without_transcript_ends_the_whole_user_turn() {
+    let mut h = harness(false).await;
+    h.user("one", 1000);
+    h.audio(200);
+    h.settle().await;
+    h.user(" more", 9000);
+    h.playback_ends().await;
+    assert_eq!(h.story(), ["U:one more", "u:one more", "a:"]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -233,7 +298,6 @@ async fn audio_before_the_first_output_transcript_keeps_the_turn_pending() {
     h.user("What is", 1000);
     h.audio(300);
     h.settle().await;
-    // T is unknown, so any start time is appended.
     h.user(" the weather?", 4000);
     h.settle().await;
     assert!(h.story().is_empty());
@@ -359,21 +423,6 @@ async fn text_of_a_finished_turn_updates_its_item_without_a_second_final() {
     h.playback_ends().await;
     assert_eq!(h.story(), ["U:two", "u:two", "A:next", "a:next"]);
     assert_eq!(h.agent.conversation().len(), 4);
-}
-
-#[tokio::test(start_paused = true)]
-async fn agent_text_without_audio_is_final_when_the_user_speaks_again() {
-    let mut h = harness(false).await;
-    h.user("one", 1000);
-    h.agent("silent reply", 3000);
-    h.playback_ends().await;
-    assert!(h.story().is_empty());
-    h.user("two", 8000);
-    h.settle().await;
-    assert_eq!(
-        h.story(),
-        ["U:one", "u:one", "A:silent reply", "a:silent reply"]
-    );
 }
 
 /// The vendor's own user final can arrive after the reply started and closed the assembled item.

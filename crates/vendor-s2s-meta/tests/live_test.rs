@@ -105,6 +105,13 @@ impl Finals {
         !self.user.is_empty() && !self.agent.is_empty()
     }
 
+    /// One question and one answer: exactly one final per side.
+    fn assert_one_each(&self) {
+        self.assert_both();
+        assert_eq!(self.user.len(), 1, "user transcript finals");
+        assert_eq!(self.agent.len(), 1, "agent transcript finals");
+    }
+
     fn assert_both(&self) {
         for (side, finals) in [("user", &self.user), ("agent", &self.agent)] {
             assert!(!finals.is_empty(), "no {side} transcript final");
@@ -168,6 +175,14 @@ async fn answer_round(model: Option<&str>) {
     feeder.abort();
     let stopped = Instant::now();
     agent.stop().await.expect("stop");
+    while let Ok(ev) = events.try_recv() {
+        finals.record(&ev);
+    }
+    println!(
+        "{ID} finals: user {}, agent {}",
+        finals.user.len(),
+        finals.agent.len()
+    );
     assert!(
         stopped.elapsed() < Duration::from_millis(2500),
         "stop took {:?}",
@@ -180,7 +195,7 @@ async fn answer_round(model: Option<&str>) {
         capture.voiced_ms()
     );
     assert!(!transcript.trim().is_empty(), "empty agent transcript");
-    finals.assert_both();
+    finals.assert_one_each();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

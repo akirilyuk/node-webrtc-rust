@@ -21,7 +21,7 @@ use tokio::time::Instant;
 use crate::agent::{voice_debug, PcmWriter};
 use crate::error::{SpeechError, SpeechResult};
 use crate::pcm::{MonoToStereo48k, Stereo48kToMono};
-use crate::realtime_conversation::{ConversationItem, ConversationLog};
+use crate::realtime_conversation::{ConversationItem, ConversationLog, FragmentTimes};
 use crate::realtime_events::{RealtimeEvent, RealtimeEventBus, RealtimeEventKind};
 use crate::registry::VendorRegistry;
 use crate::s2s::{PlaybackReport, S2sOutput, S2sProvider, S2sSessionConfig, S2sSpeaker};
@@ -359,7 +359,7 @@ impl Inner {
         if lk(&self.pending).contains_key(&call_id) {
             return;
         }
-        self.log_op(|log, now| log.user_turn_done(now));
+        self.log_op(|log, _| log.user_turn_done());
         let mut ev = RealtimeEvent::new(RealtimeEventKind::ToolCall);
         ev.call_id = Some(call_id.clone());
         ev.name = Some(name.clone());
@@ -457,28 +457,24 @@ impl Inner {
         self.enqueue_full_frames(st);
     }
 
-    fn on_user_transcript(&self, text: &str, is_final: bool, start_ms: Option<u64>) {
+    fn on_user_transcript(&self, text: &str, is_final: bool, times: FragmentTimes) {
         if is_final {
             self.emit_transcript(RealtimeEventKind::UserTranscriptFinal, text, true);
             self.log_op(|log, now| log.user_final(text, now));
             return;
         }
-        if !text.is_empty() {
-            // The turns this fragment ends are reported before the fragment itself.
-            self.log_op(|log, now| log.user_fragment_starts(start_ms, now));
-        }
         self.emit_transcript(RealtimeEventKind::UserTranscriptPartial, text, false);
-        self.log_op(|log, now| log.user_partial(text, start_ms, now));
+        self.log_op(|log, now| log.user_partial(text, times, now));
     }
 
-    fn on_agent_transcript(&self, text: &str, is_final: bool, start_ms: Option<u64>) {
+    fn on_agent_transcript(&self, text: &str, is_final: bool, times: FragmentTimes) {
         let kind = if is_final {
             RealtimeEventKind::AgentTranscriptFinal
         } else {
             RealtimeEventKind::AgentTranscriptPartial
         };
         self.emit_transcript(kind, text, is_final);
-        self.log_op(|log, now| log.agent_text(text, is_final, start_ms, now));
+        self.log_op(|log, now| log.agent_text(text, is_final, times, now));
     }
 
     async fn handle_output(
@@ -495,7 +491,7 @@ impl Inner {
             } => {
                 let mut item_id = None;
                 self.log_op(|log, now| {
-                    let done = log.agent_audio(now);
+                    let done = log.agent_activity(now);
                     item_id = log.open_agent_id();
                     done
                 });
@@ -531,20 +527,23 @@ impl Inner {
                 self.enqueue_full_frames(st);
             }
             S2sOutput::UserTranscript { text, is_final } => {
-                self.on_user_transcript(&text, is_final, None)
+                self.on_user_transcript(&text, is_final, FragmentTimes::default())
             }
             S2sOutput::AgentTranscript { text, is_final } => {
-                self.on_agent_transcript(&text, is_final, None)
+                self.on_agent_transcript(&text, is_final, FragmentTimes::default())
             }
             S2sOutput::TimedTranscript {
                 speaker,
                 text,
                 start_ms,
-                ..
-            } => match speaker {
-                S2sSpeaker::User => self.on_user_transcript(&text, false, start_ms),
-                S2sSpeaker::Agent => self.on_agent_transcript(&text, false, start_ms),
-            },
+                end_ms,
+            } => {
+                let times = FragmentTimes { start_ms, end_ms };
+                match speaker {
+                    S2sSpeaker::User => self.on_user_transcript(&text, false, times),
+                    S2sSpeaker::Agent => self.on_agent_transcript(&text, false, times),
+                }
+            }
             S2sOutput::AgentHeard { text, .. } => {
                 self.log_op(|log, _| log.agent_heard(&text));
             }

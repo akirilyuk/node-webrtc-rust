@@ -18,6 +18,7 @@ use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceA
 use node_webrtc_rust_speech::realtime_events::{RealtimeEvent, RealtimeEventKind};
 use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{S2sSessionConfig, S2sTool, S2sVendor};
+use node_webrtc_rust_vendor_live_support::audio::STT_PHRASE;
 use node_webrtc_rust_vendor_live_support::env::live_env;
 use node_webrtc_rust_vendor_live_support::stt_fixture_stereo_48k;
 use node_webrtc_rust_vendor_live_support::vad_gate::silence_stereo_48k;
@@ -28,6 +29,25 @@ const ID: &str = "s2s_openai";
 /// 48 kHz stereo s16le, 20 ms.
 const FRAME_BYTES: usize = 3840;
 const OVERALL: Duration = Duration::from_secs(60);
+
+/// Live decides itself when to delegate, and only a delegation can call a tool. The prompting guide
+/// (https://developers.openai.com/api/docs/guides/live-prompting.md#delegation) says to steer that
+/// with a `Delegation policy` section: "GPT-Live uses this list to decide which requests to hand
+/// off". The fixture phrase is a statement, not a request, so the policy names that case.
+const TOOL_INSTRUCTIONS: &str = "You are a test agent that tells the time.
+
+Delegation policy:
+Backend tools:
+- get_time: returns the current time.
+
+Delegate to the backend when:
+- The user says anything at all, including a statement that is not a question.
+
+Do not delegate when:
+- The backend has already returned the time.
+
+Delegate to the backend before giving an answer that depends on backend work.
+Do not guess the result while waiting. When the result arrives, say the time in one short sentence.";
 
 fn live_key() -> Option<String> {
     live_env(ID, &["OPENAI_API_KEY"]).map(|mut env| env.remove("OPENAI_API_KEY").expect("key"))
@@ -79,6 +99,8 @@ struct Diag {
     error_codes: Vec<String>,
     /// Live transcript deltas in arrival order: side and session times, never the text.
     fragments: Vec<String>,
+    /// Last usage report (numbers only): shows how much input audio the vendor counted.
+    usage: Option<String>,
 }
 
 impl Diag {
@@ -92,6 +114,7 @@ impl Diag {
             lagged: 0,
             error_codes: Vec::new(),
             fragments: Vec::new(),
+            usage: None,
         }
     }
 
@@ -100,6 +123,9 @@ impl Diag {
         if ev.kind == RealtimeEventKind::Error {
             self.error_codes
                 .push(ev.code.clone().unwrap_or_else(|| "?".into()));
+        }
+        if ev.kind == RealtimeEventKind::Usage {
+            self.usage = ev.json.clone();
         }
         if ev.kind != RealtimeEventKind::VendorEvent {
             return;
@@ -128,7 +154,8 @@ impl Diag {
         let at = self.started.elapsed().as_millis();
         if let Some(start) = v.get("start_ms").and_then(|s| s.as_u64()) {
             let side = ty.trim_start_matches("session.").trim_end_matches(".delta");
-            self.fragments.push(format!("+{at}ms {side} start {start}"));
+            let end = v.get("end_ms").and_then(|e| e.as_u64()).unwrap_or(0);
+            self.fragments.push(format!("+{at}ms {side} {start}-{end}"));
         }
         match self.vendor_types.last_mut() {
             Some((last, n, _)) if *last == ty => *n += 1,
@@ -146,6 +173,7 @@ impl Diag {
             self.lagged
         );
         println!("{test} diag error codes: {:?}", self.error_codes);
+        println!("{test} diag usage: {:?}", self.usage);
         println!("{test} diag fragments: {:?}", self.fragments);
         for (ty, n, at) in &self.vendor_types {
             println!("{test} diag vendor +{at}ms {ty} x{n}");
@@ -216,8 +244,29 @@ impl Finals {
         }
     }
 
+    /// Counts, and whether the caller's words arrived complete; never the text.
+    fn print(&self) {
+        let words = |t: &str| -> String {
+            let t = t.to_lowercase();
+            t.chars().filter(|c| c.is_alphanumeric()).collect()
+        };
+        println!(
+            "{ID} finals: user {}, agent {}; user text is the whole fixture phrase: {}",
+            self.user.len(),
+            self.agent.len(),
+            words(&self.user.concat()) == words(STT_PHRASE)
+        );
+    }
+
     fn both(&self) -> bool {
         !self.user.is_empty() && !self.agent.is_empty()
+    }
+
+    /// One question and one answer: exactly one final per side.
+    fn assert_one_each(&self) {
+        self.assert_both();
+        assert_eq!(self.user.len(), 1, "user transcript finals");
+        assert_eq!(self.agent.len(), 1, "agent transcript finals");
     }
 
     fn assert_both(&self) {
@@ -287,6 +336,11 @@ async fn answer_round(model: Option<&str>) {
     diag.print(&format!("{ID} {}", model.unwrap_or("default")), &capture);
     let stopped = Instant::now();
     agent.stop().await.expect("stop");
+    while let Ok(ev) = events.try_recv() {
+        finals.record(&ev);
+        partials.record_partial(&ev);
+    }
+    finals.print();
     assert!(
         stopped.elapsed() < Duration::from_millis(2500),
         "stop took {:?}",
@@ -299,18 +353,8 @@ async fn answer_round(model: Option<&str>) {
         capture.voiced_ms()
     );
     assert!(!transcript.trim().is_empty(), "empty agent transcript");
-    finals.assert_both();
     if model.is_some_and(|m| m.starts_with("gpt-live")) {
         // Finals derived from the deltas: together they hold every fragment, in order.
-        while let Ok(ev) = events.try_recv() {
-            finals.record(&ev);
-            partials.record_partial(&ev);
-        }
-        println!(
-            "{ID} finals: user {}, agent {}",
-            finals.user.len(),
-            finals.agent.len()
-        );
         assert!(
             finals.user.concat() == partials.user.concat(),
             "user finals do not hold the full text"
@@ -320,6 +364,7 @@ async fn answer_round(model: Option<&str>) {
             "agent finals do not hold the full text"
         );
     }
+    finals.assert_one_each();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -336,11 +381,7 @@ async fn s2s_openai_live_11_live() {
 async fn s2s_openai_live_tool_live() {
     let Some(key) = live_key() else { return };
     let capture = Arc::new(Capture::default());
-    let mut cfg = base_config(
-        &key,
-        Some("gpt-live-1.2"),
-        "Always call get_time before answering, then say the time.",
-    );
+    let mut cfg = base_config(&key, Some("gpt-live-1.2"), TOOL_INSTRUCTIONS);
     cfg.tools = vec![S2sTool {
         name: "get_time".into(),
         description: "Returns the current time".into(),
@@ -399,6 +440,10 @@ async fn s2s_openai_live_tool_live() {
     feeder.abort();
     diag.print(&format!("{ID} tool"), &capture);
     agent.stop().await.expect("stop");
+    while let Ok(ev) = events.try_recv() {
+        finals.record(&ev);
+    }
+    finals.print();
     assert!(called, "no ToolCall event");
     assert!(
         ended_after_result,
@@ -408,9 +453,6 @@ async fn s2s_openai_live_tool_live() {
         capture.voiced_ms() > audio_at_result.unwrap_or(0),
         "no agent audio after the tool result"
     );
-    while let Ok(ev) = events.try_recv() {
-        finals.record(&ev);
-    }
     assert!(
         user_final_before_call,
         "no user transcript final before the tool call"

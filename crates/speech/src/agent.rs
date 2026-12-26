@@ -101,12 +101,15 @@ const STOP_PUMP_WAIT_MS: u64 = 500;
 /// The STT result pump of one session.
 struct SttPump {
     join: tokio::task::JoinHandle<()>,
-    /// Set before the pump is aborted: a poll that is already running then drops its result
-    /// instead of applying it to the next session. Read under the `inner` lock.
+    /// Set when the pump no longer belongs to a running session: by `stop()` once a poll has
+    /// outlived the wait for it, and when `start` replaces a pump. A poll that still runs then
+    /// drops its result instead of applying it to the next session. A result applied while
+    /// `stop()` waits is kept. Read under the `inner` lock.
     ended: Arc<AtomicBool>,
 }
 
 impl SttPump {
+    /// Aborts a pump that is replaced: whatever it still holds is dropped.
     fn abort(&self) {
         self.ended.store(true, Ordering::SeqCst);
         self.join.abort();
@@ -2536,11 +2539,12 @@ impl VoiceAgent {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        let mut outlived = None;
         if let Some(pump) = pump {
-            pump.abort();
+            pump.join.abort();
             // The abort does not interrupt a poll that is already running: wait until it ended, so
-            // the result it holds is not applied to the state `stop` resets next. A poll that
-            // outlives this wait drops its result (`SttPump::ended`).
+            // the result it holds is applied before `stop` resets the state. Only a poll that
+            // outlives this wait drops its result (`SttPump::ended`, set below).
             if tokio::time::timeout(
                 std::time::Duration::from_millis(STOP_PUMP_WAIT_MS),
                 pump.join,
@@ -2549,9 +2553,14 @@ impl VoiceAgent {
             .is_err()
             {
                 eprintln!("[speech] stt result pump did not end within {STOP_PUMP_WAIT_MS} ms");
+                outlived = Some(pump.ended);
             }
         }
-        self.inner.lock().await.closing.clear();
+        let mut inner = self.inner.lock().await;
+        if let Some(ended) = outlived {
+            ended.store(true, Ordering::SeqCst);
+        }
+        inner.closing.clear();
     }
 
     async fn ensure_tts_drain_worker(&self) {

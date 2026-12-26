@@ -11,12 +11,14 @@ use std::time::Instant;
 use async_trait::async_trait;
 use bytes::Bytes;
 use node_webrtc_rust_speech::config::{
-    SendTextToTtsOptions, SttVendor, TtsConfig, TtsVendor, VadConfig, VoiceAgentConfig,
+    LanguageIdConfig, SendTextToTtsOptions, SttVendor, TtsConfig, TtsVendor, VadConfig,
+    VoiceAgentConfig,
 };
 use node_webrtc_rust_speech::error::SpeechError;
 use node_webrtc_rust_speech::events::{SpeechEvent, SpeechEventKind};
 use node_webrtc_rust_speech::pipeline::{
-    SttProvider, SttTranscript, TtsAudioChunk, TtsProgressiveSink, TtsProvider, VendorFactory,
+    LanguageIdProvider, LanguageIdResult, SttProvider, SttTranscript, TtsAudioChunk,
+    TtsProgressiveSink, TtsProvider, VendorFactory,
 };
 use node_webrtc_rust_speech::{PcmWriter, SpeechResult, VendorRegistry, VoiceAgent};
 use node_webrtc_rust_vendor_mock::MockFactory;
@@ -50,6 +52,8 @@ struct Script {
     /// Taken by the next synthesis: it streams its audio as one chunk, waits for this, then
     /// streams the same audio again as a second chunk.
     second_tts_chunk: Option<Arc<Notify>>,
+    /// Language-ID identify calls so far.
+    lid_calls: usize,
     /// The next this many provider `start` calls fail.
     fail_starts: usize,
     /// Bytes pushed to every provider so far.
@@ -151,6 +155,23 @@ impl TtsProvider for ScriptedTts {
     }
 }
 
+/// Says `en` and counts its calls in `Script::lid_calls`.
+struct ScriptedLanguageId {
+    script: Arc<Mutex<Script>>,
+}
+
+#[async_trait]
+impl LanguageIdProvider for ScriptedLanguageId {
+    async fn identify(
+        &self,
+        _pcm: Bytes,
+        _sample_rate: u32,
+    ) -> SpeechResult<Option<LanguageIdResult>> {
+        self.script.lock().unwrap().lid_calls += 1;
+        Ok(Some(LanguageIdResult::new("en")))
+    }
+}
+
 struct ScriptedFactory {
     script: Arc<Mutex<Script>>,
 }
@@ -170,6 +191,14 @@ impl VendorFactory for ScriptedFactory {
             script: Arc::clone(&self.script),
             mock: MockFactory.create_tts(config)?,
         }))
+    }
+    fn create_language_id(
+        &self,
+        _config: &LanguageIdConfig,
+    ) -> SpeechResult<Option<Box<dyn LanguageIdProvider>>> {
+        Ok(Some(Box::new(ScriptedLanguageId {
+            script: Arc::clone(&self.script),
+        })))
     }
 }
 
@@ -220,15 +249,24 @@ struct Rig {
 
 /// An attached agent that is not started yet.
 async fn attached_rig() -> Rig {
+    attached_rig_with_config(agent_config()).await
+}
+
+/// Like `attached_rig`, with the given config.
+async fn attached_rig_with_config(config: VoiceAgentConfig) -> Rig {
     let writer: PcmWriter = Arc::new(|_pcm, _ms| {
         tokio::task::block_in_place(|| std::thread::sleep(Duration::from_millis(4)));
         Ok(())
     });
-    attached_rig_with_writer(writer).await
+    build_rig(config, writer).await
 }
 
 /// Like `attached_rig`, with the given PCM writer.
 async fn attached_rig_with_writer(writer: PcmWriter) -> Rig {
+    build_rig(agent_config(), writer).await
+}
+
+async fn build_rig(config: VoiceAgentConfig, writer: PcmWriter) -> Rig {
     let script = Arc::new(Mutex::new(Script::default()));
     let mut registry = VendorRegistry::new();
     let factory = Arc::new(ScriptedFactory {
@@ -236,7 +274,7 @@ async fn attached_rig_with_writer(writer: PcmWriter) -> Rig {
     });
     registry.register_stt(SttVendor::LocalSherpa, factory.clone());
     registry.register_tts(TtsVendor::Mock, factory);
-    let agent = VoiceAgent::new(agent_config(), Arc::new(registry)).unwrap();
+    let agent = VoiceAgent::new(config, Arc::new(registry)).unwrap();
     let events = agent.subscribe_events();
     agent.attach(Arc::new(|| Ok(None)), writer).await.unwrap();
     Rig {
@@ -463,6 +501,10 @@ impl Rig {
         assert!(self.agent.wait_stt_idle(Duration::from_secs(10)).await);
         self.wait_kind_since(base, SpeechEventKind::UserSpeechFinal)
             .await;
+    }
+
+    fn lid_calls(&self) -> usize {
+        self.script.lock().unwrap().lid_calls
     }
 
     fn pushed_bytes(&self) -> usize {
@@ -754,13 +796,25 @@ impl Rig {
     /// The pump holds a result of session 1. Ends that session, starts the next one and lets the
     /// held poll run to its end inside it. Returns the log index of the new session's start.
     async fn release_stale_pump_in_the_new_session(&mut self, gate: &PumpGate) -> usize {
+        let base = self.start_next_to_a_stale_pump(gate).await;
+        self.end_stale_pump(gate).await;
+        base
+    }
+
+    /// Ends session 1 and starts the next one while the pump still holds its result. Returns the
+    /// log index of the new session's start.
+    async fn start_next_to_a_stale_pump(&mut self, gate: &PumpGate) -> usize {
         gate.wait_taken().await;
         self.agent.stop().await.unwrap();
         self.script.lock().unwrap().final_on_finalize = None;
         self.agent.start(None).await.unwrap();
         self.agent.set_stt_result_taken_hook(None);
         self.drain();
-        let base = self.log.len();
+        self.log.len()
+    }
+
+    /// Lets the held pump poll go on and waits until it has ended.
+    async fn end_stale_pump(&mut self, gate: &PumpGate) {
         // A pump poll holds a strong reference to the agent while it handles a result. The only
         // other one is the rig's, so a count of 1 means that the old poll has ended.
         assert!(
@@ -774,7 +828,6 @@ impl Rig {
             sleep(Duration::from_millis(1)).await;
         }
         self.drain();
-        base
     }
 
     /// Nothing of the ended session was emitted since `base`, and a turn gets its own final only.
@@ -1034,5 +1087,113 @@ async fn stale_drain_worker_writes_no_frame_in_the_new_session() {
         "frames the old worker wrote in the new session"
     );
     rig.assert_new_reply_plays_to_its_end(base).await;
+    rig.agent.stop().await.unwrap();
+}
+
+/// `stop()` waits a bounded time for the result the pump is applying: a final the pump holds when
+/// `stop()` is called, and applies within that bound, is still emitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stop_keeps_a_final_the_pump_applies_within_its_bound() {
+    let mut rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    let gate = Arc::new(PumpGate::default());
+    let _release = release_pump_on_drop(&gate);
+    gate.install(&rig.agent);
+    rig.script.lock().unwrap().final_on_finalize = Some("last words".into());
+    rig.feed(&loud_stereo_frame(), 20).await;
+    rig.feed(&silent_stereo_frame(), 30).await;
+    gate.wait_taken().await;
+
+    let agent = Arc::clone(&rig.agent);
+    let mut stop = tokio::spawn(async move { agent.stop().await });
+    // Well below the 500 ms `stop()` waits for the pump, so a loaded host does not release late.
+    let returned = tokio::time::timeout(Duration::from_millis(100), &mut stop).await;
+    assert!(returned.is_err(), "stop() waits for the pump: {returned:?}");
+    gate.release();
+    stop.await.unwrap().unwrap();
+
+    rig.drain();
+    let results: Vec<_> = rig
+        .log
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                SpeechEventKind::UserSpeechFinal | SpeechEventKind::UserSttNotFound
+            )
+        })
+        .map(|e| (e.kind, e.text.clone()))
+        .collect();
+    assert_eq!(
+        results,
+        vec![(
+            SpeechEventKind::UserSpeechFinal,
+            Some("last words".to_string())
+        )]
+    );
+}
+
+/// Like the stale pump tests above with an applied STT config swap: the new session reports none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_pump_config_swap_is_not_reported_in_the_new_session() {
+    let mut rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    let gate = Arc::new(PumpGate::default());
+    let _release = release_pump_on_drop(&gate);
+    gate.install(&rig.agent);
+    let agent = Arc::clone(&rig.agent);
+    let update = tokio::spawn(async move { agent.update_stt_config(swapped_stt_config()).await });
+
+    let base = rig.release_stale_pump_in_the_new_session(&gate).await;
+    update.await.unwrap().unwrap();
+    rig.assert_clean_new_session(base).await;
+    rig.agent.stop().await.unwrap();
+}
+
+/// A stale final that names no utterance does not count as the end of what the user says in the
+/// new session: language ID runs once, after the user stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_pump_keyless_final_does_not_start_language_id_in_the_new_session() {
+    let mut config = agent_config();
+    config.language_id = Some(LanguageIdConfig {
+        enabled: Some(true),
+        model_path: Some("/fake/lid-model".into()),
+        allowlist: None,
+        allowlist_max_gap: None,
+        allowlist_min_margin: None,
+        report_out_of_set: None,
+        min_speech_ms: Some(200),
+        continuous: None,
+        lid_max_clip_ms: None,
+        lid_gate_max_wait_ms: None,
+        timing: None,
+        tts_exclusion: Some(true),
+    });
+    let mut rig = attached_rig_with_config(config).await;
+    rig.agent.start(None).await.unwrap();
+    let gate = Arc::new(PumpGate::default());
+    let _release = release_pump_on_drop(&gate);
+    gate.install(&rig.agent);
+    rig.feed(&loud_stereo_frame(), 20).await;
+    rig.script.lock().unwrap().final_next = Some("old words".into());
+    rig.feed(&loud_stereo_frame(), 5).await;
+
+    let base = rig.start_next_to_a_stale_pump(&gate).await;
+    rig.script.lock().unwrap().final_on_finalize = Some("new words".into());
+    rig.feed(&loud_stereo_frame(), 20).await;
+    assert_eq!(rig.lid_calls(), 0);
+    rig.end_stale_pump(&gate).await;
+    // The user goes on speaking.
+    rig.feed(&loud_stereo_frame(), 5).await;
+    assert_eq!(
+        rig.lid_calls(),
+        0,
+        "the old final started language ID while the user speaks"
+    );
+    rig.feed(&silent_stereo_frame(), 30).await;
+    rig.wait_kind_since(base, SpeechEventKind::UserSpeechFinal)
+        .await;
+    assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
+    assert_eq!(rig.lid_calls(), 1);
     rig.agent.stop().await.unwrap();
 }

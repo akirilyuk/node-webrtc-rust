@@ -16,6 +16,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use node_webrtc_rust_speech::error::SpeechError;
 use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceAgentConfig};
+use node_webrtc_rust_speech::realtime_events::RealtimeEventKind;
 use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{
     S2sFactory, S2sOutput, S2sProvider, S2sSessionConfig, S2sTool, S2sVendor,
@@ -213,6 +214,7 @@ async fn bidi_handshake_url_key_and_setup_body() {
     assert_eq!(p.input_format().sample_rate, 16000);
     assert!(p.needs_continuous_input());
     assert!(p.emits_response_end());
+    assert!(!p.emits_transcript_finals());
     p.close().await.unwrap();
 }
 
@@ -741,6 +743,7 @@ async fn duplex_handshake_header_and_create_frame() {
     assert_eq!(p.input_format().sample_rate, 16000);
     assert!(p.needs_continuous_input());
     assert!(!p.emits_response_end());
+    assert!(p.emits_transcript_finals());
     p.close().await.unwrap();
 }
 
@@ -1127,4 +1130,98 @@ fn factory_rejects_unknown_model_and_other_vendors() {
     let mut c = S2sSessionConfig::new(S2sVendor::Gemini);
     c.api_key = Some(KEY.into());
     assert!(GeminiS2sFactory.create(&c).is_ok(), "default model");
+}
+
+/// Runs the frames a mock sends through a `RealtimeVoiceAgent` and returns every transcript final
+/// and conversation item (`user:` / `agent:`) in order, up to `Closed` after `stop`.
+async fn finals_of(model: &str, frames: Vec<Value>) -> Vec<String> {
+    let duplex = model == DUPLEX;
+    let frames = Arc::new(Mutex::new(Some(frames)));
+    let mock = start(move |mut ws| {
+        let frames = frames.lock().unwrap().take().unwrap();
+        async move {
+            if duplex {
+                duplex_handshake(&mut ws).await;
+            } else {
+                bidi_handshake(&mut ws).await;
+            }
+            for f in frames {
+                send(&mut ws, f).await;
+            }
+            while let Some(Ok(_)) = ws.next().await {}
+        }
+    })
+    .await;
+    let mut registry = VendorRegistry::new();
+    registry.register_s2s(S2sVendor::Gemini, Arc::new(GeminiS2sFactory));
+    let agent = RealtimeVoiceAgent::new(
+        RealtimeVoiceAgentConfig::new(cfg(&mock.endpoint, model)),
+        Arc::new(registry),
+    );
+    agent.attach(Arc::new(|_, _| Ok(())));
+    let mut events = agent.subscribe_events();
+    agent.start().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    agent.stop().await.unwrap();
+    let mut out = Vec::new();
+    while let Ok(ev) = events.try_recv() {
+        match (ev.kind, ev.item) {
+            (RealtimeEventKind::UserTranscriptFinal, _) => {
+                out.push(format!("U:{}", ev.text.unwrap()))
+            }
+            (RealtimeEventKind::AgentTranscriptFinal, _) => {
+                out.push(format!("A:{}", ev.text.unwrap()))
+            }
+            (RealtimeEventKind::Closed, _) => out.push("closed".into()),
+            _ => {}
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn bidi_turn_gets_one_derived_final_per_side() {
+    let content = |c: Value| json!({"serverContent": c});
+    let got = finals_of(
+        BIDI,
+        vec![
+            content(json!({"inputTranscription": {"text": "what"}})),
+            content(json!({"modelTurn": {"parts": [{"inlineData": {
+                "mimeType": "audio/pcm;rate=24000", "data": b64(&[1; 4800])}}]}})),
+            content(json!({"outputTranscription": {"text": "It is"}})),
+            content(json!({"inputTranscription": {"text": " time"}})),
+            content(json!({"outputTranscription": {"text": " noon"}})),
+            content(json!({"generationComplete": true})),
+            content(json!({"turnComplete": true})),
+        ],
+    )
+    .await;
+    assert_eq!(got, ["U:what time", "A:It is noon", "closed"]);
+}
+
+#[tokio::test]
+async fn duplex_transcript_stop_is_the_final() {
+    let start = |id: &str, source: &str| json!({"event_type": "output.transcript.start", "transcript_id": id, "source": source});
+    let delta = |id: &str, text: &str, kind: &str| json!({"event_type": "output.transcript.delta", "transcript_id": id, "text": text, "transcription_type": kind});
+    let stop = |id: &str| json!({"event_type": "output.transcript.stop", "transcript_id": id});
+    let got = finals_of(
+        DUPLEX,
+        vec![
+            start("u", "user"),
+            start("m", "model"),
+            delta("u", "wat", "interim"),
+            delta("u", "what", "final"),
+            delta("m", "It is", "final"),
+            delta("u", " time", "final"),
+            stop("u"),
+            delta("m", " noon", "final"),
+            stop("m"),
+            // Nothing but interim text: no final.
+            start("x", "user"),
+            delta("x", "uh", "interim"),
+            stop("x"),
+        ],
+    )
+    .await;
+    assert_eq!(got, ["U:what time", "A:It is noon", "closed"]);
 }

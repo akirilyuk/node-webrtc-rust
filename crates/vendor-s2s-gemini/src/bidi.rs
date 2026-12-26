@@ -85,6 +85,14 @@ impl Protocol for Bidi {
         true
     }
 
+    /// `BidiGenerateContentTranscription` has no field that marks the end of a transcription, and
+    /// input transcriptions are "sent independently of the other server messages and there is no
+    /// guaranteed ordering" (https://aistudio.google.com/api-reference/live), so the agent derives
+    /// the finals.
+    fn emits_transcript_finals(&self) -> bool {
+        false
+    }
+
     fn url(&self) -> String {
         format!("{}{PATH}?key={}", self.base, url_encode(&self.key))
     }

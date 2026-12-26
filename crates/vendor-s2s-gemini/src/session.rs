@@ -93,11 +93,19 @@ pub(crate) fn redact(v: &Value) -> String {
     v.to_string()
 }
 
+/// One open Live Interactions transcript.
+pub(crate) struct Transcript {
+    /// `source` is `user` (else `model`).
+    pub is_user: bool,
+    /// The deltas that are not `interim`, joined.
+    pub text: String,
+}
+
 /// Mutable per-session state the protocol modules read while mapping frames.
 pub(crate) struct ProtoState {
     pub user_transcripts: bool,
-    /// Live Interactions: transcript id -> source (`user` | `model`).
-    pub transcripts: HashMap<String, String>,
+    /// Live Interactions: open transcripts by id.
+    pub transcripts: HashMap<String, Transcript>,
     /// Live Interactions: sample rate of the open output audio stream.
     pub out_rate: u32,
 }
@@ -106,6 +114,7 @@ pub(crate) struct ProtoState {
 pub(crate) trait Protocol: Send + Sync {
     fn input_rate(&self) -> u32;
     fn emits_response_end(&self) -> bool;
+    fn emits_transcript_finals(&self) -> bool;
     /// WebSocket URL. Bidi carries the key in it: never log it.
     fn url(&self) -> String;
     /// Optional `(header name, value)` for the upgrade request.
@@ -407,6 +416,10 @@ impl S2sProvider for GeminiSession {
 
     fn emits_response_end(&self) -> bool {
         self.proto.emits_response_end()
+    }
+
+    fn emits_transcript_finals(&self) -> bool {
+        self.proto.emits_transcript_finals()
     }
 
     async fn open(&self, cfg: &S2sSessionConfig) -> SpeechResult<()> {

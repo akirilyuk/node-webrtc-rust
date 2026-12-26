@@ -8,7 +8,9 @@
 use node_webrtc_rust_speech::s2s::{S2sOutput, S2sSessionConfig};
 use serde_json::{json, Map, Value};
 
-use crate::session::{audio_output, parse_output, rate_of, str_of, ws_base, ProtoState, Protocol};
+use crate::session::{
+    audio_output, parse_output, rate_of, str_of, ws_base, ProtoState, Protocol, Transcript,
+};
 
 const DEFAULT_ENDPOINT: &str = "wss://generativelanguage.googleapis.com";
 const PATH: &str = "/v1beta/interactions/live";
@@ -68,6 +70,14 @@ pub fn create_frame(model: &str, cfg: &S2sSessionConfig) -> Value {
     Value::Object(f)
 }
 
+fn transcript(is_user: bool, text: String, is_final: bool, st: &ProtoState) -> Option<S2sOutput> {
+    match (is_user, st.user_transcripts) {
+        (true, true) => Some(S2sOutput::UserTranscript { text, is_final }),
+        (true, false) => None,
+        (false, _) => Some(S2sOutput::AgentTranscript { text, is_final }),
+    }
+}
+
 fn events_of(v: &Value) -> Vec<&Value> {
     match v.get("events").and_then(Value::as_array) {
         Some(a) => a.iter().collect(),
@@ -93,6 +103,11 @@ impl Protocol for Interactions {
     /// Duplex has no turn boundary event.
     fn emits_response_end(&self) -> bool {
         false
+    }
+
+    /// `output.transcript.stop` ends a transcript.
+    fn emits_transcript_finals(&self) -> bool {
+        true
     }
 
     fn url(&self) -> String {
@@ -158,7 +173,10 @@ impl Protocol for Interactions {
                 "output.transcript.start" => {
                     st.transcripts.insert(
                         str_of(e, "transcript_id").to_string(),
-                        str_of(e, "source").to_string(),
+                        Transcript {
+                            is_user: str_of(e, "source") == "user",
+                            text: String::new(),
+                        },
                     );
                 }
                 "output.transcript.delta" => {
@@ -166,27 +184,22 @@ impl Protocol for Interactions {
                     if text.is_empty() {
                         continue;
                     }
-                    let source = st
-                        .transcripts
-                        .get(str_of(e, "transcript_id"))
-                        .map(String::as_str)
-                        .unwrap_or("model");
-                    if source == "user" {
-                        if st.user_transcripts {
-                            out.push(S2sOutput::UserTranscript {
-                                text: text.to_string(),
-                                is_final: false,
-                            });
+                    let mut is_user = false;
+                    if let Some(t) = st.transcripts.get_mut(str_of(e, "transcript_id")) {
+                        is_user = t.is_user;
+                        if str_of(e, "transcription_type") != "interim" {
+                            t.text.push_str(text);
                         }
-                    } else {
-                        out.push(S2sOutput::AgentTranscript {
-                            text: text.to_string(),
-                            is_final: false,
-                        });
                     }
+                    out.extend(transcript(is_user, text.to_string(), false, st));
                 }
+                // Same assembly as Google's sample: every delta that is not `interim`, joined,
+                // complete at `stop` (https://aistudio.google.com/docs/live-api/live-interactions).
                 "output.transcript.stop" => {
-                    st.transcripts.remove(str_of(e, "transcript_id"));
+                    let ended = st.transcripts.remove(str_of(e, "transcript_id"));
+                    if let Some(t) = ended.filter(|t| !t.text.trim().is_empty()) {
+                        out.extend(transcript(t.is_user, t.text, true, st));
+                    }
                 }
                 "output.interrupted" => out.push(S2sOutput::Interrupted { output_index: None }),
                 "function_call" => {

@@ -73,6 +73,9 @@ pub struct JsVoiceAgent {
     native_inbound: std::sync::Mutex<Option<InboundPumpHandles>>,
     /// Orders the toggles (`set_stt_enabled`, STT holds, ...) in call order.
     call_order: CallOrder,
+    /// Own order for `setSharedReplyActive`: the other toggles can wait for the utterance step,
+    /// and the barge-in state must not wait with them.
+    shared_reply_order: CallOrder,
     /// Test hook: notified when a `stop()` has entered, before its native call.
     #[cfg(test)]
     stop_entered_hook: Notify,
@@ -148,6 +151,7 @@ impl JsVoiceAgent {
             starts_pending: AtomicU64::new(0),
             native_inbound: std::sync::Mutex::new(None),
             call_order: CallOrder::default(),
+            shared_reply_order: CallOrder::default(),
             #[cfg(test)]
             stop_entered_hook: Notify::new(),
             #[cfg(test)]
@@ -410,7 +414,7 @@ impl JsVoiceAgent {
         &self,
         active: bool,
     ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
-        let turn = self.call_order.ticket();
+        let turn = self.shared_reply_order.ticket();
         let agent = Arc::clone(&self.inner);
         turn.run(async move {
             agent.set_shared_reply_active(active).await;
@@ -926,6 +930,7 @@ mod tests {
             starts_pending: AtomicU64::new(0),
             native_inbound: std::sync::Mutex::new(None),
             call_order: crate::speech::call_order::CallOrder::default(),
+            shared_reply_order: crate::speech::call_order::CallOrder::default(),
             stop_entered_hook: Notify::new(),
             start_waiting_hook: Notify::new(),
         }
@@ -1045,6 +1050,20 @@ mod tests {
         }
         let first = tokio::spawn(first_made);
         (first.await.unwrap(), second.await.unwrap())
+    }
+
+    /// A toggle that still waits for its turn does not hold up `setSharedReplyActive`.
+    #[tokio::test]
+    async fn shared_reply_does_not_wait_for_the_other_toggles() {
+        let js = mock_agent();
+        let _waiting_toggle = js.call_order.ticket();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            js.ordered_set_shared_reply_active(true),
+        )
+        .await
+        .expect("setSharedReplyActive waited for another toggle")
+        .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

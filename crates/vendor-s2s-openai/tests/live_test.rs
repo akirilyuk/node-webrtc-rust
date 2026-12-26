@@ -458,6 +458,8 @@ async fn s2s_openai_live_tool_live() {
         "no user transcript final before the tool call"
     );
     finals.assert_both();
+    // The agent count stays open: a preamble and the answer can be two agent turns.
+    assert_eq!(finals.user.len(), 1, "user transcript finals");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

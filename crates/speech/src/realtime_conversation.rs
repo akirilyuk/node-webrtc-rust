@@ -39,7 +39,7 @@ use serde::{Deserialize, Serialize};
 /// the fragments is the same for the last word of a question that a very short reply overlapped and
 /// for a quick next question. It uses only the documented fragment times, never arrival times, and
 /// never applies before the agent's text ended. Evidence is thin: one recorded speaker, whose
-/// longest pause inside a phrase was 400 ms.
+/// longest pause inside a phrase was 600 ms.
 pub const NEW_TURN_PAUSE_MS: u64 = 1000;
 
 /// How an item's text was obtained.

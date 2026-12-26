@@ -1133,7 +1133,7 @@ fn factory_rejects_unknown_model_and_other_vendors() {
 }
 
 /// Runs the frames a mock sends through a `RealtimeVoiceAgent` and returns every transcript final
-/// and conversation item (`user:` / `agent:`) in order, up to `Closed` after `stop`.
+/// (`U:` / `A:`) in order, up to `Closed` after `stop`. Conversation items are not returned.
 async fn finals_of(model: &str, frames: Vec<Value>) -> Vec<String> {
     let duplex = model == DUPLEX;
     let frames = Arc::new(Mutex::new(Some(frames)));

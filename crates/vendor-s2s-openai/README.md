@@ -50,7 +50,7 @@ protocol, `gpt-live-*` models the Live protocol.
   turn. An agent turn is final when its playback ends or the session does.
 - The 1000 ms pause is our heuristic, not an OpenAI boundary. It is measured on the documented
   session timeline (`start_ms` / `end_ms`), never on arrival times. The evidence is one recorded
-  speaker whose longest pause inside a phrase was 400 ms.
+  speaker whose longest pause inside a phrase was 600 ms.
 - Known limits: words the caller says over the agent's speech, or less than 1000 ms after their
   earlier words, join the previous user turn. If the caller is still talking when the agent's turn
   closes, the rest becomes a turn of its own. The user final arrives only at the end of the agent's

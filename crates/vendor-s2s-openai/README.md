@@ -40,5 +40,19 @@ protocol, `gpt-live-*` models the Live protocol.
   `response.create` follows once the delegation has no open call and no response in progress.
 - Live documents no user-speech, cancel, truncate or response-end event. The adapter emits no
   `Interrupted` and no `ResponseEnd` (`emitsResponseEnd` is false), so agent items end on
-  `AgentSpeakingEnd`. Transcripts are deltas only; the conversation log assembles them.
+  `AgentSpeakingEnd`.
+- Transcripts are deltas only, and Live marks no completed turn, so nwr derives one
+  `UserTranscriptFinal` and one `AgentTranscriptFinal` per turn (`emits_transcript_finals` is
+  false). User fragments are collected while the agent talks, because the end of a question often
+  overlaps the start of the answer. When the agent's turn closes, they are the finished user turn. A
+  fragment that starts after the agent's text ended, and at least 1000 ms after the caller's earlier
+  words, starts the next turn instead. A tool call and the end of the session also finish the user
+  turn. An agent turn is final when its playback ends or the session does.
+- The 1000 ms pause is our heuristic, not an OpenAI boundary. It is measured on the documented
+  session timeline (`start_ms` / `end_ms`), never on arrival times. The evidence is one recorded
+  speaker whose longest pause inside a phrase was 600 ms.
+- Known limits: words the caller says over the agent's speech, or less than 1000 ms after their
+  earlier words, join the previous user turn. If the caller is still talking when the agent's turn
+  closes, the rest becomes a turn of its own. The user final arrives only at the end of the agent's
+  turn or at a tool call.
 - Live tests: `S2S_OPENAI_LIVE_REQUIRED=1` turns a missing key into a failure.

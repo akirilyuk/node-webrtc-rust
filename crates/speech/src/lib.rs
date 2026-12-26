@@ -118,7 +118,7 @@ pub use realtime_events::{RealtimeEvent, RealtimeEventBus, RealtimeEventKind};
 pub use registry::VendorRegistry;
 pub use s2s::{
     s2s_debug, PlaybackReport, S2sAudioFormat, S2sFactory, S2sOutput, S2sProvider,
-    S2sSessionConfig, S2sTool, S2sVendor,
+    S2sSessionConfig, S2sSpeaker, S2sTool, S2sVendor,
 };
 pub use session_recorder::{
     encode_pcm16le_wav, is_nearly_silent_mono, mix_stereo_timeline, pcm_to_mono_s16,

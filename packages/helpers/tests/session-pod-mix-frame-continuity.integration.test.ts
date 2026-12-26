@@ -677,14 +677,16 @@ function accountBurst(
  *   its precondition is that the tee saw every frame the pump wrote. The received sequence
  *   (after encoder, transport and receiver) gets the same checks, plus `afterMixer.faults == []`:
  *   frame by frame it is the tee at one constant offset, except for Opus smear next to a tee
- *   discontinuity (`compareReceived`). That catches every injected loss5, loss10 and replay, also
+ *   discontinuity (`compareReceived`). That catches every injected loss5, loss10 and replay
+ *   (frames removed or repeated; for packets concealed in place see `compareReceived`), also
  *   next to an unknown frame.
  * - Under MIX_FC_EXTERNAL_STALLS `lost` and `onsetExcess` are not asserted on the received
  *   sequence. Both want a logged cause for every unknown frame, and a stop can leave a silent
  *   output frame between two markers: it loses nothing, so the log has no entry, but Opus smears
  *   the frames next to it (`lost`: 7 of 88 unchanged bursts of c5f/batch5; `onsetExcess`: 3 of 87
- *   bursts recorded for this check). The tee comparison sees the silent frame and judges every
- *   received frame there, the burst start included.
+ *   bursts recorded for this check). The tee comparison sees the silent frame and compares
+ *   every slot there, the burst start included, but accepts `ambiguous` right next to the
+ *   silent frame.
  * - Burst start (chunk 5f): at the tee nothing may precede marker 0 but the silence before the
  *   burst's first write: no unknown frame and no missing onset marker without a logged cause.
  *   The received sequence holds exactly one frame inserted after the mixer at the talkspurt

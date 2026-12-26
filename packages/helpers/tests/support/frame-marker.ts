@@ -632,8 +632,13 @@ export interface ReceivedFault {
  * Compares the received sequence with the mixer output (the pump's tee) of the same burst, frame
  * by frame. The path after the mixer (Opus, RTP, receiver) delivers one frame per frame written,
  * so the received sequence is the tee shifted by one constant offset: measured on 396 of 396
- * recorded bursts, clean and stalled (c5f/batch4 and batch5). A frame lost or replayed after the
- * mixer shifts every later frame, so it cannot hide in an ambiguous frame next to it.
+ * recorded bursts, clean and stalled (c5f/batch4 and batch5). A frame removed or replayed after the
+ * mixer shifts every later frame. A lost RTP packet does not: the receiver conceals up to 5 per
+ * gap in place (`MAX_CONCEALED_PACKETS`), so the offset stays and the slot is judged on its own.
+ * One concealed frame that decodes as `ambiguous` next to a tee discontinuity is accepted as
+ * smear (one heard marker replaced by `ambiguous` on batch4, batch5 and the 2026-12-26
+ * recordings: clean 42943/43999 caught here, 43423/43999 with the log-only check; stalled
+ * 14497/18321).
  *
  * The offset is the one most shared markers agree on. At that offset every slot must hold the
  * tee's own value, except:

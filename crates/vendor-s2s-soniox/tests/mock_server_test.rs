@@ -88,7 +88,7 @@ fn cfg(endpoint: &str) -> S2sSessionConfig {
     c.api_key = Some(KEY.into());
     c.endpoint = Some(endpoint.into());
     c.instructions = Some("be brief".into());
-    c.voice = Some("Emma".into());
+    c.voice = Some("Maya".into());
     c
 }
 
@@ -230,7 +230,7 @@ async fn handshake_create_frame_bearer_header_and_binary_audio_bounds() {
             "type": "create",
             "model": "omnio-v1",
             "instructions": "be brief",
-            "voice": "Emma",
+            "voice": "Maya",
             "language_hints": ["en"],
             "tools": [{"type": "function", "name": "get_time",
                        "description": "Returns the time",

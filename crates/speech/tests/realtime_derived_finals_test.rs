@@ -141,8 +141,9 @@ async fn one_final_per_side_with_the_exact_text_before_its_item() {
 
 const PHRASE_STARTS: [u64; 8] = [1600, 1800, 2200, 2600, 3200, 3400, 3600, 4000];
 
-/// Fragment times of CI run 51918106647: the answer starts at 4400, before the caller's last words
-/// (4600 and 4800 with `gpt-live-1.2`, 4600 with `gpt-live-1.1`).
+/// Fragment times seen live. Run 51918106647: the answer starts at 4400, before the caller's last
+/// words (4600 and 4800 with `gpt-live-1.2`, 4600 with `gpt-live-1.1`). Run 51927389005,
+/// `gpt-live-1.1`: the whole reply (4200 to 4600) is over before the caller's last word.
 #[tokio::test(start_paused = true)]
 async fn live_timelines_give_one_user_final_with_the_full_text() {
     use S2sSpeaker::{Agent, User};
@@ -156,7 +157,8 @@ async fn live_timelines_give_one_user_final_with_the_full_text() {
         (Agent, 5200),
     ];
     let v11 = [(Agent, 4400), (User, 4600), (Agent, 4600)];
-    for overlap in [&v12[..], &v11[..]] {
+    let v11_short = [(Agent, 4200), (Agent, 4400), (User, 4600)];
+    for overlap in [&v12[..], &v11[..], &v11_short[..]] {
         let mut h = harness(false).await;
         let (mut user, mut agent) = (String::new(), String::new());
         let phrase = PHRASE_STARTS.iter().map(|at| (User, *at));
@@ -191,13 +193,13 @@ async fn live_timelines_give_one_user_final_with_the_full_text() {
 async fn question_after_the_agent_text_but_before_playback_drains_is_its_own_turn() {
     let mut h = harness(false).await;
     h.user("first", 1000);
-    h.agent("reply", 5000);
+    h.agent("yes", 1100);
     h.audio(1000);
     h.settle().await;
-    // E is 5200: the first words overlap the reply, the rest is a new question.
-    h.user(" question", 5199);
-    h.user("and", 5200);
-    h.user(" the second", 5600);
+    // The caller's last word ends at 1600, after the reply (1300).
+    h.user(" question", 1400);
+    h.user("and", 2600);
+    h.user(" the second", 2800);
     h.settle().await;
     assert!(
         h.story().is_empty(),
@@ -206,9 +208,9 @@ async fn question_after_the_agent_text_but_before_playback_drains_is_its_own_tur
     h.playback_ends().await;
     assert_eq!(
         h.story(),
-        ["U:first question", "u:first question", "A:reply", "a:reply"]
+        ["U:first question", "u:first question", "A:yes", "a:yes"]
     );
-    h.user(" one?", 6000);
+    h.user(" one?", 3000);
     h.agent("answer", 9000);
     h.audio(100);
     h.playback_ends().await;
@@ -220,6 +222,63 @@ async fn question_after_the_agent_text_but_before_playback_drains_is_its_own_tur
             "A:answer",
             "a:answer"
         ]
+    );
+}
+
+/// The caller's first words end at 1200, the reply at 1500.
+#[tokio::test(start_paused = true)]
+async fn pause_constant_is_inclusive() {
+    for (start, is_next_turn) in [(2199, false), (2200, true)] {
+        let mut h = harness(false).await;
+        h.user("one", 1000);
+        h.agent("ok", 1300);
+        h.audio(500);
+        h.user(" two", start);
+        h.playback_ends().await;
+        h.agent.stop().await.unwrap();
+        let expected: &[&str] = if is_next_turn {
+            &[
+                "U:one", "u:one", "A:ok", "a:ok", "U: two", "u: two", "closed",
+            ]
+        } else {
+            &["U:one two", "u:one two", "A:ok", "a:ok", "closed"]
+        };
+        assert_eq!(h.story(), expected, "second fragment at {start}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn long_pause_before_the_agent_text_ended_does_not_split() {
+    let mut h = harness(false).await;
+    h.user("one", 1000);
+    h.agent("a long", 2000);
+    h.audio(500);
+    h.user(" two", 3000);
+    h.agent(" reply", 3200);
+    h.playback_ends().await;
+    assert_eq!(
+        h.story(),
+        ["U:one two", "u:one two", "A:a long reply", "a:a long reply"]
+    );
+}
+
+/// Nothing precedes the greeting, so what the caller says after it stays open as one turn, however
+/// quickly they answer.
+#[tokio::test(start_paused = true)]
+async fn answer_to_a_greeting_stays_open_when_the_greeting_closes() {
+    let mut h = harness(false).await;
+    h.agent("How can I help?", 0);
+    h.audio(500);
+    h.user("A table", 200);
+    h.playback_ends().await;
+    assert_eq!(h.story(), ["A:How can I help?", "a:How can I help?"]);
+    h.user(" for two", 500);
+    h.agent("Sure", 2000);
+    h.audio(100);
+    h.playback_ends().await;
+    assert_eq!(
+        h.story(),
+        ["U:A table for two", "u:A table for two", "A:Sure", "a:Sure"]
     );
 }
 

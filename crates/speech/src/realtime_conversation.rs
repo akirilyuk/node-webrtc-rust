@@ -6,27 +6,41 @@
 //!
 //! With [`ConversationLog::set_derive_finals`] the log also decides when an assembled turn is
 //! final. Fragment times on the vendor's session timeline decide what belongs together, never
-//! silence or gaps between arrivals.
+//! arrival times.
 //!
 //! - User fragments are collected while the agent talks: both sides may talk at once, and the last
 //!   words of a question often overlap the first words of the answer.
-//! - When the agent turn closes, `E` is the `end_ms` of its last transcript fragment. User
-//!   fragments with `start_ms < E` are the user turn that is now final. Fragments with
-//!   `start_ms >= E` were said after the agent's text ended: they stay open as the next user turn.
-//!   Without times, or when the agent turn has no transcript, every fragment is in the final turn.
+//! - When the agent turn closes, `E` is the `end_ms` of its last transcript fragment. The first user
+//!   fragment that starts at or after `E`, and at least [`NEW_TURN_PAUSE_MS`] after everything the
+//!   user said before it in this turn, starts the next user turn; it stays open with all that
+//!   follows. Everything else is the user turn that is now final. Without times, or when the agent
+//!   turn has no transcript, nothing is split off.
+//! - When the agent spoke first (a greeting) and the user started at or after `E`, there is nothing
+//!   to be final: the whole user turn stays open, whatever the pause.
 //! - A tool call and the end of the session also make the user turn final.
 //! - An agent turn is final where its item closes.
 //! - Text that belongs to a turn that is already final (a user fragment before `E`, an agent
 //!   fragment before the user speech that followed it) is appended to that item, which is returned
 //!   again under the same id. It gets no second final.
 //!
-//! Limits: words that overlap the agent's speech join the previous user turn, and the user final
-//! comes only at the end of the agent turn or at a tool call. Partials of the next user turn can
-//! therefore precede the final of the previous one.
+//! Limits: words that overlap the agent's speech, or follow it after a shorter pause, join the
+//! previous user turn. If the user is still talking when the agent turn closes, the words after
+//! that are a turn of their own. The user final comes only at the end of the agent turn or at a tool
+//! call, so partials of the next user turn can precede the final of the previous one.
 
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
+
+/// Pause on the vendor's session timeline (`start_ms` minus the latest earlier `end_ms`) that
+/// separates two user turns once the agent's text has ended.
+///
+/// This is our own heuristic, not a boundary OpenAI documents. It is needed because the order of
+/// the fragments is the same for the last word of a question that a very short reply overlapped and
+/// for a quick next question. It uses only the documented fragment times, never arrival times, and
+/// never applies before the agent's text ended. Evidence is thin: one recorded speaker, whose
+/// longest pause inside a phrase was 400 ms.
+pub const NEW_TURN_PAUSE_MS: u64 = 1000;
 
 /// How an item's text was obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +109,7 @@ struct Entry {
 
 struct Fragment {
     text: String,
-    start_ms: Option<u64>,
+    times: FragmentTimes,
     /// Arrival, ms since the agent started.
     at: u64,
 }
@@ -123,6 +137,23 @@ impl Entry {
             text.push_str(delta);
         }
     }
+}
+
+/// Index of the first fragment of the next user turn, given the end of the agent's text: it starts
+/// at or after that end and [`NEW_TURN_PAUSE_MS`] after the user's earlier fragments. Index 0 needs
+/// no pause: the user said nothing before the agent.
+fn next_turn_at(fragments: &[Fragment], agent_end_ms: Option<u64>) -> Option<usize> {
+    let agent_end = agent_end_ms?;
+    let mut said_until: Option<u64> = None;
+    fragments.iter().enumerate().position(|(i, f)| {
+        let starts = f.times.start_ms.is_some_and(|start| {
+            let paused =
+                said_until.is_some_and(|end| start.saturating_sub(end) >= NEW_TURN_PAUSE_MS);
+            start >= agent_end && (i == 0 || paused)
+        });
+        said_until = said_until.max(f.times.end_ms);
+        starts
+    })
 }
 
 /// Ordered history with a cap. Every method that completes items returns them so the caller can
@@ -255,12 +286,12 @@ impl ConversationLog {
         if let ConversationItem::User { ended_at_ms, .. } = &mut e.item {
             *ended_at_ms = f.at;
         }
-        e.first_start_ms = e.first_start_ms.or(f.start_ms);
+        e.first_start_ms = e.first_start_ms.or(f.times.start_ms);
         e.fragments.push(f);
     }
 
-    /// Derived finals: the open user turn is final, except its fragments that start at or after
-    /// `agent_end_ms`, which are returned.
+    /// Derived finals: the open user turn is final, except the start of the next turn (see
+    /// [`next_turn_at`]), which is returned.
     fn close_user(
         &mut self,
         agent_end_ms: Option<u64>,
@@ -269,12 +300,11 @@ impl ConversationLog {
             return (None, Vec::new());
         };
         let e = &mut self.items[i];
-        let (next, turn): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut e.fragments).into_iter().partition(|f| {
-                f.start_ms
-                    .zip(agent_end_ms)
-                    .is_some_and(|(start, end)| start >= end)
-            });
+        let mut turn = std::mem::take(&mut e.fragments);
+        let next = match next_turn_at(&turn, agent_end_ms) {
+            Some(at) => turn.split_off(at),
+            None => Vec::new(),
+        };
         let Some(last) = turn.last() else {
             // Said entirely after the agent's text: the whole turn stays open.
             e.fragments = next;
@@ -345,7 +375,7 @@ impl ConversationLog {
         }
         self.add_user_fragment(Fragment {
             text: delta.to_string(),
-            start_ms: times.start_ms,
+            times,
             at: now,
         });
         Vec::new()

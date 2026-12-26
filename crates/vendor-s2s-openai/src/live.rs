@@ -17,9 +17,13 @@
 //! conversations guide). `emits_transcript_finals()` is therefore `false` and the agent derives one
 //! final per turn from its own grouping (rules: `realtime_conversation` in the speech crate). Each
 //! fragment carries the documented `start_ms` / `end_ms`, because the guide says to "use them
-//! instead of packet arrival times to organize the transcript". Known limits: words the caller says
-//! over the agent's speech join the previous user turn, and the user final comes at the end of the
-//! agent turn or at a tool call.
+//! instead of packet arrival times to organize the transcript".
+//!
+//! After the agent's text ended, a pause of 1000 ms on that timeline separates the caller's next
+//! turn from the previous one (`NEW_TURN_PAUSE_MS`). That pause is our heuristic, not an OpenAI
+//! boundary, and its evidence is one recorded speaker whose longest pause inside a phrase was
+//! 400 ms. Known limits: words the caller says over the agent's speech, or sooner after it, join the
+//! previous user turn, and the user final comes at the end of the agent turn or at a tool call.
 //!
 //! Function tools: nwr always sends `delegation.type:"responses"`, because the default client
 //! delegation expects the client to answer delegation requests with commentary. The server then

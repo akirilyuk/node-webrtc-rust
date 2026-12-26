@@ -4,17 +4,20 @@
 //! The tests hold `stop()` with a test hook and synchronise on hooks and notifies, never on sleeps.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use async_trait::async_trait;
 use bytes::Bytes;
 use node_webrtc_rust_speech::config::{
-    SttVendor, TtsConfig, TtsVendor, VadConfig, VoiceAgentConfig,
+    SendTextToTtsOptions, SttVendor, TtsConfig, TtsVendor, VadConfig, VoiceAgentConfig,
 };
 use node_webrtc_rust_speech::error::SpeechError;
 use node_webrtc_rust_speech::events::{SpeechEvent, SpeechEventKind};
-use node_webrtc_rust_speech::pipeline::{SttProvider, SttTranscript, VendorFactory};
+use node_webrtc_rust_speech::pipeline::{
+    SttProvider, SttTranscript, TtsAudioChunk, TtsProgressiveSink, TtsProvider, VendorFactory,
+};
 use node_webrtc_rust_speech::{PcmWriter, SpeechResult, VendorRegistry, VoiceAgent};
 use node_webrtc_rust_vendor_mock::MockFactory;
 use tokio::sync::{broadcast, Notify};
@@ -40,6 +43,13 @@ struct Script {
     partial_next: Option<String>,
     /// With `partial_next`: hand it out only after audio was pushed since it was scripted.
     partial_after_audio: bool,
+    /// Handed out once by the next `poll_transcript` as a final nobody asked for.
+    final_next: Option<String>,
+    /// The next `poll_transcript` fails once with this message.
+    error_next: Option<String>,
+    /// Taken by the next synthesis: it streams its audio as one chunk, waits for this, then
+    /// streams the same audio again as a second chunk.
+    second_tts_chunk: Option<Arc<Notify>>,
     /// The next this many provider `start` calls fail.
     fail_starts: usize,
     /// Bytes pushed to every provider so far.
@@ -90,6 +100,12 @@ impl SttProvider for ScriptedStt {
                     return Ok(Some(SttTranscript::Partial(text)));
                 }
             }
+            if let Some(message) = script.error_next.take() {
+                return Err(SpeechError::Stt(message));
+            }
+            if let Some(text) = script.final_next.take() {
+                return Ok(Some(SttTranscript::Final(text)));
+            }
         }
         Ok(self.queue.pop_front())
     }
@@ -99,6 +115,39 @@ impl SttProvider for ScriptedStt {
             self.queue.push_back(SttTranscript::Final(text));
         }
         Ok(())
+    }
+}
+
+/// The mock TTS, with an optional second chunk (`Script::second_tts_chunk`).
+struct ScriptedTts {
+    script: Arc<Mutex<Script>>,
+    mock: Box<dyn TtsProvider>,
+}
+
+#[async_trait]
+impl TtsProvider for ScriptedTts {
+    fn vendor_name(&self) -> &'static str {
+        self.mock.vendor_name()
+    }
+    async fn synthesize(&self, text: &str) -> SpeechResult<Vec<TtsAudioChunk>> {
+        self.mock.synthesize(text).await
+    }
+    async fn synthesize_progressive(
+        &self,
+        text: &str,
+        sink: Option<TtsProgressiveSink>,
+    ) -> SpeechResult<Vec<TtsAudioChunk>> {
+        let second = self.script.lock().unwrap().second_tts_chunk.take();
+        let (Some(second), Some(sink)) = (second, sink.clone()) else {
+            return self.mock.synthesize_progressive(text, sink).await;
+        };
+        let mut chunks = self.mock.synthesize(text).await?;
+        let chunk = chunks[0].clone();
+        sink.send(chunk.clone());
+        second.notified().await;
+        sink.send(chunk.clone());
+        chunks.push(chunk);
+        Ok(chunks)
     }
 }
 
@@ -116,11 +165,11 @@ impl VendorFactory for ScriptedFactory {
             queue: VecDeque::new(),
         }))
     }
-    fn create_tts(
-        &self,
-        config: &TtsConfig,
-    ) -> SpeechResult<Box<dyn node_webrtc_rust_speech::TtsProvider>> {
-        MockFactory.create_tts(config)
+    fn create_tts(&self, config: &TtsConfig) -> SpeechResult<Box<dyn TtsProvider>> {
+        Ok(Box::new(ScriptedTts {
+            script: Arc::clone(&self.script),
+            mock: MockFactory.create_tts(config)?,
+        }))
     }
 }
 
@@ -182,13 +231,11 @@ async fn attached_rig() -> Rig {
 async fn attached_rig_with_writer(writer: PcmWriter) -> Rig {
     let script = Arc::new(Mutex::new(Script::default()));
     let mut registry = VendorRegistry::new();
-    registry.register_stt(
-        SttVendor::LocalSherpa,
-        Arc::new(ScriptedFactory {
-            script: Arc::clone(&script),
-        }),
-    );
-    registry.register_tts(TtsVendor::Mock, Arc::new(MockFactory));
+    let factory = Arc::new(ScriptedFactory {
+        script: Arc::clone(&script),
+    });
+    registry.register_stt(SttVendor::LocalSherpa, factory.clone());
+    registry.register_tts(TtsVendor::Mock, factory);
     let agent = VoiceAgent::new(agent_config(), Arc::new(registry)).unwrap();
     let events = agent.subscribe_events();
     agent.attach(Arc::new(|| Ok(None)), writer).await.unwrap();
@@ -229,7 +276,8 @@ impl Rig {
 
     /// Waits for an event of `kind` logged at or after `base`.
     async fn wait_kind_since(&mut self, base: usize, kind: SpeechEventKind) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Longer than the longest reply a test waits for (6 s).
+        let deadline = Instant::now() + Duration::from_secs(20);
         loop {
             self.drain();
             if self.count_since(base, kind) > 0 {
@@ -513,6 +561,12 @@ struct WriterGate {
     released: std::sync::Condvar,
     /// Notified when a write blocks.
     blocked: Notify,
+    /// A write that was held returns an error when it is released.
+    fail_held: AtomicBool,
+    /// The task of every write, in the order they entered the writer.
+    writes: Mutex<Vec<tokio::task::Id>>,
+    /// The task whose write was held last.
+    held_task: Mutex<Option<tokio::task::Id>>,
 }
 
 impl WriterGate {
@@ -529,18 +583,31 @@ impl WriterGate {
     fn writer(self: &Arc<Self>) -> PcmWriter {
         let gate = Arc::clone(self);
         Arc::new(move |_pcm, _ms| {
+            let task = tokio::task::id();
+            gate.writes.lock().unwrap().push(task);
             tokio::task::block_in_place(|| {
                 let mut state = gate.state.lock().unwrap();
                 if !state.0 {
-                    return;
+                    return Ok(());
                 }
+                *gate.held_task.lock().unwrap() = Some(task);
                 gate.blocked.notify_one();
                 while state.0 || state.1 {
                     state = gate.released.wait(state).unwrap();
                 }
-            });
-            Ok(())
+                if gate.fail_held.load(Ordering::SeqCst) {
+                    return Err(SpeechError::Internal("held write failed".into()));
+                }
+                Ok(())
+            })
         })
+    }
+
+    /// Writes entered by the task whose write was held, the held one included.
+    fn writes_of_held_task(&self) -> usize {
+        let held = self.held_task.lock().unwrap().expect("a write was held");
+        let writes = self.writes.lock().unwrap();
+        writes.iter().filter(|task| **task == held).count()
     }
 }
 
@@ -640,4 +707,332 @@ fn start_dropped_without_a_runtime_leaves_the_agent_stopped() {
         rig.agent.stop().await.unwrap();
         drop(rig);
     });
+}
+
+/// Holds the poll of the STT result pump that took the next result, until `release`.
+#[derive(Default)]
+struct PumpGate {
+    /// (a result was taken, the gate is open)
+    state: Mutex<(bool, bool)>,
+    released: std::sync::Condvar,
+    taken: Notify,
+}
+
+impl PumpGate {
+    fn install(self: &Arc<Self>, agent: &VoiceAgent) {
+        let gate = Arc::clone(self);
+        agent.set_stt_result_taken_hook(Some(Arc::new(move || {
+            let mut state = gate.state.lock().unwrap();
+            if state.0 {
+                return;
+            }
+            state.0 = true;
+            gate.taken.notify_one();
+            drop(state);
+            tokio::task::block_in_place(|| {
+                let mut state = gate.state.lock().unwrap();
+                while !state.1 {
+                    state = gate.released.wait(state).unwrap();
+                }
+            });
+        })));
+    }
+
+    async fn wait_taken(&self) {
+        tokio::time::timeout(Duration::from_secs(10), self.taken.notified())
+            .await
+            .expect("the pump took the scripted result");
+    }
+
+    fn release(&self) {
+        self.state.lock().unwrap().1 = true;
+        self.released.notify_all();
+    }
+}
+
+impl Rig {
+    /// The pump holds a result of session 1. Ends that session, starts the next one and lets the
+    /// held poll run to its end inside it. Returns the log index of the new session's start.
+    async fn release_stale_pump_in_the_new_session(&mut self, gate: &PumpGate) -> usize {
+        gate.wait_taken().await;
+        self.agent.stop().await.unwrap();
+        self.script.lock().unwrap().final_on_finalize = None;
+        self.agent.start(None).await.unwrap();
+        self.agent.set_stt_result_taken_hook(None);
+        self.drain();
+        let base = self.log.len();
+        // A pump poll holds a strong reference to the agent while it handles a result. The only
+        // other one is the rig's, so a count of 1 means that the old poll has ended.
+        assert!(
+            Arc::strong_count(&self.agent) > 1,
+            "the old pump poll is still held"
+        );
+        gate.release();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&self.agent) > 1 {
+            assert!(Instant::now() < deadline, "the old pump poll never ended");
+            sleep(Duration::from_millis(1)).await;
+        }
+        self.drain();
+        base
+    }
+
+    /// Nothing of the ended session was emitted since `base`, and a turn gets its own final only.
+    async fn assert_clean_new_session(&mut self, base: usize) {
+        assert_eq!(
+            self.kinds_since(base),
+            vec![],
+            "events of the ended session in the new one"
+        );
+        self.turn_with_final("new words").await;
+        assert!(self.agent.wait_stt_idle(Duration::from_secs(10)).await);
+        self.drain();
+        let finals: Vec<_> = self.log[base..]
+            .iter()
+            .filter(|e| e.kind == SpeechEventKind::UserSpeechFinal)
+            .map(|e| e.text.clone())
+            .collect();
+        assert_eq!(finals, vec![Some("new words".to_string())]);
+        assert_eq!(self.count_since(base, SpeechEventKind::Error), 0);
+    }
+}
+
+/// The pump is held on the final of a closed utterance past the bound of `stop()`, and goes on
+/// inside the next session: that final is not emitted there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_pump_keyed_final_is_not_emitted_in_the_new_session() {
+    let mut rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    let gate = Arc::new(PumpGate::default());
+    let _release = release_pump_on_drop(&gate);
+    gate.install(&rig.agent);
+    rig.script.lock().unwrap().final_on_finalize = Some("old words".into());
+    rig.feed(&loud_stereo_frame(), 20).await;
+    rig.feed(&silent_stereo_frame(), 30).await;
+
+    let base = rig.release_stale_pump_in_the_new_session(&gate).await;
+    rig.assert_clean_new_session(base).await;
+    rig.agent.stop().await.unwrap();
+}
+
+/// Like the test above with a final the vendor sent while the user still spoke, so it names no
+/// utterance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_pump_keyless_final_is_not_emitted_in_the_new_session() {
+    let mut rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    let gate = Arc::new(PumpGate::default());
+    let _release = release_pump_on_drop(&gate);
+    gate.install(&rig.agent);
+    rig.feed(&loud_stereo_frame(), 20).await;
+    rig.script.lock().unwrap().final_next = Some("old words".into());
+    rig.feed(&loud_stereo_frame(), 5).await;
+
+    let base = rig.release_stale_pump_in_the_new_session(&gate).await;
+    rig.assert_clean_new_session(base).await;
+    rig.agent.stop().await.unwrap();
+}
+
+/// Like the tests above with a vendor error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_pump_vendor_error_is_not_emitted_in_the_new_session() {
+    let mut rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    let gate = Arc::new(PumpGate::default());
+    let _release = release_pump_on_drop(&gate);
+    gate.install(&rig.agent);
+    rig.feed(&loud_stereo_frame(), 20).await;
+    rig.script.lock().unwrap().error_next = Some("old vendor error".into());
+    rig.feed(&loud_stereo_frame(), 5).await;
+
+    let base = rig.release_stale_pump_in_the_new_session(&gate).await;
+    rig.assert_clean_new_session(base).await;
+    rig.agent.stop().await.unwrap();
+}
+
+impl Rig {
+    /// Session 1 speaks and its drain worker is held in the writer past the bound of `stop()`.
+    /// Starts the next session and a 3 s reply `new` in it. Returns the log index of the new
+    /// session's start, with the old worker still held and the new reply playing. `second_chunk`:
+    /// see `Script::second_tts_chunk`, for the new reply.
+    async fn speak_next_to_a_stale_drain_worker(
+        &mut self,
+        gate: &WriterGate,
+        second_chunk: Option<Arc<Notify>>,
+    ) -> usize {
+        self.agent.start(None).await.unwrap();
+        self.start_speaking_for(800).await;
+        gate.set_hold_after(true);
+        gate.set(true);
+        gate.blocked.notified().await;
+        let stopped = self.agent.stop().await;
+        assert!(
+            matches!(stopped, Err(SpeechError::TtsShutdownUnhealthy)),
+            "the drain worker did not end within its bound: {stopped:?}"
+        );
+        gate.set(false);
+        self.agent.start(None).await.unwrap();
+        self.drain();
+        let base = self.log.len();
+        // Its own text: a phrase another test has cached would not reach the scripted TTS.
+        let letter = if second_chunk.is_some() { "m" } else { "n" };
+        self.script.lock().unwrap().second_tts_chunk = second_chunk;
+        self.agent
+            .send_text_to_tts_with_options(
+                // The mock speaks 50 ms per character.
+                &letter.repeat(60),
+                SendTextToTtsOptions {
+                    non_blocking: true,
+                    reply_id: Some("new".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        self.wait_kind_since(base, SpeechEventKind::AgentSpeakingStart)
+            .await;
+        // The new session's synthesis and drain workers, and the old drain worker.
+        assert_eq!(self.agent.tts_worker_tasks_alive(), 3);
+        base
+    }
+
+    /// Lets the held write return and waits until the old drain worker's task has ended.
+    async fn end_stale_drain_worker(&mut self, gate: &WriterGate) {
+        gate.set_hold_after(false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while self.agent.tts_worker_tasks_alive() > 2 {
+            assert!(Instant::now() < deadline, "the old worker never ended");
+            sleep(Duration::from_millis(1)).await;
+        }
+        self.drain();
+    }
+
+    /// The reply `new` plays to its end, and only then the agent stops speaking.
+    async fn assert_new_reply_plays_to_its_end(&mut self, base: usize) {
+        self.wait_kind_since(base, SpeechEventKind::AgentReplyEnd)
+            .await;
+        self.wait_kind_since(base, SpeechEventKind::AgentSpeakingEnd)
+            .await;
+        let ends: Vec<_> = self.log[base..]
+            .iter()
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    SpeechEventKind::AgentReplyEnd | SpeechEventKind::AgentSpeakingEnd
+                )
+            })
+            .map(|e| (e.kind, e.reply_id.clone(), e.interrupted))
+            .collect();
+        assert_eq!(
+            ends,
+            vec![
+                (
+                    SpeechEventKind::AgentReplyEnd,
+                    Some("new".to_string()),
+                    Some(false)
+                ),
+                (SpeechEventKind::AgentSpeakingEnd, None, None),
+            ]
+        );
+    }
+}
+
+/// Releases a held writer or pump when a test fails: the runtime waits for blocked threads when
+/// it is dropped, so a failed test would hang instead of reporting.
+struct ReleaseOnDrop<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for ReleaseOnDrop<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+fn release_writer_on_drop(gate: &Arc<WriterGate>) -> impl Drop {
+    let gate = Arc::clone(gate);
+    ReleaseOnDrop(move || {
+        gate.set(false);
+        gate.set_hold_after(false);
+    })
+}
+
+fn release_pump_on_drop(gate: &Arc<PumpGate>) -> impl Drop {
+    let gate = Arc::clone(gate);
+    ReleaseOnDrop(move || gate.release())
+}
+
+/// The old drain worker leaves the writer while the new session speaks: it does not end the new
+/// playback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_drain_worker_does_not_end_the_new_playback() {
+    let gate = Arc::new(WriterGate::default());
+    let _release = release_writer_on_drop(&gate);
+    let mut rig = attached_rig_with_writer(gate.writer()).await;
+    let base = rig.speak_next_to_a_stale_drain_worker(&gate, None).await;
+    rig.end_stale_drain_worker(&gate).await;
+    assert_eq!(
+        rig.count_since(base, SpeechEventKind::AgentSpeakingEnd),
+        0,
+        "the old worker ended the new playback: {:?}",
+        rig.kinds_since(base)
+    );
+    assert!(
+        rig.agent.agent_speaking_state().await,
+        "the new reply still plays"
+    );
+    rig.assert_new_reply_plays_to_its_end(base).await;
+    rig.agent.stop().await.unwrap();
+}
+
+/// The held write of the old drain worker fails when it is released: the new session's reply is
+/// not flushed and no error is emitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_drain_worker_write_error_does_not_flush_the_new_playback() {
+    let gate = Arc::new(WriterGate::default());
+    gate.fail_held.store(true, Ordering::SeqCst);
+    let _release = release_writer_on_drop(&gate);
+    let mut rig = attached_rig_with_writer(gate.writer()).await;
+    let base = rig.speak_next_to_a_stale_drain_worker(&gate, None).await;
+    rig.end_stale_drain_worker(&gate).await;
+    assert_eq!(
+        rig.count_since(base, SpeechEventKind::Error),
+        0,
+        "the old worker's write error reached the new session: {:?}",
+        rig.kinds_since(base)
+    );
+    rig.assert_new_reply_plays_to_its_end(base).await;
+    rig.agent.stop().await.unwrap();
+}
+
+/// The old drain worker leaves the writer while the new session has a chunk queued and a wake-up
+/// pending: it writes no frame of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_drain_worker_writes_no_frame_in_the_new_session() {
+    let gate = Arc::new(WriterGate::default());
+    let _release = release_writer_on_drop(&gate);
+    let mut rig = attached_rig_with_writer(gate.writer()).await;
+    let second = Arc::new(Notify::new());
+    let base = rig
+        .speak_next_to_a_stale_drain_worker(&gate, Some(Arc::clone(&second)))
+        .await;
+    // The new drain worker plays the first 3 s chunk. Queue the second one: its wake-up stays
+    // pending, because that worker is busy.
+    second.notify_one();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while rig.agent.tts_buffer().is_producing().await {
+        assert!(Instant::now() < deadline, "the synthesis never ended");
+        sleep(Duration::from_millis(1)).await;
+    }
+    assert!(
+        rig.agent.tts_buffer().pending_count().await > 0,
+        "audio of the new reply is queued"
+    );
+    let writes = gate.writes_of_held_task();
+    rig.end_stale_drain_worker(&gate).await;
+    assert_eq!(
+        gate.writes_of_held_task() - writes,
+        0,
+        "frames the old worker wrote in the new session"
+    );
+    rig.assert_new_reply_plays_to_its_end(base).await;
+    rig.agent.stop().await.unwrap();
 }

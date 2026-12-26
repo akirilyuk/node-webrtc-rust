@@ -7,6 +7,7 @@ mod loader;
 mod model_paths;
 mod native_calls;
 mod once_map;
+mod onnx_metadata;
 mod pool;
 mod sentences;
 mod speaker;

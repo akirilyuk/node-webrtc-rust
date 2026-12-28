@@ -216,6 +216,19 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
       }
     }
 
+    /**
+     * Waits in real time while the fake clock stands still: the native close of a peer takes real
+     * time, however far the fake clock moves meanwhile.
+     */
+    const realSetTimeout = globalThis.setTimeout
+    const settled = async (done: () => boolean) => {
+      const giveUpAt = performance.now() + 10_000
+      while (!done()) {
+        if (performance.now() > giveUpAt) throw new Error('not settled within 10 s')
+        await new Promise((resolve) => realSetTimeout(resolve, 5))
+      }
+    }
+
     afterEach(() => {
       vi.useRealTimers()
     })
@@ -245,17 +258,20 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
     /** The ended window must not take the idle grace from a peer that leaves later. */
     const expectOwnGrace = async (host: HostAccess, peerId: string, destroyed: unknown[]) => {
       host.voidCloseClient(peerId, host.sessions.get(peerId)!)
+      await settled(() => host.activeClientCount === 0)
       await pass(1_000)
       expect(host.activeClientCount).toBe(0)
       expect(destroyed).toHaveLength(0)
     }
 
     it('the agent stops at the limit and the slot closes right after, not 60 s later', async () => {
-      const { pod, destroyed, agent } = await unansweredReoffer()
+      const { pod, host, destroyed, agent } = await unansweredReoffer()
       await pass(LIMIT_MS - 100)
       expect(agent.stop).not.toHaveBeenCalled()
       expect(destroyed).toHaveLength(0)
-      await pass(400)
+      await pass(200)
+      await settled(() => host.activeClientCount === 0)
+      await pass(200)
       expect(agent.stop).toHaveBeenCalledTimes(1)
       expect(destroyed).toHaveLength(1)
       expect(pod.activeSessionCount).toBe(0)
@@ -275,7 +291,9 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
       expect(agent.stop).toHaveBeenCalledTimes(1)
       expect(host.activeClientCount).toBe(1)
       expect(destroyed).toHaveLength(0)
-      await pass(400)
+      await pass(200)
+      await settled(() => host.activeClientCount === 0)
+      await pass(200)
       expect(destroyed).toHaveLength(1)
     })
 
@@ -283,7 +301,9 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
       const { pod, host, destroyed, agent } = await unansweredReoffer(({ join }) =>
         join('client-b'),
       )
-      await pass(LIMIT_MS + 1_000)
+      await pass(LIMIT_MS + 100)
+      await settled(() => host.activeClientCount === 1)
+      await pass(900)
       expect(agent.stop).toHaveBeenCalledTimes(1)
       expect(host.sessions.has(PEER)).toBe(false)
       expect(host.sessions.has('client-b')).toBe(true)
@@ -304,7 +324,9 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
       await pass(LIMIT_MS + 100)
       expect(host.sessions.has(PEER)).toBe(false)
       const rejoined = join()
-      await pass(1_500)
+      await pass(500)
+      await settled(() => host.sessions.has(PEER))
+      await pass(1_000)
       await rejoined
       expect(host.sessions.has(PEER)).toBe(true)
       expect(destroyed).toHaveLength(0)

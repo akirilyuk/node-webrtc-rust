@@ -613,3 +613,65 @@ async fn interruption_items_precede_closed_while_report_playback_blocks() {
         assert!(at[0] < closed, "{want} after closed in {story:?}");
     }
 }
+
+/// A tool call while the media is detached splits the questions as it does when attached, and the
+/// resume repeats no final.
+#[tokio::test(start_paused = true)]
+async fn tool_call_while_detached_splits_the_questions_and_resume_repeats_no_final() {
+    let mut h = harness(false).await;
+    h.user("Q1", 1000);
+    h.agent("Answer", 2000);
+    h.audio(3000);
+    sleep(Duration::from_millis(500)).await;
+    h.agent.detach_media();
+    h.user("Q2", 4000);
+    h.tool_call();
+    sleep(Duration::from_secs(10)).await;
+    assert_eq!(h.story(), ["U:Q1", "u:Q1", "U:Q2", "u:Q2", "tool"]);
+    h.agent.resume_media(Arc::new(|_, _| Ok(()))).unwrap();
+    h.user("late", 2100);
+    h.playback_ends().await;
+    assert_eq!(h.story(), ["u:Q1late", "A:Answer", "a:Answer"]);
+    h.user("Q3", 14_000);
+    h.agent("A3", 15_000);
+    h.audio(100);
+    h.playback_ends().await;
+    assert_eq!(h.story(), ["U:Q3", "u:Q3", "A:A3", "a:A3"]);
+    h.agent.stop().await.unwrap();
+    assert_eq!(h.story(), ["closed"]);
+}
+
+/// An interruption while detached ends the speaking although the playback report blocks.
+#[tokio::test(start_paused = true)]
+async fn interruption_while_detached_ends_speaking_although_the_playback_report_blocks() {
+    let mut h = harness(false).await;
+    h.user("Q1", 1000);
+    h.agent("Answer", 2000);
+    h.audio(5000);
+    sleep(Duration::from_millis(505)).await;
+    h.agent.detach_media();
+    sleep(Duration::from_secs(1)).await;
+    while h.rx.try_recv().is_ok() {}
+    h.mock.set_block_report(true);
+    h.mock.send(S2sOutput::Interrupted { output_index: None });
+    h.settle().await;
+    let mut kinds = Vec::new();
+    while let Ok(ev) = h.rx.try_recv() {
+        kinds.push(ev.kind);
+    }
+    assert_eq!(
+        kinds,
+        [
+            K::Interrupted,
+            K::UserTranscriptFinal,
+            K::ConversationItem,
+            K::AgentTranscriptFinal,
+            K::ConversationItem,
+            K::AgentSpeakingEnd,
+        ],
+        "{kinds:?}"
+    );
+    h.agent.resume_media(Arc::new(|_, _| Ok(()))).unwrap();
+    h.agent.stop().await.unwrap();
+    assert_eq!(h.story(), ["closed"]);
+}

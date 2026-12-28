@@ -1344,7 +1344,8 @@ impl VoiceAgent {
 
     /// [`update_tts_config`](Self::update_tts_config) with a flush cut taken earlier with
     /// [`begin_flush_tts`](Self::begin_flush_tts) (`None`: nothing is cancelled). Sends called
-    /// after the cut was taken are kept and use the new config.
+    /// after the cut was taken stay queued; one whose synthesis has already started when this
+    /// runs is still cut off.
     pub async fn update_tts_config_from(
         &self,
         config: TtsConfig,

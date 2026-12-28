@@ -654,9 +654,9 @@ export class VoiceAgent {
    * `language_id_skipped` (`undetermined`) and the next identify retries. Call
    * `await preloadLanguageId({ modelPath })` first to have the model resident before the switch.
    *
-   * @param update - `enabled`: `true` to turn language ID on, `false` to turn it off.
    * Calls take effect in call order, also when they are not awaited.
    *
+   * @param update - `enabled`: `true` to turn language ID on, `false` to turn it off.
    * @throws When enabling and `languageId.modelPath` is not set in the agent config.
    */
   async setLanguageId(update: { enabled: boolean }): Promise<void> {

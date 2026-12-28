@@ -105,6 +105,7 @@ export interface SessionPodOptions {
     ): void
     /** Same as the host's `onRealtimeStartFailed` (not called when no mic track arrived); `ctx.roomId` is the session id. */
     onRealtimeStartFailed?(ctx: VoiceSessionContext, failure: { message: string }): void
+    onRealtimeResumed?(peerId: string, agent: RealtimeVoiceAgent, sessionId: string): void
   }
   /** Per-peer voice config; see {@link VoiceAgentSessionHostOptions.voiceConfigForPeer}. */
   voiceConfigForPeer?: VoiceAgentSessionHostOptions['voiceConfigForPeer']
@@ -116,7 +117,10 @@ export interface SessionPodOptions {
    * finish before capacity/slot release. Sync callbacks remain supported.
    */
   onSessionChange?: (event: SessionPodChangeEvent) => void | Promise<void>
-  /** Hold the runner slot after the last client leaves so same-session reconnect can succeed. */
+  /**
+   * Hold the runner slot after the last client leaves so same-session reconnect can succeed. A
+   * speech-to-speech session is kept as long (host option `realtimeParkMs`).
+   */
   rejoinGraceMs?: number
   /**
    * Longer idle grace when a peer leaves before transport was ready (signaling-only join).
@@ -489,7 +493,8 @@ export class SessionPod {
       realtimeConfigForPeer: this.options.realtimeConfigForPeer,
       realtimeHandler:
         this.options.realtimeHandler?.onRealtimeEvent ||
-        this.options.realtimeHandler?.onRealtimeStartFailed
+        this.options.realtimeHandler?.onRealtimeStartFailed ||
+        this.options.realtimeHandler?.onRealtimeResumed
           ? {
               ...(this.options.realtimeHandler.onRealtimeEvent
                 ? {
@@ -508,8 +513,15 @@ export class SessionPod {
                       this.options.realtimeHandler?.onRealtimeStartFailed?.(ctx, failure),
                   }
                 : {}),
+              ...(this.options.realtimeHandler.onRealtimeResumed
+                ? {
+                    onRealtimeResumed: (peerId, agent) =>
+                      this.options.realtimeHandler?.onRealtimeResumed?.(peerId, agent, sessionId),
+                  }
+                : {}),
             }
           : undefined,
+      realtimeParkMs: this.rejoinGraceMs,
       sessionMode: this.options.sessionMode,
       sessionBudget: this.sessionBudget,
       voiceHandler,
@@ -883,6 +895,14 @@ export class SessionPod {
    */
   getRealtimeAgent(sessionId: string, peerId: string): RealtimeVoiceAgent | undefined {
     return this.slots.get(sessionId)?.host.getRealtimeAgent(peerId)
+  }
+
+  /**
+   * Whether `peerId` of session `roomId` is registered, `connected` and not in the
+   * transport-disconnect grace. `false` for an unknown session or peer.
+   */
+  isPeerTransportUp(roomId: string, peerId: string): boolean {
+    return this.slots.get(roomId)?.host.isPeerTransportUp(peerId) ?? false
   }
 
   /** Per-listener mute via the shared pod mix graph. */

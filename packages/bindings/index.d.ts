@@ -793,6 +793,8 @@ export type JsRTCDataChannel = JsRtcDataChannel
 /** WebRTC data channel exposed to JavaScript. */
 export declare class JsRtcDataChannel {
   get label(): string
+  /** Sub-protocol of the channel; empty when none was set. */
+  get protocol(): string
   get id(): number
   get readyState(): string
   bufferedAmount(): Promise<number>

@@ -175,6 +175,13 @@ impl DataChannel {
         self.inner.label()
     }
 
+    /// Returns the sub-protocol of the channel (empty when none was set).
+    ///
+    /// For a channel received from the remote peer this is the value the peer announced.
+    pub fn protocol(&self) -> &str {
+        self.inner.protocol()
+    }
+
     /// Returns the negotiated channel ID.
     pub fn id(&self) -> u16 {
         self.inner.id()

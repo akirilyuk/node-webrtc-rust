@@ -7,6 +7,7 @@ import { RTCDataChannel } from '../src/RTCDataChannel'
 function createMockNative(overrides: Partial<NativeDataChannel> = {}): NativeDataChannel {
   return {
     label: 'voice-control',
+    protocol: '',
     id: 1,
     readyState: 'open',
     bufferedAmount: async () => 0,

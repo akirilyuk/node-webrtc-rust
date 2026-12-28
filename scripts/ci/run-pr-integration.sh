@@ -94,7 +94,7 @@ if suite_enabled rust; then
   # scripts/ci/run-pr-integration.test.sh.
   cargo_test_build() {
     set -euo pipefail
-    cargo test --no-run -p node-webrtc-rust-core --lib --test peer_connection_test --test answer_dtls_role
+    cargo test --no-run -p node-webrtc-rust-core --lib --test peer_connection_test --test answer_dtls_role --test ice_srflx_acceptance_wait
     cargo test --no-run -p node-webrtc-rust-mixer
     cargo test --no-run -p node-webrtc-rust-vendor-mock
     cargo test --no-run -p node-webrtc-rust-conference
@@ -138,6 +138,9 @@ if suite_enabled rust; then
   # Answering DTLS role against an ICE-lite offerer (a=setup per option + media flows).
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_PEER_TEST_TIMEOUT_SEC" "cargo answer_dtls_role" -- \
     env WEBRTC_INCLUDE_LOOPBACK_CANDIDATES=1 cargo test -p node-webrtc-rust-core --test answer_dtls_role -- --test-threads=1
+  # Server-reflexive ICE nomination wait (0 by default, 500 ms override as the control).
+  bash "$CI_STEP" --timeout "$DEFAULT_CARGO_PEER_TEST_TIMEOUT_SEC" "cargo ice_srflx_acceptance_wait" -- \
+    cargo test -p node-webrtc-rust-core --test ice_srflx_acceptance_wait
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo mixer" -- \
     cargo test -p node-webrtc-rust-mixer
   bash "$CI_STEP" --timeout "$DEFAULT_CARGO_LIB_TIMEOUT_SEC" "cargo vendor-mock" -- \

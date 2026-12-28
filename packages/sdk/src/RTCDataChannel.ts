@@ -20,7 +20,10 @@ export class RTCDataChannel extends EventEmitter {
   readonly label: string
   /** Whether messages are delivered in send order. */
   readonly ordered: boolean
-  /** Sub-protocol negotiated for this channel. */
+  /**
+   * Sub-protocol of this channel: the `protocol` it was created with, or the one the remote peer
+   * announced for a channel received through `ondatachannel`. Empty when none was set.
+   */
   readonly protocol: string
   /** Negotiated channel id, or null when assigned by the engine. */
   readonly id: number | null
@@ -64,7 +67,7 @@ export class RTCDataChannel extends EventEmitter {
     this.id = native.id
     this.readyState = native.readyState as RTCDataChannelState
     this.ordered = init?.ordered ?? true
-    this.protocol = init?.protocol ?? ''
+    this.protocol = init ? (init.protocol ?? '') : native.protocol
     this.attachNative(native)
   }
 
@@ -301,6 +304,7 @@ function formatErrorMessage(error: unknown): string {
 function createDeferredNative(label: string, init?: RTCDataChannelInit): NativeDataChannel {
   return {
     label,
+    protocol: init?.protocol ?? '',
     id: init?.negotiated ?? 0,
     readyState: 'connecting',
     bufferedAmount: async () => 0,

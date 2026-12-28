@@ -120,7 +120,7 @@ export interface SessionPodOptions {
   /**
    * Hold the runner slot after the last client leaves so same-session reconnect can succeed. A
    * speech-to-speech session is kept as long (host option `realtimeParkMs`), and the slot stays
-   * open while one is kept.
+   * open while one is kept. {@link SessionPod.extendIdleGrace} lengthens it for one loss.
    */
   rejoinGraceMs?: number
   /**
@@ -227,6 +227,9 @@ export const DEFAULT_SESSION_REJOIN_GRACE_MS = 5_000
 /** Grace when the last peer left before WebRTC transport was ready (pre-DTLS reconnect). */
 export const DEFAULT_NEVER_CONNECTED_REJOIN_GRACE_MS = 60_000
 
+/** Upper bound of {@link SessionPod.extendIdleGrace}: an empty slot takes capacity from other sessions. */
+const MAX_IDLE_GRACE_EXTENSION_MS = 5 * 60_000
+
 interface SessionSlot {
   sessionId: string
   signaling: SignalingClient
@@ -272,6 +275,10 @@ export class SessionPod {
    * that grace is skipped. Cleared when a client joins.
    */
   private readonly windowsOver = new Set<string>()
+  /** Since when a slot is empty and the grace its teardown timer was armed with. */
+  private readonly idleSlots = new Map<string, { since: number; graceMs: number }>()
+  /** {@link extendIdleGrace} of the current loss. Cleared when a client joins or another one leaves. */
+  private readonly idleExtensions = new Map<string, number>()
   /** Single-flight teardown per session (idle / forced / drain share one destroy). */
   private readonly teardownFlights = new Map<string, Promise<void>>()
   /**
@@ -331,6 +338,8 @@ export class SessionPod {
     }
     this.parkWaits.delete(sessionId)
     this.windowsOver.delete(sessionId)
+    this.idleSlots.delete(sessionId)
+    this.idleExtensions.delete(sessionId)
     const slot = this.slots.get(sessionId)
     if (slot?.pendingEndReason === 'never_connected') {
       slot.pendingEndReason = undefined
@@ -340,7 +349,7 @@ export class SessionPod {
   private scheduleIdleTeardown(
     sessionId: string,
     endReason?: string,
-    graceMs: number = this.rejoinGraceMs,
+    baseGraceMs: number = this.rejoinGraceMs,
   ): void {
     if (!this.teardownIdle) return
     const slot = this.slots.get(sessionId)
@@ -353,6 +362,8 @@ export class SessionPod {
       if (this.parkWaits.has(sessionId)) this.endIdleWait(sessionId)
       return
     }
+    const graceMs = Math.max(baseGraceMs, this.idleExtensions.get(sessionId) ?? 0)
+    this.idleSlots.set(sessionId, { since: Date.now(), graceMs })
     if (graceMs <= 0) {
       if (this.waitForRealtimePark(sessionId)) return
       void this.teardownSession(sessionId, endReason).catch((error: unknown) => {
@@ -360,12 +371,58 @@ export class SessionPod {
       })
       return
     }
+    this.armIdleTimer(sessionId, graceMs)
+    this.log(`[pod] session ${sessionId} idle — teardown in ${graceMs}ms unless client rejoins`)
+  }
+
+  private armIdleTimer(sessionId: string, delayMs: number): void {
     const timer = setTimeout(() => {
       this.teardownTimers.delete(sessionId)
       this.finishIdleTeardown(sessionId)
-    }, graceMs)
+    }, delayMs)
     this.teardownTimers.set(sessionId, timer)
-    this.log(`[pod] session ${sessionId} idle — teardown in ${graceMs}ms unless client rejoins`)
+  }
+
+  /**
+   * Keeps the empty slot of one session open for `graceMs` after its last client left, instead of
+   * {@link SessionPodOptions.rejoinGraceMs}. For a caller that knows somebody will still come, for
+   * example a reloaded page that was turned away while its old connection was up.
+   *
+   * Call it from `voiceHandler.onPeerDisconnected` (or `onPeerSignalingLost`), or later while the
+   * slot is empty. It only lengthens the grace, and only for this loss: when a client joins, or
+   * another one leaves, it is over and has to be asked for again. A speech-to-speech session that
+   * waits for its caller still ends at its own time; only the slot stays.
+   *
+   * @param graceMs Above 0, at most 5 minutes, counted from the moment the slot is empty.
+   * @returns `false` when the pod has no such session or is already closing it.
+   * @throws {RangeError} when `graceMs` is out of range.
+   */
+  extendIdleGrace(sessionId: string, graceMs: number): boolean {
+    if (!(graceMs > 0 && graceMs <= MAX_IDLE_GRACE_EXTENSION_MS)) {
+      throw new RangeError(
+        `extendIdleGrace: graceMs must be above 0 and at most ${MAX_IDLE_GRACE_EXTENSION_MS}, got ${graceMs}`,
+      )
+    }
+    if (!this.slots.has(sessionId) || this.teardownFlights.has(sessionId)) return false
+    if (graceMs <= (this.idleExtensions.get(sessionId) ?? 0)) return true
+    this.idleExtensions.set(sessionId, graceMs)
+    this.log(`[pod] session ${sessionId} idle grace extended to ${graceMs}ms`)
+    // Not empty yet: the extension is read when the grace starts.
+    const timer = this.teardownTimers.get(sessionId)
+    const idle = this.idleSlots.get(sessionId)
+    if (!timer || !idle || graceMs <= idle.graceMs) return true
+    clearTimeout(timer)
+    idle.graceMs = graceMs
+    this.armIdleTimer(sessionId, Math.max(0, idle.since + graceMs - Date.now()))
+    return true
+  }
+
+  /** Rest of an {@link extendIdleGrace} of an empty slot; 0 or less when there is none. */
+  private idleExtensionRemainingMs(sessionId: string): number {
+    const idle = this.idleSlots.get(sessionId)
+    const extensionMs = this.idleExtensions.get(sessionId)
+    if (!idle || extensionMs === undefined) return 0
+    return idle.since + extensionMs - Date.now()
   }
 
   /** The idle grace is over: closes the slot unless a client is back or an agent is still kept. */
@@ -393,13 +450,21 @@ export class SessionPod {
     return true
   }
 
-  /** Ends the wait of an idle slot now instead of when its timer fires. */
+  /**
+   * Ends the wait of an idle slot now instead of when its timer fires. Only an
+   * {@link extendIdleGrace} that still runs keeps it.
+   */
   private endIdleWait(sessionId: string): void {
     const timer = this.teardownTimers.get(sessionId)
     if (!timer) return
     clearTimeout(timer)
     this.teardownTimers.delete(sessionId)
     this.parkWaits.delete(sessionId)
+    const extensionLeftMs = this.idleExtensionRemainingMs(sessionId)
+    if (extensionLeftMs > 0) {
+      this.armIdleTimer(sessionId, extensionLeftMs)
+      return
+    }
     this.finishIdleTeardown(sessionId)
   }
 
@@ -811,11 +876,13 @@ export class SessionPod {
         return handler?.onPeerConnected?.(ctx)
       },
       onPeerDisconnected: (ctx, reason) => {
+        this.idleExtensions.delete(sessionId)
         // A client hangup frees the slot at once (no rejoin grace).
         this.maybeScheduleIdleTeardownAfterLastPeer(sessionId, reason === 'hangup' ? 0 : undefined)
         return handler?.onPeerDisconnected?.(ctx, reason)
       },
       onPeerSignalingLost: (ctx, reason) => {
+        this.idleExtensions.delete(sessionId)
         this.maybeScheduleIdleTeardownAfterLastPeer(sessionId, this.neverConnectedRejoinGraceMs)
         return handler?.onPeerSignalingLost?.(ctx, reason)
       },

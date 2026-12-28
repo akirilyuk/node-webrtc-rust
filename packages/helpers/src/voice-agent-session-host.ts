@@ -685,7 +685,9 @@ export interface VoiceAgentSessionHostOptions {
   realtimeHandler?: RealtimeSessionHandler
   /**
    * Realtime mode: how long a running speech-to-speech session is kept after its peer connection
-   * was lost and closed, so the same peer continues the conversation when it reconnects. The time
+   * was lost and closed, so the same peer continues the conversation when it reconnects. A new
+   * join continues it only with `peerKeyVerified` (a `SignalingServer` with `protectPeerIds` and a
+   * client that sends its `peerKey` again); any other join gets a new session. The time
    * starts when the old peer is torn down. A hangup, {@link VoiceAgentSessionHost.disconnectPeer}
    * and host close stop the session at once. Default {@link DEFAULT_REALTIME_PARK_MS}; `0`
    * disables. {@link SessionPod} sets it to its `rejoinGraceMs`.
@@ -960,7 +962,7 @@ export class VoiceAgentSessionHost {
           this.log(`[voice ${peerId}] peer re-joined — replacing stale session`)
           await this.closeClientInner(peerId, { park: true })
         }
-        if (!this.mayJoinClaimParkedAgent(peerId)) await this.stopParkedRealtimeAgent(peerId)
+        if (!this.mayJoinClaimParkedAgent(info)) await this.stopParkedRealtimeAgent(peerId)
         await this.connectOrClose(peerId)
       }).catch((error: unknown) => {
         console.error(`Failed to handle peer-joined for ${peerId}:`, error)
@@ -2309,23 +2311,31 @@ export class VoiceAgentSessionHost {
     session.adoptedParkDeadline = undefined
     await this.stopDetachedRealtimeAgent(peerId, agent)
     if (this.sessions.get(peerId) !== session) return
-    this.reportRealtimeResumeFailed(peerId, error)
+    const ctx = this.createSessionContext(
+      peerId,
+      session.agent,
+      session.controlChannel,
+      session.syncChannel,
+      session.pc,
+    )
+    this.reportRealtimeResumeFailed(ctx, describeError(error))
   }
 
   /** The app-facing report of a failed resume. `onRealtimeStartFailed` belongs here. */
-  private reportRealtimeResumeFailed(peerId: string, error: unknown): void {
+  private reportRealtimeResumeFailed(ctx: VoiceSessionContext, message: string): void {
     console.error(
-      `[voice ${peerId}] speech-to-speech resume failed (session=${this.signaling.room}): ${describeError(error)}`,
+      `[voice ${ctx.peerId}] speech-to-speech resume failed (session=${ctx.roomId}): ${message}`,
     )
   }
 
   /**
-   * Whether a signaling join of `peerId` may continue that peer's parked conversation. The join has
-   * to prove that it comes from the same client; `peer-joined` does not carry that proof, so a join
-   * always gets a new session. A re-offer to the socket that is still joined needs no proof.
+   * Whether a signaling join may continue its peer id's parked conversation: only when the server
+   * matched the peer key of an earlier join. Peer ids are known to everyone in the room, so any
+   * other join could be somebody else and gets a new session. A re-offer to the socket that is
+   * still joined needs no proof.
    */
-  private mayJoinClaimParkedAgent(_peerId: string): boolean {
-    return false
+  private mayJoinClaimParkedAgent(info: PeerJoinedInfo | undefined): boolean {
+    return info?.peerKeyVerified === true
   }
 
   /**

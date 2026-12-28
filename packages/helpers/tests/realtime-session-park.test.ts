@@ -52,6 +52,7 @@ vi.mock('@node-webrtc-rust/sdk/voice', async (importOriginal) => ({
   RealtimeVoiceAgent: FakeAgent,
 }))
 
+import type { PeerJoinedInfo } from '@node-webrtc-rust/signaling'
 import {
   VoiceAgentSessionHost,
   type VoiceAgentSessionHostOptions,
@@ -72,7 +73,6 @@ interface Session {
 type Access = VoiceAgentSessionHost & {
   sessions: Map<string, Session>
   parkedRealtime: Map<string, unknown>
-  mayJoinClaimParkedAgent: (peerId: string) => boolean
   startAgentSession: (peerId: string, inbound: Promise<unknown>) => Promise<void>
   voidCloseClient: (peerId: string, session: Session, opts?: { park?: boolean }) => void
   expireConnectPhase: (peerId: string, s: Session, phase: string, ms: number) => void
@@ -100,23 +100,26 @@ describe('VoiceAgentSessionHost: speech-to-speech across a reconnect', () => {
     vi.restoreAllMocks()
   })
 
-  function makeHost(options: Partial<VoiceAgentSessionHostOptions> = {}, joinMayClaim = true) {
+  function makeHost(options: Partial<VoiceAgentSessionHostOptions> = {}) {
     const host = new VoiceAgentSessionHost(signaling as never, [], {
       realtimeConfig: { provider: 'mock' },
       realtimeParkMs: PARK_MS,
       log: () => undefined,
       ...options,
     }) as unknown as Access
-    if (joinMayClaim) vi.spyOn(host, 'mayJoinClaimParkedAgent').mockReturnValue(true)
     hosts.push(host)
     return host
   }
 
   const settle = (host: Access, peerId = PEER) => host.enqueuePeerOp(peerId, async () => undefined)
 
-  /** Signaling join up to the sent offer. */
-  async function join(host: Access, peerId = PEER): Promise<Session> {
-    signaling.emit('peer-joined', peerId)
+  /** Signaling join up to the sent offer; the server matched the peer key unless `info` says so. */
+  async function join(
+    host: Access,
+    peerId = PEER,
+    info: PeerJoinedInfo | undefined = { peerKeyVerified: true },
+  ): Promise<Session> {
+    signaling.emit('peer-joined', peerId, info)
     await settle(host, peerId)
     return host.sessions.get(peerId)!
   }
@@ -168,18 +171,26 @@ describe('VoiceAgentSessionHost: speech-to-speech across a reconnect', () => {
     expect(agent.stop).toHaveBeenCalledTimes(1)
   })
 
-  it('a join that cannot prove it is the same client gets a new session and the old one stops', async () => {
-    const host = makeHost({}, false)
-    const first = await joinAndStart(host)
-    const session = await join(host)
-    expect(session.realtimeAgent).toBe(created[1])
-    expect(session.realtimeAgent).not.toBe(first)
-    expect(first.stop).toHaveBeenCalledTimes(1)
-    expect(host.parkedRealtime.size).toBe(0)
-  })
+  it.each([
+    ['still registered', false],
+    ['parked', true],
+  ])(
+    'a join without a verified key gets a new session, the old one stops once (%s)',
+    async (_name, parked) => {
+      const host = makeHost()
+      const first = await joinAndStart(host)
+      if (parked) await loseConnection(host)
+      const session = await join(host, PEER, { participantKind: 'browser' })
+      expect(created).toHaveLength(2)
+      expect(session.realtimeAgent).toBe(created[1])
+      expect(first.resume).not.toHaveBeenCalled()
+      expect(first.stop).toHaveBeenCalledTimes(1)
+      expect(host.parkedRealtime.size).toBe(0)
+    },
+  )
 
   it('a re-offer after transport loss keeps the session without a join', async () => {
-    const host = makeHost({}, false)
+    const host = makeHost()
     const agent = await joinAndStart(host)
     host.maybeReofferAfterTransportLoss(PEER, host.sessions.get(PEER)!)
     await settle(host)

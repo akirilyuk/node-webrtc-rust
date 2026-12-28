@@ -391,7 +391,10 @@ describe('transport disconnect grace', () => {
       scheduleIdleTeardown: (id: string, reason?: string, graceMs?: number) => void
       teardownSession: (id: string, reason?: string) => Promise<void>
     }
-    pod.slots.set('session-1', { sessionId: 'session-1', host: { activeClientCount: 0 } })
+    pod.slots.set('session-1', {
+      sessionId: 'session-1',
+      host: { activeClientCount: 0, realtimeParkRemainingMs: () => 0 },
+    })
     const schedule = vi.spyOn(pod, 'scheduleIdleTeardown')
     const teardown = vi.spyOn(pod, 'teardownSession').mockResolvedValue(undefined)
     const wrapped = pod.wrapVoiceHandler('session-1')

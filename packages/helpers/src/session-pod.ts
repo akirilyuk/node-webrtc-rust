@@ -119,7 +119,8 @@ export interface SessionPodOptions {
   onSessionChange?: (event: SessionPodChangeEvent) => void | Promise<void>
   /**
    * Hold the runner slot after the last client leaves so same-session reconnect can succeed. A
-   * speech-to-speech session is kept as long (host option `realtimeParkMs`).
+   * speech-to-speech session is kept as long (host option `realtimeParkMs`), and the slot stays
+   * open while one is kept.
    */
   rejoinGraceMs?: number
   /**
@@ -255,6 +256,11 @@ export class SessionPod {
   /** Sessions mid-prepare (after capacity check, before slot is committed). */
   private readonly preparingSessions = new Set<string>()
   private readonly teardownTimers = new Map<string, ReturnType<typeof setTimeout>>()
+  /**
+   * Idle slots whose grace is over but whose host still keeps a speech-to-speech agent. Their
+   * entry in `teardownTimers` ends with the agent's deadline.
+   */
+  private readonly parkWaits = new Set<string>()
   /** Single-flight teardown per session (idle / forced / drain share one destroy). */
   private readonly teardownFlights = new Map<string, Promise<void>>()
   /**
@@ -312,6 +318,7 @@ export class SessionPod {
       clearTimeout(timer)
       this.teardownTimers.delete(sessionId)
     }
+    this.parkWaits.delete(sessionId)
     const slot = this.slots.get(sessionId)
     if (slot?.pendingEndReason === 'never_connected') {
       slot.pendingEndReason = undefined
@@ -330,9 +337,12 @@ export class SessionPod {
     }
     // WebRTC close and signaling peer-left both notify SessionPod — arm grace once.
     if (this.teardownTimers.has(sessionId)) {
+      // The grace is over already and only the kept agent held the slot: it may be gone now.
+      if (this.parkWaits.has(sessionId)) this.endIdleWait(sessionId)
       return
     }
     if (graceMs <= 0) {
+      if (this.waitForRealtimePark(sessionId)) return
       void this.teardownSession(sessionId, endReason).catch((error: unknown) => {
         console.error(`Failed to teardown idle session ${sessionId}:`, error)
       })
@@ -340,16 +350,45 @@ export class SessionPod {
     }
     const timer = setTimeout(() => {
       this.teardownTimers.delete(sessionId)
-      const current = this.slots.get(sessionId)
-      if (!current || current.host.activeClientCount > 0) return
-      void this.teardownSession(sessionId, current.pendingEndReason ?? endReason).catch(
-        (error: unknown) => {
-          console.error(`Failed to teardown idle session ${sessionId}:`, error)
-        },
-      )
+      this.finishIdleTeardown(sessionId)
     }, graceMs)
     this.teardownTimers.set(sessionId, timer)
     this.log(`[pod] session ${sessionId} idle — teardown in ${graceMs}ms unless client rejoins`)
+  }
+
+  /** The idle grace is over: closes the slot unless a client is back or an agent is still kept. */
+  private finishIdleTeardown(sessionId: string): void {
+    const current = this.slots.get(sessionId)
+    if (!current || current.host.activeClientCount > 0) return
+    if (this.waitForRealtimePark(sessionId)) return
+    void this.teardownSession(sessionId, current.pendingEndReason).catch((error: unknown) => {
+      console.error(`Failed to teardown idle session ${sessionId}:`, error)
+    })
+  }
+
+  /**
+   * A speech-to-speech agent that waits for its caller keeps the slot open until its own deadline,
+   * which nothing here extends. Returns `false` when none is kept.
+   */
+  private waitForRealtimePark(sessionId: string): boolean {
+    const remainingMs = this.slots.get(sessionId)?.host.realtimeParkRemainingMs() ?? 0
+    if (remainingMs <= 0) return false
+    this.teardownTimers.set(
+      sessionId,
+      setTimeout(() => this.endIdleWait(sessionId), remainingMs),
+    )
+    this.parkWaits.add(sessionId)
+    return true
+  }
+
+  /** Ends the wait of an idle slot now instead of when its timer fires. */
+  private endIdleWait(sessionId: string): void {
+    const timer = this.teardownTimers.get(sessionId)
+    if (!timer) return
+    clearTimeout(timer)
+    this.teardownTimers.delete(sessionId)
+    this.parkWaits.delete(sessionId)
+    this.finishIdleTeardown(sessionId)
   }
 
   get sessionBudgetSnapshot(): VoiceSessionBudgetSnapshot {
@@ -547,6 +586,12 @@ export class SessionPod {
       resolveParticipantId: (clientId) => this.resolveParticipantId(clientId),
       log: this.options.log,
     })
+
+    host.onRealtimeParkEnded = (expired) => {
+      // Expired: the whole reconnect window is over, also for a longer idle grace that still runs.
+      // Closed by the provider: the caller may still rejoin within the grace, with a new agent.
+      if (expired || this.parkWaits.has(sessionId)) this.endIdleWait(sessionId)
+    }
 
     const slot: SessionSlot = {
       sessionId,

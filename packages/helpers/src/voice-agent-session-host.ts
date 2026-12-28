@@ -867,6 +867,12 @@ export class VoiceAgentSessionHost {
   private readonly realtimeParkMs: number
   /** Running realtime agents that wait for their peer to reconnect, by peer id. */
   private readonly parkedRealtime = new Map<string, ParkedRealtimeAgent>()
+  /**
+   * Set by {@link SessionPod}: a kept agent ended without a reconnect. `expired` is true when its
+   * time was over, false when the provider closed before that.
+   * @internal
+   */
+  onRealtimeParkEnded?: (expired: boolean) => void
   /** Bounded stops of agents that left the park; host close waits for them. */
   private readonly parkedRealtimeStops = new Set<Promise<void>>()
   private clientMixer: ClientAudioMixer | undefined
@@ -2382,6 +2388,7 @@ export class VoiceAgentSessionHost {
         if (this.parkedRealtime.get(peerId) !== parked) return
         this.log(`[voice ${peerId}] parked speech-to-speech session ended`)
         void this.stopParkedRealtimeAgent(peerId)
+        this.onRealtimeParkEnded?.(false)
       },
     }
     session.realtimeAgent = undefined
@@ -2402,7 +2409,22 @@ export class VoiceAgentSessionHost {
       if (this.parkedRealtime.get(peerId) !== parked) return
       this.log(`[voice ${peerId}] no reconnect — stopping the kept speech-to-speech session`)
       void this.stopParkedRealtimeAgent(peerId)
+      this.onRealtimeParkEnded?.(true)
     }, remainingMs)
+  }
+
+  /**
+   * Longest time in ms that an agent is still kept for a reconnect; 0 when none is. For
+   * {@link SessionPod}, which keeps the slot open that long.
+   * @internal
+   */
+  realtimeParkRemainingMs(): number {
+    const now = Date.now()
+    let remaining = 0
+    for (const parked of this.parkedRealtime.values()) {
+      remaining = Math.max(remaining, (parked.deadline ?? now + this.realtimeParkMs) - now)
+    }
+    return remaining
   }
 
   private unparkRealtimeAgent(peerId: string): ParkedRealtimeAgent | undefined {

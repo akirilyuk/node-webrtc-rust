@@ -147,6 +147,12 @@ export interface SessionPodOptions {
   voiceHandler?: VoiceSessionHandler
   /** Optional binary sync data channel per WebRTC connection. */
   syncChannel?: VoiceAgentSessionHostOptions['syncChannel']
+  /**
+   * Sub-protocol of the control data channel each room's host creates. The client sees it as
+   * `RTCDataChannel.protocol` as soon as the channel arrives, before any message, so it can be
+   * used to announce a capability. Default: none (the client sees an empty string).
+   */
+  controlChannelProtocol?: VoiceAgentSessionHostOptions['controlChannelProtocol']
   /** Passed to each room's {@link VoiceAgentSessionHost}. */
   sessionMode?: 'voice' | 'data-only' | 'voice+data'
   /**
@@ -565,6 +571,7 @@ export class SessionPod {
       sessionBudget: this.sessionBudget,
       voiceHandler,
       syncChannel: this.options.syncChannel,
+      controlChannelProtocol: this.options.controlChannelProtocol,
       clientMixGraph,
       clientMixerWarn: this.options.clientMixerWarn,
       ttsBroadcast: this.options.ttsBroadcast,

@@ -76,6 +76,7 @@ import type {
   PeerDisconnectReason,
 } from './voice-session-handler.js'
 import { describeError, guard, guardCall, GUARD_PEER_ID_MAX, truncate } from './guard-call.js'
+import { redactSecrets } from './redact-secrets.js'
 
 /**
  * How long a peer whose ICE transport is disconnected/failed is kept (agent, data channels,
@@ -447,6 +448,8 @@ interface ClientSession {
    * pipeline-only feature that checks `agent` is a no-op for this peer.
    */
   realtimeAgent?: RealtimeVoiceAgent
+  /** Realtime only: secrets to remove from error text. Never logged. */
+  realtimeSecrets?: string[]
   /** False when `vad.bargeIn.flushTts` is false: barge_in does not stop the agent reply. */
   bargeFlushesTts: boolean
   /**
@@ -606,6 +609,17 @@ export interface RealtimeSessionHandler {
    * event stream.
    */
   onRealtimeEvent?(peerId: string, event: RealtimeEvent, agent: RealtimeVoiceAgent): void
+  /**
+   * Called at most once per connect when the speech-to-speech agent could not be started
+   * (usually because the vendor session could not be created or opened). Not called when no mic
+   * track arrived: the vendor start was never tried and the host closes that peer itself.
+   * `ctx` can still reach the client (`ctx.sendToClient`, `ctx.flushToClient`); `ctx.roomId` is
+   * the session id. `message` is the error text with the API key and key-like values removed
+   * and cut to 500 characters. The host does not close the peer: the handler decides. Not called
+   * when the peer left or was replaced while the start ran. A throw or a rejected promise is
+   * caught and logged.
+   */
+  onRealtimeStartFailed?(ctx: VoiceSessionContext, failure: { message: string }): void
 }
 
 export interface VoiceAgentSessionHostOptions {
@@ -1329,7 +1343,9 @@ export class VoiceAgentSessionHost {
     try {
       await (opts ? this.connectClientInner(peerId, opts) : this.connectClientInner(peerId))
     } catch (error: unknown) {
-      console.error(`Failed to connect client ${peerId}:`, error)
+      console.error(
+        `Failed to connect client session=${this.signaling.room} peer=${peerId}: ${this.redactedErrorText(error, [])}`,
+      )
       await this.closeClientInner(peerId)
     }
   }
@@ -1498,6 +1514,7 @@ export class VoiceAgentSessionHost {
 
     let agent: VoiceAgent | undefined
     let realtimeAgent: RealtimeVoiceAgent | undefined
+    let realtimeSecrets: string[] | undefined
     let agentConfig: VoiceAgentConfig | undefined = this.options.voiceConfig
     let agentOut: LocalAudioTrack | undefined
     let inboundPromise: Promise<RemoteAudioTrack> | undefined
@@ -1508,7 +1525,13 @@ export class VoiceAgentSessionHost {
       agentOut = new LocalAudioTrack(`agent-out-${peerId}`, 'voice-agent')
       if (this.isRealtimeMode()) {
         const realtimeConfig = await this.resolveRealtimeConfigForPeer(peerId)
-        realtimeAgent = new RealtimeVoiceAgent(realtimeConfig)
+        const secrets = realtimeConfig.apiKey ? [realtimeConfig.apiKey] : []
+        realtimeSecrets = secrets
+        try {
+          realtimeAgent = new RealtimeVoiceAgent(realtimeConfig)
+        } catch (error: unknown) {
+          throw new Error(this.redactedErrorText(error, secrets))
+        }
         hooks.onAgentCreated(realtimeAgent)
       } else {
         agentConfig = this.resolveVoiceConfigForPeer(peerId)
@@ -1526,6 +1549,7 @@ export class VoiceAgentSessionHost {
       syncChannel,
       agent,
       realtimeAgent,
+      ...(realtimeSecrets ? { realtimeSecrets: realtimeSecrets } : {}),
       bargeFlushesTts: (agentConfig?.vad?.bargeIn?.flushTts ?? true) !== false,
       budgetLease,
       agentStarted: false,
@@ -1955,8 +1979,49 @@ export class VoiceAgentSessionHost {
     const inboundPromise = session.inboundPromise
     delete session.inboundPromise
     void this.startAgentSession(peerId, inboundPromise).catch((error: unknown) => {
-      console.error(`Failed to start VoiceAgent for ${peerId}:`, error)
+      const secrets = session.realtimeSecrets ?? []
+      const message = this.redactedErrorText(error, secrets)
+      console.error(
+        `Failed to start VoiceAgent session=${this.signaling.room} peer=${peerId}: ${message}`,
+      )
+      this.notifyRealtimeStartFailed(peerId, session, message)
     })
+  }
+
+  /** Error text with the given secrets and key-like values removed, cut to 500 characters. */
+  private redactedErrorText(error: unknown, secrets: Array<string | undefined>): string {
+    const text = error instanceof Error ? error.message : String(error)
+    return redactSecrets(text, secrets)
+  }
+
+  /**
+   * Realtime only: tells the handler a start failed, with this peer's own context. Skipped when
+   * the peer left or was replaced meanwhile. A throw or rejection of the hook is logged only.
+   */
+  private notifyRealtimeStartFailed(peerId: string, session: ClientSession, message: string): void {
+    if (!session.realtimeAgent) return
+    if (this.sessions.get(peerId) !== session) return
+    // No mic track arrived: the vendor start was never tried and the host closes this peer itself.
+    if (!session.inboundTrack) return
+    const handler = this.options.realtimeHandler
+    if (!handler?.onRealtimeStartFailed) return
+    const ctx = this.createSessionContext(
+      peerId,
+      undefined,
+      session.controlChannel,
+      session.syncChannel,
+      session.pc,
+    )
+    const report = (error: unknown) => {
+      console.error(
+        `[voice ${peerId}] realtimeHandler.onRealtimeStartFailed failed: ${this.redactedErrorText(error, session.realtimeSecrets ?? [])}`,
+      )
+    }
+    try {
+      void Promise.resolve(handler.onRealtimeStartFailed(ctx, { message })).catch(report)
+    } catch (error: unknown) {
+      report(error)
+    }
   }
 
   private async startAgentSession(

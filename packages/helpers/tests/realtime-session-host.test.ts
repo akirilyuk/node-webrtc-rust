@@ -4,7 +4,7 @@
  * so no vendor, network or API key is needed.
  */
 import { EventEmitter } from 'node:events'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 interface FakeAgent {
   config: unknown
@@ -16,6 +16,7 @@ interface FakeAgent {
 }
 
 const created: FakeAgent[] = []
+const ctorFailure: { error?: Error } = {}
 const pipelineConstructed: unknown[] = []
 
 vi.mock('@node-webrtc-rust/sdk/voice', async (importOriginal) => {
@@ -40,6 +41,7 @@ vi.mock('@node-webrtc-rust/sdk/voice', async (importOriginal) => {
     })
     submitToolResult = vi.fn(async () => undefined)
     constructor(public config: unknown) {
+      if (ctorFailure.error) throw ctorFailure.error
       created.push(this as unknown as FakeAgent)
     }
     push(event: unknown): void {
@@ -499,5 +501,217 @@ describe('VoiceAgentSessionHost realtime start and teardown', () => {
     expect(host.resolveParticipantId('sess-1')).toBe('client-a')
     await host.disconnectPeer('client-a')
     expect(host.isVoiceClientActive('client-a')).toBe(false)
+  })
+})
+
+type StartAccess = Access & {
+  maybeStartAgentWhenTransportReady: (peerId: string, session: unknown) => void
+}
+
+describe('VoiceAgentSessionHost realtime start failure hook', () => {
+  type Ctx = Parameters<
+    NonNullable<
+      NonNullable<VoiceAgentSessionHostOptions['realtimeHandler']>['onRealtimeStartFailed']
+    >
+  >[0]
+  const calls: Array<{ ctx: Ctx; message: string }> = []
+  let errors: ReturnType<typeof vi.spyOn>
+
+  beforeEach(() => {
+    created.length = 0
+    calls.length = 0
+    errors = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+  })
+
+  afterEach(() => {
+    errors.mockRestore()
+  })
+
+  const errorText = () => errors.mock.calls.map((c) => c.map(String).join(' ')).join('\n')
+
+  function hostWithHook(
+    options: Partial<VoiceAgentSessionHostOptions> = {},
+    hook?: (ctx: Ctx, failure: { message: string }) => unknown,
+  ): StartAccess {
+    return makeHost({
+      realtimeHandler: {
+        onRealtimeStartFailed: (ctx, failure) => {
+          calls.push({ ctx, message: failure.message })
+          return hook?.(ctx, failure) as void
+        },
+      },
+      ...options,
+    }) as StartAccess
+  }
+
+  /** Drives the real caller (`maybeStartAgentWhenTransportReady`, which holds the catch). */
+  async function startViaCaller(
+    host: StartAccess,
+    peerId: string,
+    startImpl: () => Promise<void>,
+    inbound: () => Promise<unknown> = () => Promise.resolve({ kind: 'audio' }),
+  ): Promise<{ sent: unknown[]; restore: () => void }> {
+    await build(host, peerId)
+    created[created.length - 1]!.start.mockImplementation(startImpl)
+    const session = host.sessions.get(peerId) as unknown as {
+      pc: unknown
+      controlChannel: unknown
+      inboundPromise?: Promise<unknown>
+    }
+    const realPc = session.pc
+    const realChannel = session.controlChannel
+    const sent: unknown[] = []
+    session.pc = { connectionState: 'connected', close: vi.fn() }
+    session.controlChannel = { readyState: 'open', send: (d: string) => sent.push(JSON.parse(d)) }
+    session.inboundPromise = inbound()
+    host.maybeStartAgentWhenTransportReady(peerId, session)
+    return {
+      sent,
+      restore: () => {
+        session.pc = realPc
+        session.controlChannel = realChannel
+      },
+    }
+  }
+
+  it('calls the hook once with the peer context and logs session and peer id', async () => {
+    const host = hostWithHook()
+    const run = await startViaCaller(host, 'client-a', async () => {
+      throw new Error('vendor refused')
+    })
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0]!.ctx.roomId).toBe('sess-1')
+    expect(calls[0]!.ctx.peerId).toBe('client-a')
+    expect(calls[0]!.message).toBe('vendor refused')
+    const line = errorText()
+    expect(line).toContain('Failed to start VoiceAgent')
+    expect(line).toContain('sess-1')
+    expect(line).toContain('client-a')
+    run.restore()
+    await host.disconnectPeer('client-a')
+    expect(calls).toHaveLength(1)
+  })
+
+  it('ctx reaches the client on the open control channel', async () => {
+    const host = hostWithHook({}, (ctx) => ctx.sendToClient({ a: 1 }))
+    const run = await startViaCaller(host, 'client-a', async () => {
+      throw new Error('boom')
+    })
+    await vi.waitFor(() => expect(run.sent).toEqual([{ a: 1 }]))
+    run.restore()
+    await host.disconnectPeer('client-a')
+  })
+
+  it('removes the api key from the log and the message', async () => {
+    const host = hostWithHook({
+      realtimeConfig: { ...rtConfig, apiKey: 'sk-test-123456' },
+    })
+    const run = await startViaCaller(host, 'client-a', async () => {
+      throw new Error('bad key sk-test-123456')
+    })
+    await vi.waitFor(() => expect(calls).toHaveLength(1))
+    expect(calls[0]!.message).not.toContain('sk-test-123456')
+    expect(errorText()).not.toContain('sk-test-123456')
+    run.restore()
+    await host.disconnectPeer('client-a')
+  })
+
+  it('does not call the hook when the peer was replaced while the start ran', async () => {
+    const host = hostWithHook()
+    const held: { session?: unknown } = {}
+    const run = await startViaCaller(host, 'client-a', async () => {
+      host.sessions.set('client-a', { ...(held.session as object) } as never)
+      throw new Error('boom')
+    })
+    held.session = host.sessions.get('client-a')
+    await vi.waitFor(() => expect(errorText()).toContain('Failed to start VoiceAgent'))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(calls).toHaveLength(0)
+    run.restore()
+  })
+
+  it('does not call the hook when the peer left while the start ran', async () => {
+    const host = hostWithHook()
+    const run = await startViaCaller(host, 'client-a', async () => {
+      host.sessions.delete('client-a')
+      throw new Error('boom')
+    })
+    await vi.waitFor(() => expect(errorText()).toContain('Failed to start VoiceAgent'))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(calls).toHaveLength(0)
+    run.restore()
+  })
+
+  it('catches a hook that throws or rejects', async () => {
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      for (const hook of [
+        () => {
+          throw new Error('sync')
+        },
+        () => Promise.reject(new Error('async')),
+      ]) {
+        calls.length = 0
+        const host = hostWithHook({}, hook)
+        const run = await startViaCaller(host, 'client-a', async () => {
+          throw new Error('boom')
+        })
+        await vi.waitFor(() => expect(calls).toHaveLength(1))
+        await vi.waitFor(() => expect(errorText()).toContain('onRealtimeStartFailed failed'))
+        run.restore()
+        await host.disconnectPeer('client-a')
+        errors.mockClear()
+      }
+      await new Promise((r) => setTimeout(r, 20))
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
+  it('does not call the hook when no mic track arrives', async () => {
+    const host = hostWithHook()
+    const run = await startViaCaller(
+      host,
+      'client-a',
+      async () => undefined,
+      () => Promise.reject(new Error('timed out waiting for mic track')),
+    )
+    await vi.waitFor(() => expect(errorText()).toContain('Failed to start VoiceAgent'))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(calls).toHaveLength(0)
+    expect(created[created.length - 1]!.start).not.toHaveBeenCalled()
+    expect(host.sessions.has('client-a')).toBe(true)
+    run.restore()
+    await host.disconnectPeer('client-a')
+  })
+
+  it('connect failure logs session and peer id without the key', async () => {
+    const host = hostWithHook({ realtimeConfig: { ...rtConfig, apiKey: 'abcdef123456' } })
+    ctorFailure.error = new Error('bad key abcdef123456')
+    try {
+      await (host as unknown as { connectOrClose: (p: string) => Promise<void> }).connectOrClose(
+        'client-a',
+      )
+    } finally {
+      ctorFailure.error = undefined
+    }
+    const line = errorText()
+    expect(line).toContain('Failed to connect client')
+    expect(line).toContain('sess-1')
+    expect(line).toContain('client-a')
+    expect(line).toContain('<redacted>')
+    expect(line).not.toContain('abcdef123456')
+    expect(calls).toHaveLength(0)
+  })
+
+  it('does not call the hook after a successful start', async () => {
+    const host = hostWithHook()
+    const run = await startViaCaller(host, 'client-a', async () => undefined)
+    await vi.waitFor(() => expect(host.sessions.get('client-a')!.agentStarted).toBe(true))
+    expect(calls).toHaveLength(0)
+    run.restore()
+    await host.disconnectPeer('client-a')
   })
 })

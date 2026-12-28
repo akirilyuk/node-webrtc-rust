@@ -607,16 +607,21 @@ impl Inner {
                     skip_report = cur.is_none() && ps.done_index == Some(target);
                     items = log.agent_interrupt_all(cur.as_deref(), cur_played, now);
                     ps.done_index = Some(target);
+                    drop(ps);
+                    drop(q);
+                    // The log guard is held from the Interrupted event to the last item, before
+                    // `report_playback` runs, so `Closed` cannot overtake them.
+                    st.carry.clear();
+                    if let Some(rate) = st.rate {
+                        st.conv = MonoToStereo48k::new(rate).ok();
+                    }
+                    st.response_audio_ms = 0;
+                    let mut ev = RealtimeEvent::new(RealtimeEventKind::Interrupted);
+                    ev.played_ms = Some(played);
+                    ev.interrupted = true;
+                    self.emit(ev);
+                    self.emit_items(&mut log, items);
                 }
-                st.carry.clear();
-                if let Some(rate) = st.rate {
-                    st.conv = MonoToStereo48k::new(rate).ok();
-                }
-                st.response_audio_ms = 0;
-                let mut ev = RealtimeEvent::new(RealtimeEventKind::Interrupted);
-                ev.played_ms = Some(played);
-                ev.interrupted = true;
-                self.emit(ev);
                 // A writer that waits for a new connection has to see the new generation.
                 self.notify.notify_one();
                 if !skip_report {
@@ -629,7 +634,6 @@ impl Inner {
                         self.debug_line(&format!("s2s report_playback failed: {e}"));
                     }
                 }
-                self.emit_items(&mut lk(&self.log), items);
             }
             S2sOutput::ResponseEnd { status } => {
                 self.flush_carry(st);

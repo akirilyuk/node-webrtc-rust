@@ -17,7 +17,9 @@
 //!   turn has no transcript, nothing is split off.
 //! - When the agent spoke first (a greeting) and the user started at or after `E`, there is nothing
 //!   to be final: the whole user turn stays open, whatever the pause.
-//! - A tool call and the end of the session also make the user turn final.
+//! - A tool call and the end of the session also make the user turn final. A tool call splits the
+//!   turn at `E` of the open agent turn as above: what was said before `E` is one final and what
+//!   follows is another.
 //! - An agent turn is final where its item closes.
 //! - Text that belongs to a turn that is already final (a user fragment before `E`, an agent
 //!   fragment before the user speech that followed it) is appended to that item, which is returned
@@ -133,6 +135,14 @@ struct Entry {
     last_text_ms: u64,
     /// User items that await their final: an agent item closed since this item closed.
     agent_closed_since: bool,
+}
+
+fn item_id(item: &ConversationItem) -> &str {
+    match item {
+        ConversationItem::User { id, .. }
+        | ConversationItem::Agent { id, .. }
+        | ConversationItem::ToolCall { id, .. } => id,
+    }
 }
 
 struct Fragment {
@@ -252,8 +262,13 @@ impl ConversationLog {
         else {
             return None;
         };
-        if !self.derive_finals || text.trim().is_empty() || !self.finals_sent.insert(id.clone()) {
+        if !self.derive_finals || text.trim().is_empty() || self.finals_sent.contains(id) {
             return None;
+        }
+        // An item that was evicted between closing and emitting still gets its final, but its id
+        // is not kept: nothing can ask for it again.
+        if self.items.iter().any(|e| item_id(&e.item) == id) {
+            self.finals_sent.insert(id.clone());
         }
         Some(text.clone())
     }
@@ -292,7 +307,8 @@ impl ConversationLog {
             agent_closed_since: false,
         });
         while self.items.len() > self.max_items {
-            self.items.remove(0);
+            let gone = self.items.remove(0);
+            self.finals_sent.remove(item_id(&gone.item));
             self.truncated = true;
         }
     }
@@ -393,16 +409,24 @@ impl ConversationLog {
         (Some(e.item.clone()), next)
     }
 
-    /// Derived finals: a tool call makes the user turn that caused it final.
+    /// Derived finals: a tool call makes the user turn that caused it final. When the agent's text
+    /// ended in the middle of the fragments (a question that came after the agent's answer), the
+    /// part before that end is one final and the rest another.
     pub fn user_turn_done(&mut self) -> Vec<ConversationItem> {
-        let (done, _) = self.close_user(None);
-        if done.is_some() {
-            let agent_end_ms = self.open_agent().and_then(|a| self.items[a].last_end_ms);
+        let end = self.open_agent().and_then(|a| self.items[a].last_end_ms);
+        let (first, next) = self.close_user(end);
+        let mut done: Vec<_> = first.into_iter().collect();
+        for f in next {
+            self.add_user_fragment(f);
+        }
+        let (rest, _) = self.close_user(None);
+        done.extend(rest);
+        if !done.is_empty() {
             if let Some(u) = self.items.iter().rposition(Entry::is_user) {
-                self.items[u].closed_before_ms = agent_end_ms;
+                self.items[u].closed_before_ms = end;
             }
         }
-        done.into_iter().collect()
+        done
     }
 
     /// Finishes agent item `i`. With derived finals the user turn it answered comes first.
@@ -455,7 +479,16 @@ impl ConversationLog {
             return Vec::new();
         }
         if self.open_user().is_none() {
-            if let Some(i) = self.items.iter().rposition(Entry::is_user) {
+            // With two closed questions a fragment from before `E` belongs to the first one: pick
+            // the newest user item that did not start after the fragment.
+            let newest = self.items.iter().rposition(|e| {
+                e.is_user()
+                    && match (e.first_start_ms, times.start_ms) {
+                        (Some(first), Some(start)) => first <= start,
+                        _ => true,
+                    }
+            });
+            if let Some(i) = newest {
                 let e = &mut self.items[i];
                 let late = times.start_ms.zip(e.closed_before_ms);
                 if late.is_some_and(|(start, end)| start < end) {
@@ -880,14 +913,6 @@ mod tests {
         end_ms: None,
     };
 
-    fn item_id(item: &ConversationItem) -> &str {
-        match item {
-            ConversationItem::User { id, .. }
-            | ConversationItem::Agent { id, .. }
-            | ConversationItem::ToolCall { id, .. } => id,
-        }
-    }
-
     /// `(id, text, final from the vendor)` of every user item.
     fn users(log: &ConversationLog) -> Vec<(String, String, bool)> {
         let all = log.snapshot();
@@ -1083,5 +1108,41 @@ mod tests {
         assert!(log.user_partial("two", NO_TIMES, 300).is_empty());
         let texts: Vec<_> = users(&log).into_iter().map(|(_, t, _)| t).collect();
         assert_eq!(texts, ["one", "two"]);
+    }
+
+    #[test]
+    fn finals_sent_follows_the_cap_and_each_turn_gets_one_final() {
+        let mut log = ConversationLog::new(2);
+        log.set_derive_finals(true);
+        let mut finals = 0;
+        for i in 0..10u64 {
+            let times = FragmentTimes {
+                start_ms: Some(i * 10_000),
+                end_ms: Some(i * 10_000 + 200),
+            };
+            log.user_partial(&format!("q{i}"), times, i * 10_000);
+            for item in log.user_turn_done() {
+                if log.take_derived_final(&item).is_some() {
+                    finals += 1;
+                }
+                assert!(
+                    log.take_derived_final(&item).is_none(),
+                    "second final for {item:?}"
+                );
+            }
+            assert!(log.finals_sent.len() <= 2, "{:?}", log.finals_sent);
+        }
+        assert_eq!(finals, 10);
+    }
+
+    #[test]
+    fn evicted_item_still_gets_its_final_but_is_not_remembered() {
+        let mut log = ConversationLog::new(1);
+        log.set_derive_finals(true);
+        log.user_partial("a", FragmentTimes::default(), 1);
+        let done = log.user_turn_done();
+        log.user_final("other", 2);
+        assert_eq!(log.take_derived_final(&done[0]).as_deref(), Some("a"));
+        assert!(log.finals_sent.is_empty());
     }
 }

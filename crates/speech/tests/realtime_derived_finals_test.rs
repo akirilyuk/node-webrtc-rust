@@ -517,3 +517,100 @@ async fn vendor_with_real_finals_gets_no_derived_ones() {
         .collect();
     assert_eq!(finals, ["U:hello", "A:hi there"]);
 }
+
+/// Q1, the answer, Q2, then a tool call while the answer still plays: two user finals, each once.
+#[tokio::test(start_paused = true)]
+async fn tool_call_during_playback_splits_the_next_question() {
+    let mut h = harness(false).await;
+    h.user("Q1", 1000);
+    h.agent("Answer", 2000);
+    h.audio(5000);
+    h.user("Q2", 4000);
+    h.tool_call();
+    h.settle().await;
+    assert_eq!(h.story(), ["U:Q1", "u:Q1", "U:Q2", "u:Q2", "tool"]);
+    h.playback_ends().await;
+    h.agent.stop().await.unwrap();
+    let rest = h.story();
+    assert!(rest.contains(&"A:Answer".to_string()), "{rest:?}");
+    assert!(!rest.iter().any(|e| e.starts_with("U:")), "{rest:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_call_with_a_second_fragment_close_to_the_first_is_one_final() {
+    let mut h = harness(false).await;
+    h.user("Q1", 1000);
+    h.agent("Answer", 2000);
+    h.audio(5000);
+    h.user("Q2", 4000);
+    h.user("more", 4300);
+    h.tool_call();
+    h.settle().await;
+    assert_eq!(h.story(), ["U:Q1", "u:Q1", "U:Q2more", "u:Q2more", "tool"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_call_with_a_second_fragment_overlapping_the_agent_is_one_final() {
+    let mut h = harness(false).await;
+    h.user("Q1", 1000);
+    h.user("Q2", 1300);
+    h.agent("Answer", 1500);
+    h.audio(5000);
+    h.tool_call();
+    h.settle().await;
+    assert_eq!(h.story(), ["U:Q1Q2", "u:Q1Q2", "tool"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn late_fragment_after_the_tool_call_split_joins_the_first_question() {
+    let mut h = harness(false).await;
+    h.user("Q1", 1000);
+    h.agent("Answer", 2000);
+    h.audio(5000);
+    h.user("Q2", 4000);
+    h.tool_call();
+    h.settle().await;
+    h.story();
+    // Starts before the agent's end (2200): belongs to Q1.
+    h.user("late", 2100);
+    h.settle().await;
+    let story = h.story();
+    assert_eq!(story, ["u:Q1late"], "{story:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_first_then_one_question_then_tool_call_is_one_final() {
+    let mut h = harness(false).await;
+    h.agent("Hello", 0);
+    h.audio(5000);
+    h.user("Q1", 1000);
+    h.tool_call();
+    h.settle().await;
+    assert_eq!(h.story(), ["U:Q1", "u:Q1", "tool"]);
+}
+
+/// A blocking `report_playback` must not hold back the items of an interruption.
+#[tokio::test(start_paused = true)]
+async fn interruption_items_precede_closed_while_report_playback_blocks() {
+    let mut h = harness(false).await;
+    h.mock.set_block_report(true);
+    h.user("Q1", 1000);
+    h.agent("Answer", 2000);
+    h.audio(5000);
+    h.settle().await;
+    h.mock.send(S2sOutput::Interrupted { output_index: None });
+    h.settle().await;
+    h.agent.stop().await.unwrap();
+    let story = h.story();
+    let closed = story.iter().position(|e| e == "closed").expect("closed");
+    for want in ["u:Q1", "a:Answer"] {
+        let at: Vec<_> = story
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| *e == want)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "{want} in {story:?}");
+        assert!(at[0] < closed, "{want} after closed in {story:?}");
+    }
+}

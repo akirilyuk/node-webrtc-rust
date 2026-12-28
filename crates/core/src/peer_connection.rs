@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
+use std::time::Duration;
 
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_OPUS, MIME_TYPE_TELEPHONE_EVENT};
@@ -348,6 +349,41 @@ fn flag_on(raw: Option<&str>) -> bool {
     matches!(raw.map(str::trim), Some("1") | Some("true"))
 }
 
+/// Env override for the server-reflexive ICE acceptance wait, in milliseconds (0 to 5000).
+const SRFLX_ACCEPTANCE_MIN_WAIT_ENV: &str = "NWR_ICE_SRFLX_ACCEPTANCE_MIN_WAIT_MS";
+/// Largest accepted override, in milliseconds.
+const SRFLX_ACCEPTANCE_MIN_WAIT_MAX_MS: u64 = 5000;
+
+/// How long the controlling ICE agent waits before it nominates a pair with a server-reflexive
+/// candidate. webrtc-rs defaults to 500 ms; nwr uses 0, because almost every client is behind
+/// NAT and the wait added about 500 ms to every connect. A working host pair still wins: it has
+/// the higher priority and succeeds first. Host, peer-reflexive and relay waits keep the
+/// webrtc-rs defaults (0, 1000, 2000 ms).
+fn apply_ice_acceptance_waits_from_env(settings: &mut SettingEngine) {
+    let raw = std::env::var(SRFLX_ACCEPTANCE_MIN_WAIT_ENV).ok();
+    settings.set_srflx_acceptance_min_wait(Some(srflx_acceptance_min_wait_from(raw.as_deref())));
+}
+
+/// Parses the `NWR_ICE_SRFLX_ACCEPTANCE_MIN_WAIT_MS` value. Unset means 0 ms; anything that is
+/// not an integer from 0 to 5000 logs one warning and also means 0 ms.
+fn srflx_acceptance_min_wait_from(raw: Option<&str>) -> Duration {
+    let Some(raw) = raw else {
+        return Duration::ZERO;
+    };
+    match raw.trim().parse::<u64>() {
+        Ok(ms) if ms <= SRFLX_ACCEPTANCE_MIN_WAIT_MAX_MS => Duration::from_millis(ms),
+        _ => {
+            // stderr is always on (container logs); `log::warn!` reaches the opt-in native trace.
+            let notice = format!(
+                "{SRFLX_ACCEPTANCE_MIN_WAIT_ENV}={raw:?} is not an integer from 0 to {SRFLX_ACCEPTANCE_MIN_WAIT_MAX_MS}; using 0"
+            );
+            eprintln!("{notice}");
+            log::warn!("{notice}");
+            Duration::ZERO
+        }
+    }
+}
+
 /// The cached webrtc-rs API for `dtls_role`. The answering DTLS role lives on the
 /// `SettingEngine`, which is per API, so each forced role gets its own cached API; `Auto` keeps
 /// the original shared one.
@@ -360,12 +396,19 @@ fn shared_api(dtls_role: DtlsRole) -> Result<Arc<API>, CoreError> {
     if let Some(api) = cell.get() {
         return Ok(Arc::clone(api));
     }
-    let api = build_api(dtls_role)?;
+    let api = build_api(dtls_role, None, true)?;
     let _ = cell.set(Arc::clone(&api));
     Ok(Arc::clone(cell.get().unwrap_or(&api)))
 }
 
-fn build_api(dtls_role: DtlsRole) -> Result<Arc<API>, CoreError> {
+/// Builds a webrtc-rs API. `srflx_acceptance_min_wait` `None` reads the env override
+/// (`apply_ice_acceptance_waits_from_env`); `Some` is the test-only constructor's fixed wait.
+/// `host_candidates` `false` (test-only) gathers no host candidates at all.
+fn build_api(
+    dtls_role: DtlsRole,
+    srflx_acceptance_min_wait: Option<Duration>,
+    host_candidates: bool,
+) -> Result<Arc<API>, CoreError> {
     let mut media_engine = MediaEngine::default();
     // Register Opus first with our fmtp (stereo + FEC; optional maxaveragebitrate). Default Opus uses the
     // same PT 111 and is skipped by MediaEngine::add_codec — otherwise offer/answer SDP only
@@ -407,6 +450,13 @@ fn build_api(dtls_role: DtlsRole) -> Result<Arc<API>, CoreError> {
     let mut setting_engine = SettingEngine::default();
     apply_nat_1to1_from_env(&mut setting_engine);
     apply_loopback_candidates_from_env(&mut setting_engine);
+    match srflx_acceptance_min_wait {
+        None => apply_ice_acceptance_waits_from_env(&mut setting_engine),
+        Some(wait) => setting_engine.set_srflx_acceptance_min_wait(Some(wait)),
+    }
+    if !host_candidates {
+        setting_engine.set_ip_filter(Box::new(|_: std::net::IpAddr| false));
+    }
     match dtls_role {
         DtlsRole::Auto => {}
         DtlsRole::Client => setting_engine.set_answering_dtls_role(DTLSRole::Client)?,
@@ -427,7 +477,6 @@ impl PeerConnection {
     /// Creates a new peer connection with the given configuration.
     pub async fn new(config: PeerConnectionConfig) -> Result<Self, CoreError> {
         let original = config.clone();
-        let mut config = config;
         config.apply_debug_override();
         debug_call!(
             "core::peer_connection",
@@ -436,6 +485,31 @@ impl PeerConnection {
             config.ice_servers.len()
         );
         let api = shared_api(config.dtls_role)?;
+        Self::new_with_api(api, original, config).await
+    }
+
+    /// Test-only: a peer connection on its own, uncached API. `srflx_acceptance_min_wait`
+    /// `Some` replaces the env/default server-reflexive ICE acceptance wait (`None` keeps the
+    /// production path); `host_candidates` `false` gathers no host candidates, so only
+    /// server-reflexive (or relay) candidates exist. Lets a test compare waits in one process
+    /// without mutating the environment.
+    #[doc(hidden)]
+    pub async fn new_for_ice_test(
+        config: PeerConnectionConfig,
+        srflx_acceptance_min_wait: Option<Duration>,
+        host_candidates: bool,
+    ) -> Result<Self, CoreError> {
+        let original = config.clone();
+        config.apply_debug_override();
+        let api = build_api(config.dtls_role, srflx_acceptance_min_wait, host_candidates)?;
+        Self::new_with_api(api, original, config).await
+    }
+
+    async fn new_with_api(
+        api: Arc<API>,
+        original: PeerConnectionConfig,
+        mut config: PeerConnectionConfig,
+    ) -> Result<Self, CoreError> {
         config.ice_servers = crate::ice_resolve::resolve_ice_servers(config.ice_servers).await;
         let rtc_config = config.into_rtc_configuration();
         let pc = Arc::new(api.new_peer_connection(rtc_config).await?);
@@ -963,5 +1037,41 @@ mod loopback_env_tests {
             loopback_settings(Some("1"), Some("0")),
             LoopbackMode::Include
         );
+    }
+}
+
+#[cfg(test)]
+mod ice_acceptance_wait_tests {
+    use std::time::Duration;
+
+    use super::srflx_acceptance_min_wait_from;
+
+    #[test]
+    fn srflx_wait_defaults_to_zero() {
+        assert_eq!(srflx_acceptance_min_wait_from(None), Duration::ZERO);
+        assert_eq!(srflx_acceptance_min_wait_from(Some("0")), Duration::ZERO);
+    }
+
+    #[test]
+    fn srflx_wait_accepts_0_to_5000_ms() {
+        assert_eq!(
+            srflx_acceptance_min_wait_from(Some("250")),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            srflx_acceptance_min_wait_from(Some("5000")),
+            Duration::from_millis(5000)
+        );
+    }
+
+    #[test]
+    fn srflx_wait_rejects_invalid_values_with_zero() {
+        for raw in ["5001", "-1", "abc", ""] {
+            assert_eq!(
+                srflx_acceptance_min_wait_from(Some(raw)),
+                Duration::ZERO,
+                "{raw:?}"
+            );
+        }
     }
 }

@@ -35,6 +35,8 @@ const ICE_SERVER_ALLOWLIST: Record<string, string> = {
   'packages/sdk/tests/loopback-ice-config.test.ts': 'this guard',
   'packages/sdk/tests/prewarm-ice-servers.test.ts':
     'resolves an IP-literal and a .invalid url only; never creates a peer connection or gathers',
+  'crates/core/tests/ice_srflx_acceptance_wait.rs':
+    'stun: url of an in-test STUN server on 127.0.0.1 (vendored turn crate); no external STUN or DNS',
 }
 
 const EXAMPLES_DIR = join(REPO_ROOT, 'examples')

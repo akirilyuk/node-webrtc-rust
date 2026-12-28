@@ -16,6 +16,7 @@ interface FakeAgent {
 }
 
 const created: FakeAgent[] = []
+const ctorFailure: { error?: Error } = {}
 const pipelineConstructed: unknown[] = []
 
 vi.mock('@node-webrtc-rust/sdk/voice', async (importOriginal) => {
@@ -40,6 +41,7 @@ vi.mock('@node-webrtc-rust/sdk/voice', async (importOriginal) => {
     })
     submitToolResult = vi.fn(async () => undefined)
     constructor(public config: unknown) {
+      if (ctorFailure.error) throw ctorFailure.error
       created.push(this as unknown as FakeAgent)
     }
     push(event: unknown): void {
@@ -547,6 +549,7 @@ describe('VoiceAgentSessionHost realtime start failure hook', () => {
     host: StartAccess,
     peerId: string,
     startImpl: () => Promise<void>,
+    inbound: () => Promise<unknown> = () => Promise.resolve({ kind: 'audio' }),
   ): Promise<{ sent: unknown[]; restore: () => void }> {
     await build(host, peerId)
     created[created.length - 1]!.start.mockImplementation(startImpl)
@@ -560,7 +563,7 @@ describe('VoiceAgentSessionHost realtime start failure hook', () => {
     const sent: unknown[] = []
     session.pc = { connectionState: 'connected', close: vi.fn() }
     session.controlChannel = { readyState: 'open', send: (d: string) => sent.push(JSON.parse(d)) }
-    session.inboundPromise = Promise.resolve({ kind: 'audio' })
+    session.inboundPromise = inbound()
     host.maybeStartAgentWhenTransportReady(peerId, session)
     return {
       sent,
@@ -665,6 +668,42 @@ describe('VoiceAgentSessionHost realtime start failure hook', () => {
     } finally {
       process.off('unhandledRejection', unhandled)
     }
+  })
+
+  it('does not call the hook when no mic track arrives', async () => {
+    const host = hostWithHook()
+    const run = await startViaCaller(
+      host,
+      'client-a',
+      async () => undefined,
+      () => Promise.reject(new Error('timed out waiting for mic track')),
+    )
+    await vi.waitFor(() => expect(errorText()).toContain('Failed to start VoiceAgent'))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(calls).toHaveLength(0)
+    expect(created[created.length - 1]!.start).not.toHaveBeenCalled()
+    expect(host.sessions.has('client-a')).toBe(true)
+    run.restore()
+    await host.disconnectPeer('client-a')
+  })
+
+  it('connect failure logs session and peer id without the key', async () => {
+    const host = hostWithHook({ realtimeConfig: { ...rtConfig, apiKey: 'abcdef123456' } })
+    ctorFailure.error = new Error('bad key abcdef123456')
+    try {
+      await (host as unknown as { connectOrClose: (p: string) => Promise<void> }).connectOrClose(
+        'client-a',
+      )
+    } finally {
+      ctorFailure.error = undefined
+    }
+    const line = errorText()
+    expect(line).toContain('Failed to connect client')
+    expect(line).toContain('sess-1')
+    expect(line).toContain('client-a')
+    expect(line).toContain('<redacted>')
+    expect(line).not.toContain('abcdef123456')
+    expect(calls).toHaveLength(0)
   })
 
   it('does not call the hook after a successful start', async () => {

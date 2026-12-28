@@ -103,7 +103,7 @@ export interface SessionPodOptions {
       agent: RealtimeVoiceAgent,
       sessionId: string,
     ): void
-    /** Same as the host's `onRealtimeStartFailed`; `ctx.roomId` is the session id. */
+    /** Same as the host's `onRealtimeStartFailed` (not called when no mic track arrived); `ctx.roomId` is the session id. */
     onRealtimeStartFailed?(ctx: VoiceSessionContext, failure: { message: string }): void
   }
   /** Per-peer voice config; see {@link VoiceAgentSessionHostOptions.voiceConfigForPeer}. */

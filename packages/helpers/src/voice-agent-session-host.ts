@@ -610,7 +610,9 @@ export interface RealtimeSessionHandler {
    */
   onRealtimeEvent?(peerId: string, event: RealtimeEvent, agent: RealtimeVoiceAgent): void
   /**
-   * Called at most once per connect when the vendor session could not be created or started.
+   * Called at most once per connect when the speech-to-speech agent could not be started
+   * (usually because the vendor session could not be created or opened). Not called when no mic
+   * track arrived: the vendor start was never tried and the host closes that peer itself.
    * `ctx` can still reach the client (`ctx.sendToClient`, `ctx.flushToClient`); `ctx.roomId` is
    * the session id. `message` is the error text with the API key and key-like values removed
    * and cut to 500 characters. The host does not close the peer: the handler decides. Not called
@@ -1523,8 +1525,13 @@ export class VoiceAgentSessionHost {
       agentOut = new LocalAudioTrack(`agent-out-${peerId}`, 'voice-agent')
       if (this.isRealtimeMode()) {
         const realtimeConfig = await this.resolveRealtimeConfigForPeer(peerId)
-        realtimeAgent = new RealtimeVoiceAgent(realtimeConfig)
-        realtimeSecrets = realtimeConfig.apiKey ? [realtimeConfig.apiKey] : []
+        const secrets = realtimeConfig.apiKey ? [realtimeConfig.apiKey] : []
+        realtimeSecrets = secrets
+        try {
+          realtimeAgent = new RealtimeVoiceAgent(realtimeConfig)
+        } catch (error: unknown) {
+          throw new Error(this.redactedErrorText(error, secrets))
+        }
         hooks.onAgentCreated(realtimeAgent)
       } else {
         agentConfig = this.resolveVoiceConfigForPeer(peerId)
@@ -1994,6 +2001,8 @@ export class VoiceAgentSessionHost {
   private notifyRealtimeStartFailed(peerId: string, session: ClientSession, message: string): void {
     if (!session.realtimeAgent) return
     if (this.sessions.get(peerId) !== session) return
+    // No mic track arrived: the vendor start was never tried and the host closes this peer itself.
+    if (!session.inboundTrack) return
     const handler = this.options.realtimeHandler
     if (!handler?.onRealtimeStartFailed) return
     const ctx = this.createSessionContext(

@@ -52,9 +52,9 @@ function isTone(pcm: Buffer): boolean {
   return Math.sqrt(sum / Math.max(1, samples.length)) > 1000
 }
 
-async function connectClient(url: string, peerKey: string): Promise<Client> {
+async function connectClient(url: string, peerKey: string, peerId = PEER): Promise<Client> {
   const pc = new RTCPeerConnection(defaultIceConfig)
-  const mic = new LocalAudioTrack(`${PEER}-mic`, `stream-${PEER}`)
+  const mic = new LocalAudioTrack(`${peerId}-mic`, `stream-${peerId}`)
   await pc.addTrack(mic)
   let heard = 0
   let open = true
@@ -72,7 +72,7 @@ async function connectClient(url: string, peerKey: string): Promise<Client> {
       }
     })()
   }
-  const signaling = new SignalingClient({ url, room: SESSION_ID, peerId: PEER, peerKey })
+  const signaling = new SignalingClient({ url, room: SESSION_ID, peerId, peerKey })
   const stopNegotiate = autoNegotiate({ pc, signaling, polite: true })
   await signaling.connect()
   await waitForConnection(pc)
@@ -140,8 +140,8 @@ describe('SessionPod: speech-to-speech across a reconnect (native, mock provider
     })
     cleanups.push(() => pod.close())
     await pod.ensureSession(SESSION_ID)
-    const connect = async (key = KEY): Promise<Client> => {
-      const client = await connectClient(url, key)
+    const connect = async (key = KEY, peerId = PEER): Promise<Client> => {
+      const client = await connectClient(url, key, peerId)
       cleanups.push(() => client.close())
       return client
     }
@@ -318,6 +318,112 @@ describe('SessionPod: speech-to-speech across a reconnect (native, mock provider
     await vi.waitFor(() => expect(resumed).toEqual([agents[0]]), { timeout: 15_000 })
     expect(pod.getRealtimeAgent(SESSION_ID, PEER)).toBe(agents[0])
     expect(agents).toHaveLength(1)
+  }, 60_000)
+
+  /** A page that was turned away dials again after the old page's connection is gone. */
+  it('extendIdleGrace: a join within it gets in, and the slot closes after the next grace', async () => {
+    const rejoinMs = 500
+    const extendedMs = 6_000
+    const destroyed: number[] = []
+    const disconnected: string[] = []
+    let extend = true
+    const { pod, agents, resumed, connect } = await startPod({
+      sessionMode: 'voice',
+      protectPeerIds: true,
+      pod: {
+        rejoinGraceMs: rejoinMs,
+        voiceHandler: {
+          onPeerDisconnected: (ctx) => {
+            disconnected.push(ctx.peerId)
+            if (extend) expect(pod.extendIdleGrace(SESSION_ID, extendedMs)).toBe(true)
+          },
+        },
+        onSessionChange: (event) => {
+          if (event.action === 'destroyed') destroyed.push(Date.now())
+        },
+      },
+    })
+    /** What the expired transport grace does; resolves when the peer is really gone. */
+    const lose = async (peerId: string): Promise<number> => {
+      const { host } = (
+        pod as unknown as {
+          slots: Map<
+            string,
+            {
+              host: {
+                sessions: Map<string, unknown>
+                voidCloseClient: (id: string, s: unknown, o: { park: boolean }) => void
+              }
+            }
+          >
+        }
+      ).slots.get(SESSION_ID)!
+      host.voidCloseClient(peerId, host.sessions.get(peerId), { park: true })
+      await vi.waitFor(() => expect(pod.activeConnectionCount).toBe(0), {
+        timeout: 15_000,
+        interval: 5,
+      })
+      return Date.now()
+    }
+
+    await connect()
+    await vi.waitFor(() => expect(agents).toHaveLength(1), { timeout: 10_000 })
+    const emptyAt = await lose(PEER)
+    expect(disconnected).toEqual([PEER])
+    // The conversation still ends at its own time, long before the slot.
+    await vi.waitFor(() => expect(agents[0]!.isRunning()).toBe(false), { timeout: 5_000 })
+    await delay(emptyAt + rejoinMs * 3 - Date.now())
+    expect(destroyed).toHaveLength(0)
+
+    const page = 'client-reloaded-page'
+    await connect('key-of-the-reloaded-page-0123456789', page)
+    await vi.waitFor(() => expect(agents).toHaveLength(2), { timeout: 15_000 })
+    expect(pod.getRealtimeAgent(SESSION_ID, page)).toBe(agents[1])
+    expect(resumed).toHaveLength(0)
+    expect(destroyed).toHaveLength(0)
+
+    // The extension belonged to the first loss.
+    extend = false
+    const emptyAgainAt = await lose(page)
+    await vi.waitFor(() => expect(destroyed).toHaveLength(1), { timeout: 15_000, interval: 10 })
+    expect(destroyed[0]! - emptyAgainAt).toBeLessThan(extendedMs - 1_000)
+  }, 60_000)
+
+  it('extendIdleGrace: nobody joins, the slot closes after it', async () => {
+    const extendedMs = 2_500
+    const destroyed: number[] = []
+    const { pod, agents, connect } = await startPod({
+      sessionMode: 'voice',
+      protectPeerIds: true,
+      pod: {
+        rejoinGraceMs: 300,
+        transportDisconnectGraceMs: 300,
+        transportReofferAfterMs: 0,
+        voiceHandler: {
+          onPeerDisconnected: () => void pod.extendIdleGrace(SESSION_ID, extendedMs),
+        },
+        onSessionChange: (event) => {
+          if (event.action === 'destroyed') destroyed.push(Date.now())
+        },
+      },
+    })
+    await connect()
+    await vi.waitFor(() => expect(agents).toHaveLength(1), { timeout: 10_000 })
+    const { host } = (
+      pod as unknown as {
+        slots: Map<
+          string,
+          { host: HostAccess & { voidCloseClient: (id: string, s: unknown, o: object) => void } }
+        >
+      }
+    ).slots.get(SESSION_ID)!
+    const closeStartedAt = Date.now()
+    host.voidCloseClient(PEER, host.sessions.get(PEER), { park: true })
+    await vi.waitFor(() => expect(destroyed).toHaveLength(1), { timeout: 15_000, interval: 10 })
+    // The time counts from the empty slot, which is later than this.
+    expect(destroyed[0]! - closeStartedAt).toBeGreaterThanOrEqual(extendedMs)
+    expect(agents[0]!.isRunning()).toBe(false)
+    expect(pod.activeSessionCount).toBe(0)
   }, 60_000)
 
   it('nobody answers the re-offer: the agent stops after the late-answer time, then the slot closes', async () => {

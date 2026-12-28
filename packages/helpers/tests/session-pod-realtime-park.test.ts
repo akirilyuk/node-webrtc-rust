@@ -234,10 +234,14 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
     })
 
     /** The caller stays on signaling and gets a replacement offer that it does not answer. */
-    async function unansweredReoffer(prepare?: (ctx: Context) => Promise<unknown>) {
+    async function unansweredReoffer(
+      prepare?: (ctx: Context) => Promise<unknown>,
+      overrides: Partial<SessionPodOptions> = {},
+    ) {
       const ctx = await setup({
         neverConnectedRejoinGraceMs: 60_000,
         transportDisconnectGraceMs: LONG_TRANSPORT_MS,
+        ...overrides,
       })
       const { host, join } = ctx
       const client = await join()
@@ -276,6 +280,22 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
       expect(destroyed).toHaveLength(1)
       expect(pod.activeSessionCount).toBe(0)
       await pass(61_000)
+      expect(destroyed).toHaveLength(1)
+    })
+
+    it('extendIdleGrace wins over the end of the window', async () => {
+      const extendedMs = 5_000
+      let extend: () => unknown = () => undefined
+      const { pod, host, destroyed, agent } = await unansweredReoffer(undefined, {
+        voiceHandler: { onPeerSignalingLost: () => void extend() },
+      })
+      extend = () => pod.extendIdleGrace(SESSION, extendedMs)
+      await pass(LIMIT_MS + 100)
+      await settled(() => host.activeClientCount === 0)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      await pass(extendedMs - 200)
+      expect(destroyed).toHaveLength(0)
+      await pass(400)
       expect(destroyed).toHaveLength(1)
     })
 
@@ -366,6 +386,35 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
     expect(destroyed[0]!.endReason).toBe('kicked')
     expect(Date.now() - lostAt).toBeLessThan(WINDOW_MS)
     expect(agent.stop).toHaveBeenCalledTimes(1)
+  })
+
+  it.each<[string, number]>([
+    ['before the slot waits for the agent', 0],
+    ['while the slot waits for the agent', REJOIN_MS + 200],
+  ])('extendIdleGrace %s: agent ends at its own time, the slot stays', async (_name, afterMs) => {
+    const extendedMs = WINDOW_MS + 1_000
+    const { pod, host, destroyed, join, agent, lostAt } = await dropDuringReoffer()
+    await sleep(afterMs)
+    expect(pod.extendIdleGrace(SESSION, extendedMs)).toBe(true)
+    await vi.waitFor(() => expect(agent.stop).toHaveBeenCalledTimes(1), {
+      timeout: 5_000,
+      interval: 5,
+    })
+    expect(host.parkedRealtime.size).toBe(0)
+    await sleep(100)
+    expect(destroyed).toHaveLength(0)
+
+    if (afterMs === 0) {
+      await vi.waitFor(() => expect(destroyed).toHaveLength(1), { timeout: 5_000, interval: 5 })
+      // The slot was empty some time after the loss.
+      expect(Date.now() - lostAt).toBeGreaterThanOrEqual(extendedMs)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      return
+    }
+    await join('client-b')
+    expect(pod.slots.get(SESSION)?.host).toBe(host)
+    expect(created).toHaveLength(2)
+    expect(agent.resume).not.toHaveBeenCalled()
   })
 
   it.each<[string, Partial<SessionPodOptions>]>([

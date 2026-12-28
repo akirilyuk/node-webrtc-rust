@@ -84,4 +84,49 @@ describe('SessionPod realtime options', () => {
       await server.close().catch(() => undefined)
     }
   })
+  it('passes onRealtimeStartFailed on to the host handler, with or without onRealtimeEvent', async () => {
+    type HostHandler = {
+      onRealtimeEvent?: unknown
+      onRealtimeStartFailed?: (ctx: unknown, failure: { message: string }) => void
+    }
+    type Pod = SessionPod & {
+      slots: Map<string, { host: { options: { realtimeHandler?: HostHandler } } }>
+    }
+    const server = new SignalingServer({ pingIntervalMs: 0 })
+    await server.listen(0, '127.0.0.1')
+    const signalingUrl = `ws://127.0.0.1:${server.port}/ws`
+    const onRealtimeStartFailed = vi.fn()
+    const onRealtimeEvent = vi.fn()
+    const failedOnly = new SessionPod(server, {
+      ...base,
+      signalingUrl,
+      realtimeConfig,
+      sessionMode: 'data-only',
+      realtimeHandler: { onRealtimeStartFailed },
+    }) as Pod
+    const eventOnly = new SessionPod(server, {
+      ...base,
+      signalingUrl,
+      realtimeConfig,
+      sessionMode: 'data-only',
+      realtimeHandler: { onRealtimeEvent },
+    }) as Pod
+    try {
+      await failedOnly.ensureSession('sess-1')
+      const a = failedOnly.slots.get('sess-1')!.host.options.realtimeHandler!
+      expect(a.onRealtimeEvent).toBeUndefined()
+      const ctx = { roomId: 'sess-1' }
+      a.onRealtimeStartFailed!(ctx, { message: 'm' })
+      expect(onRealtimeStartFailed).toHaveBeenCalledWith(ctx, { message: 'm' })
+
+      await eventOnly.ensureSession('sess-2')
+      const b = eventOnly.slots.get('sess-2')!.host.options.realtimeHandler!
+      expect(b.onRealtimeEvent).toBeDefined()
+      expect(b.onRealtimeStartFailed).toBeUndefined()
+    } finally {
+      await failedOnly.close().catch(() => undefined)
+      await eventOnly.close().catch(() => undefined)
+      await server.close().catch(() => undefined)
+    }
+  })
 })

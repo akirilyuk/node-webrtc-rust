@@ -109,6 +109,16 @@ type Access = VoiceAgentSessionHost & {
     },
   ) => Promise<void>
   startAgentSession: (peerId: string, inbound: Promise<unknown>) => Promise<void>
+  maybeStartAgentWhenTransportReady: (peerId: string, session: unknown) => void
+  sessions: Map<
+    string,
+    {
+      agentStarted: boolean
+      pc: unknown
+      controlChannel: unknown
+      inboundPromise?: Promise<unknown>
+    }
+  >
 }
 
 describe('VoiceAgentSessionHost realtime mode (native, mock provider)', () => {
@@ -210,5 +220,43 @@ describe('VoiceAgentSessionHost realtime mode (native, mock provider)', () => {
     expect(readSample).toHaveBeenCalled()
     expect(await host.disconnectPeer('client-a')).toMatchObject({ agent: 'ok' })
     readSample.mockRestore()
+  }, 60_000)
+  it('a provider that fails to start reports it through onRealtimeStartFailed', async () => {
+    const failures: Array<{ roomId: string; peerId: string; message: string }> = []
+    const key = 'sk-integration-secret-1'
+    const { host } = makeHost({
+      // Nothing listens on port 1: the real native provider open fails.
+      realtimeConfig: { provider: 'openai', apiKey: key, endpoint: 'ws://127.0.0.1:1/' },
+      realtimeHandler: {
+        onRealtimeStartFailed: (ctx, failure) =>
+          failures.push({ roomId: ctx.roomId, peerId: ctx.peerId, message: failure.message }),
+      },
+    })
+    const err = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    try {
+      const loop = await createLoopback()
+      cleanups.push(loop.cleanup)
+      await host.connectClientBuildSession('client-a', 'lease', {
+        onPeerCreated: () => undefined,
+        onAgentCreated: () => undefined,
+        onRegistered: () => undefined,
+      })
+      const session = host.sessions.get('client-a')!
+      const realPc = session.pc
+      const realChannel = session.controlChannel
+      session.pc = { connectionState: 'connected', close: vi.fn() }
+      session.controlChannel = { readyState: 'open', send: vi.fn() }
+      session.inboundPromise = Promise.resolve(loop.inbound)
+      host.maybeStartAgentWhenTransportReady('client-a', session)
+      await vi.waitFor(() => expect(failures).toHaveLength(1), { timeout: 20_000 })
+      expect(failures[0]).toMatchObject({ roomId: 'sess-1', peerId: 'client-a' })
+      expect(failures[0]!.message).not.toContain(key)
+      expect(session.agentStarted).toBe(false)
+      session.pc = realPc
+      session.controlChannel = realChannel
+      await host.disconnectPeer('client-a')
+    } finally {
+      err.mockRestore()
+    }
   }, 60_000)
 })

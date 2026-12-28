@@ -44,7 +44,7 @@ import {
   REALTIME_TTS_BROADCAST_UNSUPPORTED,
   VOICE_OR_REALTIME_CONFIG_REQUIRED,
 } from './voice-agent-session-host.js'
-import type { VoiceSessionHandler } from './voice-session-handler.js'
+import type { VoiceSessionContext, VoiceSessionHandler } from './voice-session-handler.js'
 import {
   SessionPodCapacityFullError,
   SessionPodIceServersResolverError,
@@ -103,6 +103,8 @@ export interface SessionPodOptions {
       agent: RealtimeVoiceAgent,
       sessionId: string,
     ): void
+    /** Same as the host's `onRealtimeStartFailed`; `ctx.roomId` is the session id. */
+    onRealtimeStartFailed?(ctx: VoiceSessionContext, failure: { message: string }): void
   }
   /** Per-peer voice config; see {@link VoiceAgentSessionHostOptions.voiceConfigForPeer}. */
   voiceConfigForPeer?: VoiceAgentSessionHostOptions['voiceConfigForPeer']
@@ -485,12 +487,29 @@ export class SessionPod {
       voiceConfigForPeer: this.options.voiceConfigForPeer,
       realtimeConfig: this.options.realtimeConfig,
       realtimeConfigForPeer: this.options.realtimeConfigForPeer,
-      realtimeHandler: this.options.realtimeHandler?.onRealtimeEvent
-        ? {
-            onRealtimeEvent: (peerId, event, agent) =>
-              this.options.realtimeHandler?.onRealtimeEvent?.(peerId, event, agent, sessionId),
-          }
-        : undefined,
+      realtimeHandler:
+        this.options.realtimeHandler?.onRealtimeEvent ||
+        this.options.realtimeHandler?.onRealtimeStartFailed
+          ? {
+              ...(this.options.realtimeHandler.onRealtimeEvent
+                ? {
+                    onRealtimeEvent: (peerId, event, agent) =>
+                      this.options.realtimeHandler?.onRealtimeEvent?.(
+                        peerId,
+                        event,
+                        agent,
+                        sessionId,
+                      ),
+                  }
+                : {}),
+              ...(this.options.realtimeHandler.onRealtimeStartFailed
+                ? {
+                    onRealtimeStartFailed: (ctx, failure) =>
+                      this.options.realtimeHandler?.onRealtimeStartFailed?.(ctx, failure),
+                  }
+                : {}),
+            }
+          : undefined,
       sessionMode: this.options.sessionMode,
       sessionBudget: this.sessionBudget,
       voiceHandler,

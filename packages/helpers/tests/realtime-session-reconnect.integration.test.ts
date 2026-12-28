@@ -6,13 +6,19 @@
  *   WEBRTC_INCLUDE_LOOPBACK_CANDIDATES=1 npm run test:integration --workspace=@node-webrtc-rust/helpers -- \
  *     tests/realtime-session-reconnect.integration.test.ts
  */
-import { LocalAudioTrack, RemoteAudioTrack, RTCPeerConnection } from '@node-webrtc-rust/sdk'
+import {
+  LocalAudioTrack,
+  RemoteAudioTrack,
+  RTCPeerConnection,
+  RTCSessionDescription,
+} from '@node-webrtc-rust/sdk'
 import type { RealtimeEvent, RealtimeVoiceAgent } from '@node-webrtc-rust/sdk/voice'
 import { autoNegotiate, SignalingClient, SignalingServer } from '@node-webrtc-rust/signaling'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { PCM_FULL_FRAME_BYTES } from '../src/pcm.js'
-import { SessionPod } from '../src/session-pod.js'
+import { SessionPod, type SessionPodOptions } from '../src/session-pod.js'
+import { REOFFER_LATE_ANSWER_MS } from '../src/voice-agent-session-host.js'
 import { VoiceSessionBudget } from '../src/voice-session-budget.js'
 import { createLoudStereoFrame } from './mix-energy-helpers.js'
 import {
@@ -106,6 +112,7 @@ describe('SessionPod: speech-to-speech across a reconnect (native, mock provider
   async function startPod(options: {
     sessionMode: 'voice' | 'voice+data'
     protectPeerIds: boolean
+    pod?: Partial<SessionPodOptions>
   }) {
     const server = new SignalingServer({ port: 0, protectPeerIds: options.protectPeerIds })
     await server.listen(0, '127.0.0.1')
@@ -129,6 +136,7 @@ describe('SessionPod: speech-to-speech across a reconnect (native, mock provider
       rejoinGraceMs: 30_000,
       sessionBudget: new VoiceSessionBudget(4),
       log: () => undefined,
+      ...options.pod,
     })
     cleanups.push(() => pod.close())
     await pod.ensureSession(SESSION_ID)
@@ -262,5 +270,101 @@ describe('SessionPod: speech-to-speech across a reconnect (native, mock provider
     expect(pod.getRealtimeAgent(SESSION_ID, PEER)!.getConversation()).toEqual([])
     expect(agents[0]!.isRunning()).toBe(false)
     expect(resumed).toHaveLength(0)
+  }, 60_000)
+
+  interface LiveSession {
+    pc: object
+    realtimeAgent?: unknown
+    transportDownSince?: number
+  }
+  interface HostAccess {
+    sessions: Map<string, LiveSession>
+    maybeReofferAfterTransportLoss: (peerId: string, session: LiveSession) => void
+  }
+
+  it('the caller joins and answers long after the park time: the conversation goes on', async () => {
+    const parkMs = 500
+    const { pod, url, agents, resumed, connect } = await startPod({
+      sessionMode: 'voice',
+      protectPeerIds: true,
+      pod: { rejoinGraceMs: parkMs, transportDisconnectGraceMs: 500 },
+    })
+    await connect()
+    await vi.waitFor(() => expect(agents).toHaveLength(1), { timeout: 10_000 })
+
+    // Like a client that answers only after slow ICE gathering.
+    const pc = new RTCPeerConnection(defaultIceConfig)
+    const mic = new LocalAudioTrack(`${PEER}-mic`, `stream-${PEER}`)
+    await pc.addTrack(mic)
+    const signaling = new SignalingClient({ url, room: SESSION_ID, peerId: PEER, peerKey: KEY })
+    cleanups.push(() => {
+      pc.close()
+      signaling.disconnect()
+    })
+    const offered = new Promise<{ peerId: string; sdp: RTCSessionDescriptionInit }>((resolve) =>
+      signaling.once('offer', resolve),
+    )
+    await signaling.connect()
+    const offer = await offered
+    await pc.setRemoteDescription(new RTCSessionDescription(offer.sdp))
+    await pc.setLocalDescription(await pc.createAnswer())
+    await pc.gatheringComplete()
+    await delay(parkMs * 4)
+    expect(resumed).toHaveLength(0)
+    signaling.sendAnswer(offer.peerId, pc.localDescription!.toJSON())
+    await waitForConnection(pc)
+    await mic.writeSample(Buffer.alloc(960), 5)
+
+    await vi.waitFor(() => expect(resumed).toEqual([agents[0]]), { timeout: 15_000 })
+    expect(pod.getRealtimeAgent(SESSION_ID, PEER)).toBe(agents[0])
+    expect(agents).toHaveLength(1)
+  }, 60_000)
+
+  it('nobody answers the re-offer: the agent stops after the late-answer time, then the slot closes', async () => {
+    const graceMs = 300
+    const parkMs = 200
+    const destroyed: number[] = []
+    const { pod, agents, resumed, connect } = await startPod({
+      sessionMode: 'voice',
+      protectPeerIds: true,
+      pod: {
+        rejoinGraceMs: parkMs,
+        transportDisconnectGraceMs: graceMs,
+        neverConnectedRejoinGraceMs: 60_000,
+        onSessionChange: (event) => {
+          if (event.action === 'destroyed') destroyed.push(Date.now())
+        },
+      },
+    })
+    const caller = await connect()
+    await vi.waitFor(() => expect(agents).toHaveLength(1), { timeout: 10_000 })
+    const agent = agents[0]!
+    // Still on signaling, but it answers nothing any more.
+    caller.signaling.removeAllListeners('offer')
+    const { host } = (pod as unknown as { slots: Map<string, { host: HostAccess }> }).slots.get(
+      SESSION_ID,
+    )!
+    const lost = host.sessions.get(PEER)!
+    // The loopback connection is healthy; the host only has to see it as down.
+    Object.defineProperty(lost.pc, 'connectionState', { get: () => 'disconnected' })
+    const lostAt = Date.now()
+    lost.transportDownSince = lostAt
+    host.maybeReofferAfterTransportLoss(PEER, lost)
+    await vi.waitFor(
+      () => {
+        expect(host.sessions.get(PEER)?.realtimeAgent).toBe(agent)
+        expect(host.sessions.get(PEER)).not.toBe(lost)
+      },
+      { timeout: 5_000, interval: 5 },
+    )
+
+    const limitMs = graceMs + parkMs + REOFFER_LATE_ANSWER_MS
+    await delay(lostAt + limitMs - 500 - Date.now())
+    expect(agent.isRunning()).toBe(true)
+    await vi.waitFor(() => expect(destroyed).toHaveLength(1), { timeout: 15_000, interval: 10 })
+    expect(destroyed[0]! - lostAt).toBeGreaterThanOrEqual(limitMs)
+    expect(agent.isRunning()).toBe(false)
+    expect(resumed).toHaveLength(0)
+    expect(pod.activeSessionCount).toBe(0)
   }, 60_000)
 })

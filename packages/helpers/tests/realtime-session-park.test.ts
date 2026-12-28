@@ -54,6 +54,9 @@ vi.mock('@node-webrtc-rust/sdk/voice', async (importOriginal) => ({
 
 import type { PeerJoinedInfo } from '@node-webrtc-rust/signaling'
 import {
+  DEFAULT_ANSWER_TIMEOUT_MS,
+  DEFAULT_TRANSPORT_REOFFER_AFTER_MS,
+  REOFFER_LATE_ANSWER_MS,
   VoiceAgentSessionHost,
   type VoiceAgentSessionHostOptions,
 } from '../src/voice-agent-session-host.js'
@@ -68,6 +71,7 @@ interface Session {
   answerMode?: boolean
   clientHangup?: boolean
   transportDownSince?: number
+  adoptedParkDeadline?: number
 }
 
 type Access = VoiceAgentSessionHost & {
@@ -212,6 +216,217 @@ describe('VoiceAgentSessionHost: speech-to-speech across a reconnect', () => {
     const session = await join(host)
     expect(agent.stop).not.toHaveBeenCalled()
     expect(session.realtimeAgent).toBe(agent)
+  })
+
+  describe('a re-offer that nobody answers', () => {
+    /** Transport grace + park time of these hosts, counted from the loss. */
+    const WINDOW_MS = 10_000 + PARK_MS
+    const LIMIT_MS = WINDOW_MS + REOFFER_LATE_ANSWER_MS
+
+    /** Running agent, transport lost now, replacement offered. The clock is fake from the loss on. */
+    async function reoffer(options: Partial<VoiceAgentSessionHostOptions> = {}) {
+      const lostReasons: unknown[] = []
+      const logs: string[] = []
+      const host = makeHost({
+        transportDisconnectGraceMs: 10_000,
+        voiceHandler: { onPeerSignalingLost: (_ctx, reason) => void lostReasons.push(reason) },
+        log: (line) => logs.push(line),
+        ...options,
+      })
+      const ended = vi.fn()
+      host.onRealtimeParkEnded = ended
+      const agent = await joinAndStart(host)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+      const lost = host.sessions.get(PEER)!
+      lost.transportDownSince = Date.now()
+      host.maybeReofferAfterTransportLoss(PEER, lost)
+      await settle(host)
+      const session = host.sessions.get(PEER)!
+      expect(session).not.toBe(lost)
+      expect(session.realtimeAgent).toBe(agent)
+      expect(session.adoptedParkDeadline).toBe(Date.now() + WINDOW_MS)
+      const pc = session.pc as unknown as {
+        setRemoteDescription: (sdp: unknown) => Promise<void>
+        closeAsync: () => Promise<unknown>
+      }
+      vi.spyOn(pc, 'setRemoteDescription').mockResolvedValue(undefined)
+      const close = vi.spyOn(pc, 'closeAsync')
+      // The first entry is the lost peer.
+      lostReasons.length = 0
+      return { host, agent, session, pc, close, ended, lostReasons, logs }
+    }
+    const answer = () =>
+      signaling.emit('answer', { peerId: PEER, sdp: { type: 'answer', sdp: '' } })
+    const limitLines = (logs: string[]) => logs.filter((l) => l.includes('re-offer not answered'))
+
+    it('stops the agent once, at the end of the late-answer time', async () => {
+      const { host, agent, session, close, ended, lostReasons, logs } = await reoffer({
+        answerTimeoutMs: 60_000,
+      })
+      await vi.advanceTimersByTimeAsync(LIMIT_MS - 1)
+      await settle(host)
+      expect(host.sessions.get(PEER)).toBe(session)
+      expect(agent.stop).not.toHaveBeenCalled()
+
+      await vi.advanceTimersByTimeAsync(1)
+      await settle(host)
+      expect(host.sessions.has(PEER)).toBe(false)
+      expect(host.parkedRealtime.size).toBe(0)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(lostReasons).toEqual(['answer-timeout'])
+      expect(limitLines(logs)).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(ended.mock.calls).toEqual([[true]])
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+    })
+
+    it('default options: ends 23 s after the loss, before the answer timeout', async () => {
+      const { host, agent, logs } = await reoffer({
+        realtimeParkMs: undefined,
+        transportDisconnectGraceMs: undefined,
+        answerTimeoutMs: undefined,
+      })
+      await vi.advanceTimersByTimeAsync(23_000 - 1)
+      await settle(host)
+      expect(agent.stop).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      await settle(host)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      expect(limitLines(logs)).toHaveLength(1)
+      // The offer goes out this long after the loss; the clock here starts with the offer.
+      expect(23_000).toBeLessThan(DEFAULT_TRANSPORT_REOFFER_AFTER_MS + DEFAULT_ANSWER_TIMEOUT_MS)
+    })
+
+    it('answered after the window but inside the late-answer time: resumed, same agent', async () => {
+      const { host, agent, session, ended } = await reoffer()
+      await vi.advanceTimersByTimeAsync(LIMIT_MS - 1)
+      answer()
+      await vi.advanceTimersByTimeAsync(1_000)
+      await settle(host)
+      expect(host.sessions.get(PEER)).toBe(session)
+      await media(host)
+      expect(agent.resume).toHaveBeenCalledTimes(1)
+      expect(agent.stop).not.toHaveBeenCalled()
+      expect(ended).not.toHaveBeenCalled()
+      expect(created).toHaveLength(1)
+    })
+
+    it('an answer that is still being applied at the limit keeps the peer', async () => {
+      const { host, agent, session, pc } = await reoffer()
+      let applied!: () => void
+      vi.mocked(pc.setRemoteDescription).mockReturnValue(
+        new Promise<void>((resolve) => {
+          applied = resolve
+        }),
+      )
+      await vi.advanceTimersByTimeAsync(LIMIT_MS - 1)
+      answer()
+      await vi.advanceTimersByTimeAsync(2)
+      await settle(host)
+      expect(host.sessions.get(PEER)).toBe(session)
+      applied()
+      await media(host)
+      expect(agent.resume).toHaveBeenCalledTimes(1)
+      expect(agent.stop).not.toHaveBeenCalled()
+    })
+
+    it('an answer that arrives while the close is queued wins', async () => {
+      const { host, agent, session, close, ended, logs } = await reoffer()
+      let release!: () => void
+      const blocker = host.enqueuePeerOp(
+        PEER,
+        () =>
+          new Promise<void>((resolve) => {
+            release = resolve
+          }),
+      )
+      const enqueue = vi.spyOn(host, 'enqueuePeerOp')
+      await vi.advanceTimersByTimeAsync(LIMIT_MS)
+      expect(enqueue).toHaveBeenCalledTimes(1)
+      answer()
+      release()
+      await blocker
+      await settle(host)
+      expect(host.sessions.get(PEER)).toBe(session)
+      expect(close).not.toHaveBeenCalled()
+      expect(limitLines(logs)).toHaveLength(0)
+      await media(host)
+      expect(agent.resume).toHaveBeenCalledTimes(1)
+      expect(agent.stop).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(100)
+      expect(ended).not.toHaveBeenCalled()
+    })
+
+    it.each<[string, (host: Access) => Promise<unknown>]>([
+      ['disconnectPeer', (host) => host.disconnectPeer(PEER)],
+      ['hangup', (host) => host.hangup(PEER)],
+      ['host close', (host) => host.close()],
+    ])('%s while the limit runs: one close, no timer left', async (_name, end) => {
+      const { host, agent, close, ended, logs } = await reoffer()
+      await vi.advanceTimersByTimeAsync(1_000)
+      await end(host)
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(LIMIT_MS)
+      await settle(host)
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      expect(limitLines(logs)).toHaveLength(0)
+      expect(ended).not.toHaveBeenCalled()
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('a shorter answer timeout wins and parks the agent for the rest of the window', async () => {
+      const { host, agent, close, logs } = await reoffer({ answerTimeoutMs: 2_000 })
+      await vi.advanceTimersByTimeAsync(2_000)
+      await settle(host)
+      expect(host.parkedRealtime.size).toBe(1)
+      expect(agent.stop).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(LIMIT_MS)
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      expect(limitLines(logs)).toHaveLength(0)
+    })
+
+    it('a second replacement keeps the first limit and closes once', async () => {
+      const { host, agent, session, close, ended, logs } = await reoffer()
+      await vi.advanceTimersByTimeAsync(5_000)
+      host.maybeReofferAfterTransportLoss(PEER, session)
+      await settle(host)
+      const second = host.sessions.get(PEER)!
+      expect(second).not.toBe(session)
+      expect(second.realtimeAgent).toBe(agent)
+      await vi.advanceTimersByTimeAsync(LIMIT_MS - 5_000 - 1)
+      expect(host.sessions.get(PEER)).toBe(second)
+      await vi.advanceTimersByTimeAsync(1)
+      await settle(host)
+      expect(host.sessions.has(PEER)).toBe(false)
+      expect(close).toHaveBeenCalledTimes(1)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      expect(limitLines(logs)).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(ended).toHaveBeenCalledTimes(1)
+    })
+
+    it('the caller joins again: only the answer timeout bounds its answer', async () => {
+      const { host, agent, session } = await reoffer()
+      await vi.advanceTimersByTimeAsync(WINDOW_MS - 100)
+      const joined = await join(host)
+      expect(joined).not.toBe(session)
+      expect(joined.realtimeAgent).toBe(agent)
+      vi.spyOn(
+        joined.pc as unknown as { setRemoteDescription: () => Promise<void> },
+        'setRemoteDescription',
+      ).mockResolvedValue(undefined)
+      await vi.advanceTimersByTimeAsync(20_000)
+      await settle(host)
+      expect(host.sessions.get(PEER)).toBe(joined)
+      answer()
+      await media(host)
+      expect(agent.resume).toHaveBeenCalledTimes(1)
+      expect(agent.stop).not.toHaveBeenCalled()
+      expect(created).toHaveLength(1)
+    })
   })
 
   it('signaling lost during the re-offer parks the agent again', async () => {

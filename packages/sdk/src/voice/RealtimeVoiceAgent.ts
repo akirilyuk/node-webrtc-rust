@@ -18,6 +18,7 @@ import type {
   RealtimeEventListener,
   RealtimeEventType,
   RealtimeProvider,
+  RealtimeResumeOptions,
   RealtimeStartOptions,
   RealtimeTool,
   RealtimeVoiceAgentConfig,
@@ -73,6 +74,13 @@ export function toJsRealtimeConfig(config: RealtimeVoiceAgentConfig): JsRealtime
     rawVendorEvents: config.rawVendorEvents,
     conversationMaxItems: config.conversationMaxItems,
   }
+}
+
+/** One run of the JS inbound loop. Each connection has its own, so an ended loop stays ended. */
+interface JsInboundLoop {
+  active: boolean
+  /** The frame being pushed natively; settles without rejecting. */
+  push?: Promise<void>
 }
 
 function dropUndefined<T extends object>(value: T): T {
@@ -183,11 +191,14 @@ function errorMessage(error: unknown): string {
 }
 
 /**
- * Speech-to-speech session for one peer connection: the model listens to the caller and
+ * Speech-to-speech session with one caller: the model listens to the caller and
  * answers in audio, with no separate STT or TTS step.
  *
  * Call {@link attach} before {@link start}. Audio runs natively in both directions; the SDK
  * only moves events and tool calls. {@link VoiceAgent} is not affected by this class.
+ *
+ * When the caller reconnects, {@link detachMedia} and {@link resume} move the running session to
+ * the new peer connection, so the model keeps the conversation.
  *
  * @see [VOICE-API.md](../../VOICE-API.md)
  */
@@ -201,8 +212,10 @@ export class RealtimeVoiceAgent {
   private readonly queue: RealtimeEvent[] = []
   private readonly waiters: Array<(event: RealtimeEvent | null) => void> = []
   private ended = false
-  /** True while the JS inbound loop may run (`inboundMode: 'js'`). */
-  private jsInbound = false
+  /** The JS inbound loop (`inboundMode: 'js'`) of the current or last connection. */
+  private jsInbound?: JsInboundLoop
+  /** Incremented by {@link detachMedia}, so a {@link resume} in flight notices it. */
+  private detachCount = 0
 
   /**
    * @param config — provider, model, voice, instructions and tools.
@@ -236,26 +249,59 @@ export class RealtimeVoiceAgent {
     // receiver and burst it into the mix graph and the vendor at once.
     const opening = this.native.start()
     try {
-      if (options.inboundMode === 'js') {
-        this.jsInbound = true
-        void this.runJsInboundLoop(options.inboundTrack)
-      } else {
-        this.native.startNativeInbound(
-          options.inboundTrack.native,
-          options.mixGraph?.getNativeGraph() ?? null,
-          options.participantId ?? null,
-        )
-      }
+      this.startInbound(options)
       await opening
     } catch (error: unknown) {
       // Ends the inbound loop and discards the audio held natively.
-      this.jsInbound = false
+      this.endJsInbound()
       await opening.catch(() => undefined)
       await this.native.stop().catch(() => undefined)
       throw error
     }
     this.ended = false
     this.pullLoop = this.runPullLoop()
+  }
+
+  /**
+   * Takes the agent off its peer connection: it stops reading the inbound track and writing to
+   * the outbound track, while the provider session stays open. Agent audio that was not played
+   * yet is held for {@link resume}. Call it before the old connection closes. Events, listeners
+   * and tool calls go on. A detached agent still has to be stopped with {@link stop} when the
+   * caller does not come back.
+   */
+  detachMedia(): void {
+    debugFn(MODULE, 'detachMedia')
+    this.detachCount += 1
+    this.endJsInbound()
+    this.native.detachMedia()
+  }
+
+  /**
+   * Continues the running session on a new peer connection after {@link detachMedia}: the
+   * conversation is kept, held agent audio plays on, and no second `session_started` fires.
+   * @throws When the agent is not running, not detached, or detached again meanwhile. When the
+   *   inbound track cannot be read, the agent stays detached.
+   */
+  async resume(options: RealtimeResumeOptions): Promise<void> {
+    debugFn(MODULE, 'resume')
+    const detachCount = this.detachCount
+    // A frame of the old loop that is on its way natively is ignored only while detached.
+    await this.jsInbound?.push
+    if (this.detachCount !== detachCount) {
+      throw new Error('the agent was detached again while it resumed')
+    }
+    this.native.resume(options.outboundTrack.native)
+    try {
+      this.startInbound(options)
+    } catch (error: unknown) {
+      this.detachMedia()
+      throw error
+    }
+  }
+
+  /** True from {@link start} until the session is stopped or closed, also while detached. */
+  isRunning(): boolean {
+    return this.native.isRunning()
   }
 
   /** Adds a listener for one event type. */
@@ -321,12 +367,12 @@ export class RealtimeVoiceAgent {
   /** Closes the provider session and stops reading audio. */
   async stop(): Promise<void> {
     debugFn(MODULE, 'stop')
-    this.jsInbound = false
+    this.endJsInbound()
     try {
       await this.native.stop()
     } finally {
       // The JS inbound loop is not awaited: it may sit in a `readSample` that only returns when
-      // the next frame arrives. It sees `jsInbound === false` and ends on its own.
+      // the next frame arrives. It sees `active === false` and ends on its own.
       await this.pullLoop
       this.finishIterators()
     }
@@ -337,20 +383,38 @@ export class RealtimeVoiceAgent {
     return this.native
   }
 
+  private startInbound(options: RealtimeStartOptions): void {
+    if (options.inboundMode === 'js') {
+      const loop: JsInboundLoop = { active: true }
+      this.jsInbound = loop
+      void this.runJsInboundLoop(options.inboundTrack, loop)
+      return
+    }
+    this.native.startNativeInbound(
+      options.inboundTrack.native,
+      options.mixGraph?.getNativeGraph() ?? null,
+      options.participantId ?? null,
+    )
+  }
+
+  private endJsInbound(): void {
+    if (this.jsInbound) this.jsInbound.active = false
+  }
+
   /**
-   * `inboundMode: 'js'`: reads frames and pushes them natively until stop, `closed` or a push
+   * `inboundMode: 'js'`: reads frames and pushes them natively until stop, detach, `closed` or a push
    * rejection (the agent is no longer running). A stream-end error (receiver paused) waits and
    * retries, as the pipeline loop does. Other read errors are logged once, then retried.
    */
-  private runJsInboundLoop(track: RemoteAudioTrack): Promise<void> {
+  private runJsInboundLoop(track: RemoteAudioTrack, loop: JsInboundLoop): Promise<void> {
     return (async () => {
       let errorLogged = false
-      while (this.jsInbound) {
+      while (loop.active) {
         let pcm: Buffer
         try {
           pcm = await track.readSample()
         } catch (error: unknown) {
-          if (!this.jsInbound) break
+          if (!loop.active) break
           if (!errorLogged && !isStreamEndError(error)) {
             errorLogged = true
             console.error(
@@ -360,8 +424,12 @@ export class RealtimeVoiceAgent {
           await new Promise((resolve) => setTimeout(resolve, isStreamEndError(error) ? 50 : 20))
           continue
         }
+        // `readSample` may return after the loop ended; the frame belongs to the old connection.
+        if (!loop.active) break
         try {
-          await this.native.pushInboundPcm(pcm, INBOUND_FRAME_MS)
+          const push = this.native.pushInboundPcm(pcm, INBOUND_FRAME_MS)
+          loop.push = push.catch(() => undefined)
+          await push
         } catch (error: unknown) {
           // Not running or closed: the session is over.
           voiceDebugLog(
@@ -376,7 +444,7 @@ export class RealtimeVoiceAgent {
 
   private finishIterators(): void {
     this.ended = true
-    this.jsInbound = false
+    this.endJsInbound()
     for (const waiter of this.waiters.splice(0)) waiter(null)
   }
 

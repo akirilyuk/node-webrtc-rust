@@ -34,6 +34,9 @@ const REANCHOR_GAP: Duration = Duration::from_millis(100);
 const REPORT_EVERY_MS: u32 = 250;
 const GAP_FILL_AFTER: Duration = Duration::from_millis(100);
 const CLOSE_BOUND: Duration = Duration::from_secs(2);
+/// Longest wait of `detach_media` for a frame that is being written. It runs on the JS thread,
+/// so a write that hangs on a dead connection must not block it.
+const DETACH_WRITE_BOUND: Duration = Duration::from_millis(100);
 /// Inbound audio held while the provider session opens: 5 s of 48 kHz stereo s16le.
 const PRE_OPEN_MAX_BYTES: usize = 5_000 / FRAME_MS as usize * FRAME_BYTES;
 
@@ -133,8 +136,15 @@ struct PlayState {
 /// provider (or before `start` runs at all) frames wait in `pending`, bounded by
 /// [`PRE_OPEN_MAX_BYTES`] with the oldest dropped; `start` sends them first, in order, under
 /// this lock, so no later frame can overtake them. `stop` and a failed start discard them.
+///
+/// Frames are resampled and queued under this lock, so a frame of a connection that
+/// `detach_media` ended cannot reach the vendor after it.
 #[derive(Default)]
 struct InboundState {
+    /// Between `detach_media` and `resume_media`: inbound frames are ignored.
+    detached: bool,
+    /// Incremented by every `detach_media`; an inbound loop passes the value it started with.
+    epoch: u64,
     resampler: Option<Stereo48kToMono>,
     pending: VecDeque<Bytes>,
     pending_bytes: usize,
@@ -168,6 +178,8 @@ struct Inner {
     pull_rx: tokio::sync::Mutex<broadcast::Receiver<RealtimeEvent>>,
     log: Mutex<ConversationLog>,
     t0: Mutex<Instant>,
+    /// Outbound writer, read for every frame; empty while the agent is detached. Locked after
+    /// `queue`, before `inbound`, and never held during a write.
     pcm_writer: Mutex<Option<PcmWriter>>,
     provider: Mutex<Option<Arc<dyn S2sProvider>>>,
     handler: Mutex<Option<ToolHandler>>,
@@ -307,6 +319,11 @@ impl Inner {
         self.writer_stop.store(true, Ordering::SeqCst);
         self.notify.notify_one();
         self.sender.shutdown();
+        // Not `lock`: a write that hangs holds the queue, and ending must stay bounded. The
+        // writer pops nothing more once `writer_stop` is set.
+        if let Ok(mut q) = self.queue.try_lock() {
+            q.clear();
+        }
         for (_, p) in lk(&self.pending).drain() {
             if let Some(t) = p.timer {
                 t.abort();
@@ -583,6 +600,8 @@ impl Inner {
                 ev.played_ms = Some(played);
                 ev.interrupted = true;
                 self.emit(ev);
+                // A writer that waits for a new connection has to see the new generation.
+                self.notify.notify_one();
                 if !skip_report {
                     let report = PlaybackReport {
                         output_index: target,
@@ -686,7 +705,9 @@ impl Inner {
         }
     }
 
-    async fn run_writer(self: Arc<Self>, provider: Arc<dyn S2sProvider>, writer: PcmWriter) {
+    /// Writes queued frames to the writer in `pcm_writer`. While that slot is empty (detached)
+    /// nothing is popped or reported and the position stands still.
+    async fn run_writer(self: Arc<Self>, provider: Arc<dyn S2sProvider>) {
         let silence = Bytes::from(vec![0u8; FRAME_BYTES]);
         let mut speaking = false;
         let mut anchor = Instant::now();
@@ -696,6 +717,8 @@ impl Inner {
         let mut since_report: u32 = 0;
         let mut silence_left: u32 = 0;
         let mut cur_index: u32 = 0;
+        // Waited for a writer in the middle of a reply: pacing starts over.
+        let mut held = false;
         let require_done = provider.emits_response_end();
         loop {
             if self.writer_stop.load(Ordering::SeqCst) {
@@ -705,6 +728,7 @@ impl Inner {
                 }
                 break;
             }
+            let attached = lk(&self.pcm_writer).is_some();
             if !speaking {
                 let has = {
                     let mut q = lk(&self.queue);
@@ -714,11 +738,12 @@ impl Inner {
                     }
                     !q.is_empty()
                 };
-                if !has {
+                if !has || !attached {
                     self.notify.notified().await;
                     continue;
                 }
                 speaking = true;
+                held = false;
                 anchor = Instant::now();
                 n = 0;
                 played = 0;
@@ -728,10 +753,18 @@ impl Inner {
                 self.played_ms.store(0, Ordering::SeqCst);
                 self.speaking.store(true, Ordering::SeqCst);
                 self.emit(RealtimeEvent::new(RealtimeEventKind::AgentSpeakingStart));
+            } else if !attached && self.generation.load(Ordering::SeqCst) == speak_gen {
+                held = true;
+                self.notify.notified().await;
+                continue;
             } else {
                 let mut deadline = anchor + Duration::from_millis(FRAME_MS * n);
                 let now = Instant::now();
-                if now > deadline + REANCHOR_GAP {
+                if std::mem::take(&mut held) {
+                    anchor = now.max(deadline);
+                    n = 0;
+                    deadline = anchor;
+                } else if now > deadline + REANCHOR_GAP {
                     anchor = now;
                     n = 0;
                     deadline = now;
@@ -758,6 +791,11 @@ impl Inner {
                 if gen != speak_gen {
                     continue;
                 }
+                // Read under the queue lock: `detach_media` empties the slot and then waits for
+                // this lock, so no frame goes to the old writer after it returned.
+                let Some(writer) = lk(&self.pcm_writer).clone() else {
+                    continue;
+                };
                 match q.pop_front() {
                     Some(f) if f.gen == gen => {
                         if f.output_index != cur_index && played > 0 {
@@ -921,9 +959,80 @@ impl RealtimeVoiceAgent {
         }
     }
 
-    /// Sets the outbound PCM writer (48 kHz stereo s16le, 20 ms frames).
+    /// Sets the outbound PCM writer (48 kHz stereo s16le, 20 ms frames). Ignored once started:
+    /// a running agent changes its writer with [`Self::detach_media`] and [`Self::resume_media`].
     pub fn attach(&self, writer: PcmWriter) {
-        *lk(&self.inner.pcm_writer) = Some(writer);
+        let mut slot = lk(&self.inner.pcm_writer);
+        if self.inner.started.load(Ordering::SeqCst) {
+            return;
+        }
+        lk(&self.inner.inbound).detached = false;
+        *slot = Some(writer);
+    }
+
+    /// Takes the agent off its connection while the provider session stays open. Agent audio
+    /// that was not written yet is held for [`Self::resume_media`], and inbound frames are
+    /// ignored until then. No frame is handed to the old writer after this returned. A write
+    /// that is already running is waited for, up to 100 ms. Calling it twice is harmless.
+    pub fn detach_media(&self) {
+        let inner = &self.inner;
+        {
+            let mut slot = lk(&inner.pcm_writer);
+            let mut inbound = lk(&inner.inbound);
+            inbound.detached = true;
+            inbound.epoch += 1;
+            *slot = None;
+        }
+        let deadline = std::time::Instant::now() + DETACH_WRITE_BOUND;
+        while matches!(
+            inner.queue.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            if std::time::Instant::now() >= deadline {
+                inner.debug_line("s2s detach: the last write is still running");
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Continues a detached agent on a new connection: held audio plays into `writer` from where
+    /// it stopped, at the normal pace. The inbound resampler starts empty.
+    ///
+    /// # Errors
+    /// When the agent is not running or not detached.
+    pub fn resume_media(&self, writer: PcmWriter) -> SpeechResult<()> {
+        let inner = &self.inner;
+        {
+            let mut slot = lk(&inner.pcm_writer);
+            if !self.is_running() {
+                return Err(SpeechError::Config(
+                    "resume needs a running agent (this one is not started, stopped or closed)"
+                        .into(),
+                ));
+            }
+            if slot.is_some() {
+                return Err(SpeechError::Config(
+                    "resume needs a detached agent (call detachMedia first)".into(),
+                ));
+            }
+            let mut inbound = lk(&inner.inbound);
+            // `None` while the session still opens: `start` creates it.
+            if inbound.resampler.is_some() {
+                let rate = inner.provider()?.input_format().sample_rate;
+                inbound.resampler = Some(Stereo48kToMono::new(rate)?);
+            }
+            inbound.detached = false;
+            *slot = Some(writer);
+        }
+        inner.notify.notify_one();
+        Ok(())
+    }
+
+    /// Identifies the current connection for [`Self::process_inbound_pcm_at`]. Every
+    /// [`Self::detach_media`] changes it.
+    pub fn media_epoch(&self) -> u64 {
+        lk(&self.inner.inbound).epoch
     }
 
     /// Native tool hook (Rust hosts and Rust live tests).
@@ -935,13 +1044,13 @@ impl RealtimeVoiceAgent {
     /// tasks. Emits `SessionStarted`.
     pub async fn start(&self) -> SpeechResult<()> {
         let inner = &self.inner;
-        let writer = lk(&inner.pcm_writer)
-            .clone()
-            .ok_or(SpeechError::NotAttached)?;
+        if lk(&inner.pcm_writer).is_none() {
+            return Err(SpeechError::NotAttached);
+        }
         if inner.started.swap(true, Ordering::SeqCst) {
             return Err(SpeechError::AlreadyRunning);
         }
-        match self.start_inner(writer).await {
+        match self.start_inner().await {
             Ok(()) => Ok(()),
             Err(e) => {
                 lk(&inner.inbound).clear_pending();
@@ -951,7 +1060,7 @@ impl RealtimeVoiceAgent {
         }
     }
 
-    async fn start_inner(&self, writer: PcmWriter) -> SpeechResult<()> {
+    async fn start_inner(&self) -> SpeechResult<()> {
         let inner = &self.inner;
         let mut session = inner.cfg.session.clone();
         session.raw_vendor_events = inner.cfg.raw_vendor_events;
@@ -1018,7 +1127,7 @@ impl RealtimeVoiceAgent {
         let mut spawned = vec![
             tokio::spawn(inner.sender.clone().run(provider.clone(), on_push_error)),
             tokio::spawn(inner.clone().run_output(provider.clone())),
-            tokio::spawn(inner.clone().run_writer(provider.clone(), writer)),
+            tokio::spawn(inner.clone().run_writer(provider.clone())),
         ];
         if provider.needs_continuous_input() {
             spawned.push(tokio::spawn(
@@ -1056,39 +1165,53 @@ impl RealtimeVoiceAgent {
     /// `start`) are held, up to 5 s with the oldest dropped, and sent first once it opens; `stop`
     /// or a failed start discards them. A failed vendor push is reported once as an `Error`
     /// event (`push_audio_failed`), not as a return value here. Returns `Err` only when the agent
-    /// is stopped or closed.
+    /// is stopped or closed. Frames that arrive while the agent is detached are ignored.
     pub async fn process_inbound_pcm(&self, pcm: Bytes, _duration_ms: u32) -> SpeechResult<()> {
+        self.feed_inbound(pcm, None)
+    }
+
+    /// Like [`Self::process_inbound_pcm`], for a loop that reads one connection: a frame is
+    /// ignored when `epoch` (from [`Self::media_epoch`] at the start of the loop) is no longer
+    /// current, so late work of an ended loop never reaches the next connection's audio.
+    pub async fn process_inbound_pcm_at(
+        &self,
+        epoch: u64,
+        pcm: Bytes,
+        _duration_ms: u32,
+    ) -> SpeechResult<()> {
+        self.feed_inbound(pcm, Some(epoch))
+    }
+
+    fn feed_inbound(&self, pcm: Bytes, epoch: Option<u64>) -> SpeechResult<()> {
         let inner = &self.inner;
         if inner.stopped.load(Ordering::SeqCst) || inner.closed.load(Ordering::SeqCst) {
             return Err(inner.closed_error());
         }
-        let mono = {
-            let mut st = lk(&inner.inbound);
-            match st.resampler.as_mut() {
-                Some(r) => r.push(&pcm),
-                None => {
-                    st.pending_bytes += pcm.len();
-                    st.pending.push_back(pcm);
-                    while st.pending_bytes > PRE_OPEN_MAX_BYTES && st.pending.len() > 1 {
-                        if let Some(old) = st.pending.pop_front() {
-                            st.pending_bytes -= old.len();
-                            st.dropped += 1;
-                            if st.dropped == 1 {
-                                eprintln!(
-                                    "[voice] s2s inbound audio held for more than 5 s while the session opens: dropping the oldest frames"
-                                );
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-            }
-        };
-        *lk(&inner.last_inbound) = Instant::now();
-        if mono.is_empty() {
+        let mut st = lk(&inner.inbound);
+        if st.detached || epoch.is_some_and(|e| e != st.epoch) {
             return Ok(());
         }
-        inner.enqueue_audio(Bytes::from(mono));
+        let Some(resampler) = st.resampler.as_mut() else {
+            st.pending_bytes += pcm.len();
+            st.pending.push_back(pcm);
+            while st.pending_bytes > PRE_OPEN_MAX_BYTES && st.pending.len() > 1 {
+                if let Some(old) = st.pending.pop_front() {
+                    st.pending_bytes -= old.len();
+                    st.dropped += 1;
+                    if st.dropped == 1 {
+                        eprintln!(
+                            "[voice] s2s inbound audio held for more than 5 s while the session opens: dropping the oldest frames"
+                        );
+                    }
+                }
+            }
+            return Ok(());
+        };
+        let mono = resampler.push(&pcm);
+        *lk(&inner.last_inbound) = Instant::now();
+        if !mono.is_empty() {
+            inner.enqueue_audio(Bytes::from(mono));
+        }
         Ok(())
     }
 

@@ -93,6 +93,9 @@ export interface RealtimeStartOptions {
   inboundMode?: 'native' | 'js'
 }
 
+/** Options of {@link RealtimeVoiceAgent.resume}: the tracks of the new peer connection. */
+export interface RealtimeResumeOptions extends RealtimeAttachOptions, RealtimeStartOptions {}
+
 /** How a history item's text was obtained. */
 export type ConversationTextSource = 'vendor_final' | 'assembled_deltas'
 

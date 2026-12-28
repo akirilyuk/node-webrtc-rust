@@ -1047,3 +1047,361 @@ async fn x_inbound_held_during_open_is_capped_at_5s_oldest_dropped() {
     );
     agent.stop().await.unwrap();
 }
+
+// ---- detach and resume (the agent moves to a new connection) ----
+
+/// `count` frames of 20 ms mono at 48 kHz; frame `i` has the constant level `first + i`, so a
+/// written frame names itself.
+fn numbered_audio(first: i16, count: i16) -> S2sOutput {
+    let mut pcm = Vec::new();
+    for level in first..first + count {
+        for _ in 0..960 {
+            pcm.extend_from_slice(&level.to_le_bytes());
+        }
+    }
+    S2sOutput::Audio {
+        pcm: Bytes::from(pcm),
+        sample_rate: 48_000,
+        output_index: Some(0),
+    }
+}
+
+/// Level of every written frame; checks that a frame holds one level only.
+fn levels(writes: &Writes) -> Vec<i16> {
+    writes
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, b)| {
+            let first = i16::from_le_bytes([b[0], b[1]]);
+            assert!(b
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|c| i16::from_le_bytes(*c) == first));
+            first
+        })
+        .collect()
+}
+
+fn recording_writer() -> (Writes, node_webrtc_rust_speech::PcmWriter) {
+    let writes: Writes = Arc::default();
+    let w = writes.clone();
+    let writer: node_webrtc_rust_speech::PcmWriter = Arc::new(move |b, _| {
+        w.lock().unwrap().push((Instant::now(), b));
+        Ok(())
+    });
+    (writes, writer)
+}
+
+fn assert_paced(writes: &Writes) {
+    for pair in writes.lock().unwrap().windows(2) {
+        assert_eq!(pair[1].0 - pair[0].0, Duration::from_millis(20));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn y_resume_keeps_the_conversation_and_plays_held_audio_in_order() {
+    let mut h = harness(MockS2s::new(24_000), |c| c.post_speech_silence_ms = 0).await;
+    h.mock.send(S2sOutput::UserTranscript {
+        text: "my dog is called Rex".into(),
+        is_final: true,
+    });
+    h.mock.send(numbered_audio(1, 25));
+    h.mock.send(response_end());
+    sleep(Duration::from_millis(105)).await;
+    h.agent.detach_media();
+    let old = levels(&h.writes);
+    assert!((5..=7).contains(&old.len()), "{old:?}");
+    let reports = h.mock.reports().len();
+
+    sleep(Duration::from_secs(5)).await;
+    assert_eq!(levels(&h.writes), old, "nothing goes to the old writer");
+    assert_eq!(h.mock.reports().len(), reports, "no playback is reported");
+    assert!(h.agent.is_running());
+    let before = drain(&mut h.rx);
+    assert!(!kinds(&before).contains(&K::AgentSpeakingEnd));
+
+    let (writes, writer) = recording_writer();
+    h.agent.resume_media(writer).unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(levels(&h.writes), old);
+    let mut all = old;
+    all.extend(levels(&writes));
+    assert_eq!(all, (1..=25).collect::<Vec<i16>>());
+    assert_paced(&writes);
+
+    let last = h.mock.reports().last().copied().unwrap();
+    assert!(last.done);
+    assert_eq!(last.played_ms, 500, "the gap does not count as playback");
+    let mut evs = before;
+    evs.extend(drain(&mut h.rx));
+    let k = kinds(&evs);
+    for kind in [
+        K::SessionStarted,
+        K::AgentSpeakingStart,
+        K::AgentSpeakingEnd,
+    ] {
+        assert_eq!(k.iter().filter(|x| **x == kind).count(), 1, "{kind:?}");
+    }
+    assert!(h.agent.conversation().iter().any(
+        |i| matches!(i, ConversationItem::User { text, .. } if text == "my dog is called Rex")
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn y_reply_that_arrives_while_detached_starts_after_the_resume() {
+    let mut h = harness(MockS2s::new(24_000), |c| c.post_speech_silence_ms = 0).await;
+    h.agent.detach_media();
+    h.mock.send(numbered_audio(1, 10));
+    h.mock.send(response_end());
+    sleep(Duration::from_secs(1)).await;
+    assert!(!kinds(&drain(&mut h.rx)).contains(&K::AgentSpeakingStart));
+    let (writes, writer) = recording_writer();
+    h.agent.resume_media(writer).unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(levels(&writes), (1..=10).collect::<Vec<i16>>());
+    assert!(h.writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn y_two_detach_resume_cycles_lose_and_repeat_nothing() {
+    let h = harness(MockS2s::new(24_000), |c| c.post_speech_silence_ms = 0).await;
+    h.mock.send(numbered_audio(1, 30));
+    h.mock.send(response_end());
+    let mut all = Vec::new();
+    let mut current = h.writes.clone();
+    for _ in 0..2 {
+        sleep(Duration::from_millis(105)).await;
+        h.agent.detach_media();
+        h.agent.detach_media();
+        all.extend(levels(&current));
+        sleep(Duration::from_secs(1)).await;
+        let (writes, writer) = recording_writer();
+        h.agent.resume_media(writer).unwrap();
+        current = writes;
+    }
+    sleep(Duration::from_secs(1)).await;
+    assert_paced(&current);
+    all.extend(levels(&current));
+    assert_eq!(all, (1..=30).collect::<Vec<i16>>());
+}
+
+/// A gap below the 100 ms re-anchor limit must not be caught up with a burst either.
+#[tokio::test(start_paused = true)]
+async fn y_short_detach_does_not_burst_after_the_resume() {
+    let h = harness(MockS2s::new(24_000), |c| c.post_speech_silence_ms = 0).await;
+    h.mock.send(numbered_audio(1, 30));
+    sleep(Duration::from_millis(105)).await;
+    h.agent.detach_media();
+    sleep(Duration::from_millis(70)).await;
+    let (writes, writer) = recording_writer();
+    h.agent.resume_media(writer).unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert!(writes.lock().unwrap().len() > 20);
+    assert_paced(&writes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn y_interrupt_while_detached_drops_the_held_audio_at_once() {
+    let mut h = harness(MockS2s::new(24_000), |c| c.post_speech_silence_ms = 0).await;
+    h.mock.send(numbered_audio(1, 50));
+    sleep(Duration::from_millis(105)).await;
+    h.agent.detach_media();
+    let played = levels(&h.writes).len() as u32 * 20;
+    sleep(Duration::from_secs(1)).await;
+    drain(&mut h.rx);
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(0),
+    });
+    sleep(Duration::from_millis(1)).await;
+    let evs = drain(&mut h.rx);
+    let int = evs.iter().find(|e| e.kind == K::Interrupted).unwrap();
+    assert_eq!(int.played_ms, Some(played));
+    assert!(
+        kinds(&evs).contains(&K::AgentSpeakingEnd),
+        "ends without waiting for a resume"
+    );
+
+    let (writes, writer) = recording_writer();
+    h.agent.resume_media(writer).unwrap();
+    sleep(Duration::from_secs(1)).await;
+    assert!(writes.lock().unwrap().is_empty());
+    h.mock.send(numbered_audio(100, 5));
+    h.mock.send(response_end());
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(levels(&writes), (100..105).collect::<Vec<i16>>());
+}
+
+#[tokio::test(start_paused = true)]
+async fn y_stop_while_detached_is_bounded_and_a_resume_is_refused() {
+    let mock = MockS2s::new(24_000);
+    mock.set_hang_close(true);
+    let mut h = harness(mock, |_| {}).await;
+    h.mock.send(numbered_audio(1, 50));
+    sleep(Duration::from_millis(105)).await;
+    h.agent.detach_media();
+    let t = Instant::now();
+    h.agent.stop().await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(3));
+    let k = kinds(&drain(&mut h.rx));
+    assert_eq!(k.iter().filter(|k| **k == K::Closed).count(), 1);
+    let (writes, writer) = recording_writer();
+    let err = h.agent.resume_media(writer).unwrap_err();
+    assert!(err.to_string().contains("running agent"), "{err}");
+    sleep(Duration::from_secs(1)).await;
+    assert!(writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn y_vendor_close_while_detached_ends_the_writer() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(numbered_audio(1, 50));
+    sleep(Duration::from_millis(105)).await;
+    h.agent.detach_media();
+    sleep(Duration::from_millis(100)).await;
+    h.mock.send(S2sOutput::Closed {
+        reason: "idle".into(),
+    });
+    sleep(Duration::from_millis(1)).await;
+    let k = kinds(&drain(&mut h.rx));
+    assert!(k.contains(&K::AgentSpeakingEnd) && k.contains(&K::Closed));
+    assert!(!h.agent.is_running());
+    assert!(h.agent.resume_media(recording_writer().1).is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn y_resume_is_refused_before_start_and_while_attached() {
+    let agent = opening_agent(&MockS2s::new(24_000));
+    let err = agent.resume_media(recording_writer().1).unwrap_err();
+    assert!(err.to_string().contains("running agent"), "{err}");
+
+    let h = harness(MockS2s::new(24_000), |c| c.post_speech_silence_ms = 0).await;
+    let (writes, writer) = recording_writer();
+    let err = h.agent.resume_media(writer.clone()).unwrap_err();
+    assert!(err.to_string().contains("detached agent"), "{err}");
+    h.agent.attach(writer);
+    h.mock.send(numbered_audio(1, 5));
+    sleep(Duration::from_secs(1)).await;
+    assert_eq!(levels(&h.writes).len(), 5, "the first writer stays");
+    assert!(writes.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn y_inbound_of_the_old_connection_never_reaches_the_new_one() {
+    let h = harness(MockS2s::new(24_000), |_| {}).await;
+    let old_epoch = h.agent.media_epoch();
+    let loud = stereo_20ms_level(20_000);
+    let feed_old = || h.agent.process_inbound_pcm_at(old_epoch, loud.clone(), 20);
+    feed_old().await.unwrap();
+    // Half a 24 kHz sample pair stays in the resampler.
+    h.agent
+        .process_inbound_pcm(loud.slice(..loud.len() - 4), 20)
+        .await
+        .unwrap();
+    sleep(Duration::from_millis(1)).await;
+    let before = h.mock.pushes().len();
+    assert_eq!(before, 2);
+
+    h.agent.detach_media();
+    feed_old().await.unwrap();
+    h.agent.process_inbound_pcm(loud.clone(), 20).await.unwrap();
+    h.agent.resume_media(recording_writer().1).unwrap();
+    // Late work of the old loop.
+    feed_old().await.unwrap();
+    assert_ne!(h.agent.media_epoch(), old_epoch);
+    for _ in 0..3 {
+        h.agent
+            .process_inbound_pcm_at(h.agent.media_epoch(), stereo_20ms_level(0), 20)
+            .await
+            .unwrap();
+    }
+    sleep(Duration::from_millis(1)).await;
+    let pushes = h.mock.pushes();
+    assert_eq!(pushes.len(), before + 3);
+    assert!(
+        pushes[before..].iter().all(|p| p.iter().all(|b| *b == 0)),
+        "samples of the old connection leaked into the new stream"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn y_gap_filler_keeps_the_vendor_fed_while_detached() {
+    let h = harness(MockS2s::new(24_000).with_continuous_input(), |_| {}).await;
+    h.agent.detach_media();
+    sleep(Duration::from_secs(2)).await;
+    let n = h.mock.pushes().len();
+    assert!(n >= 90, "silence pushes in 2 s: {n}");
+}
+
+/// Real time: the write runs on another thread while `detach_media` is called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn y_detach_waits_for_the_running_write() {
+    let mut reg = VendorRegistry::new();
+    let mock = MockS2s::new(24_000);
+    reg.register_s2s(
+        S2sVendor::Openai,
+        Arc::new(MockS2sFactory::new(mock.clone())),
+    );
+    let agent = RealtimeVoiceAgent::new(
+        RealtimeVoiceAgentConfig::new(S2sSessionConfig::new(S2sVendor::Openai)),
+        Arc::new(reg),
+    );
+    let (in_write_tx, in_write_rx) = std::sync::mpsc::channel();
+    let finished = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let f = finished.clone();
+    agent.attach(Arc::new(move |_, _| {
+        let _ = in_write_tx.send(());
+        std::thread::sleep(Duration::from_millis(30));
+        f.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }));
+    agent.start().await.unwrap();
+    mock.send(numbered_audio(1, 50));
+    in_write_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    agent.detach_media();
+    let at_return = finished.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(at_return >= 1, "the running write was not waited for");
+    sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        finished.load(std::sync::atomic::Ordering::SeqCst),
+        at_return
+    );
+    agent.stop().await.unwrap();
+}
+
+/// Real time: a write that hangs on a dead connection must not block the caller of
+/// `detach_media` (the JS thread) or `stop`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn y_detach_and_stop_are_bounded_when_a_write_hangs() {
+    let mut reg = VendorRegistry::new();
+    let mock = MockS2s::new(24_000);
+    reg.register_s2s(
+        S2sVendor::Openai,
+        Arc::new(MockS2sFactory::new(mock.clone())),
+    );
+    let agent = RealtimeVoiceAgent::new(
+        RealtimeVoiceAgentConfig::new(S2sSessionConfig::new(S2sVendor::Openai)),
+        Arc::new(reg),
+    );
+    let (in_write_tx, in_write_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    agent.attach(Arc::new(move |_, _| {
+        let _ = in_write_tx.send(());
+        let _ = release_rx.lock().unwrap().recv();
+        Ok(())
+    }));
+    agent.start().await.unwrap();
+    mock.send(numbered_audio(1, 50));
+    in_write_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let t = std::time::Instant::now();
+    agent.detach_media();
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    tokio::time::timeout(Duration::from_secs(5), agent.stop())
+        .await
+        .expect("stop() hung behind the write")
+        .unwrap();
+    // Ends the write, so the runtime can shut down.
+    drop(release_tx);
+}

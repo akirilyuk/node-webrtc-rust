@@ -600,6 +600,9 @@ export class VoiceAgent {
    * While active, this agent's barge-in gates (VAD barge, STT-partial token rule, playback
    * guard, speaker gate) treat it as this agent speaking, so the listener's `barge_in` is the
    * single interrupt event; the embedder then flushes the speaking agent. A barge clears it.
+   *
+   * Calls of this method keep their order, also when they are not awaited, and do not wait for
+   * other calls.
    */
   async setSharedReplyActive(active: boolean): Promise<void> {
     debugFn(MODULE, 'setSharedReplyActive', String(active))
@@ -630,6 +633,8 @@ export class VoiceAgent {
   /**
    * When `false`, inbound PCM still runs VAD but skips STT and user speech events.
    * TTS playback is unchanged.
+   *
+   * Calls take effect in call order, also when they are not awaited.
    */
   async setSttEnabled(enabled: boolean): Promise<void> {
     debugFn(MODULE, 'setSttEnabled', String(enabled))
@@ -650,6 +655,8 @@ export class VoiceAgent {
    * `await preloadLanguageId({ modelPath })` first to have the model resident before the switch.
    *
    * @param update - `enabled`: `true` to turn language ID on, `false` to turn it off.
+   * Calls take effect in call order, also when they are not awaited.
+   *
    * @throws When enabling and `languageId.modelPath` is not set in the agent config.
    */
   async setLanguageId(update: { enabled: boolean }): Promise<void> {
@@ -676,8 +683,9 @@ export class VoiceAgent {
    *
    * Does not run automatically on `user_language` — your application decides when to call this.
    *
-   * Calls take effect in call order, also when they are not awaited; a slow vendor holds up no
-   * other call.
+   * Calls take effect in call order, also when they are not awaited. When idle, the promise
+   * resolves once the new STT is in use; during an utterance it resolves once the config is
+   * queued. Later calls do not wait for the vendor before they start.
    *
    * @see {@link replayLastUtterance} to re-decode the utterance that triggered a switch
    * @see [VOICE-API.md](../../VOICE-API.md#mid-session-stttts-language-and-model-switch)
@@ -693,8 +701,9 @@ export class VoiceAgent {
    * swapping vendors (same flush path as barge-in). Emits `tts_config_updated` with `voice`,
    * `modelPath`, and `endpoint`.
    *
-   * Calls take effect in call order, also when they are not awaited; `cancelInflight` cancels
-   * the {@link sendTextToTTS} calls made before this call, not the ones made after it.
+   * Calls take effect in call order, also when they are not awaited. `cancelInflight` cancels
+   * the {@link sendTextToTTS} calls made before this call. Sends made after the call stay
+   * queued; one whose synthesis has already started when the update runs is still cut off.
    *
    * @see [VOICE-API.md](../../VOICE-API.md#mid-session-stttts-language-and-model-switch)
    */

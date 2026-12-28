@@ -1162,14 +1162,16 @@ export declare class JsVoiceAgent {
   inboundMediaMs(): Promise<number>
   /**
    * Apply a new STT config after the current utterance finalizes (or immediately when idle).
-   * Calls take effect in call order, also when they are not awaited. The promise resolves
-   * when the new STT is in use; a slow vendor holds up no other call.
+   * Calls take effect in call order, also when they are not awaited. When idle, the promise
+   * resolves once the new STT is in use; during an utterance it resolves once the config is
+   * queued. Later calls do not wait for the vendor before they start.
    */
   updateStt(config: JsSttConfig): Promise<void>
   /**
    * Apply a new TTS config before the next synthesis job.
    * Calls take effect in call order, also when they are not awaited. With `cancelInflight`,
-   * the sends called before this call are cancelled and later ones are kept.
+   * the sends called before this call are cancelled. Sends made after the call stay queued;
+   * one whose synthesis has already started when the update runs is still cut off.
    */
   updateTts(config: JsTtsConfig, options?: JsUpdateTtsOptions | undefined | null): Promise<void>
   /**

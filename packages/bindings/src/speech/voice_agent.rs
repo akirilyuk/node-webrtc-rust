@@ -556,8 +556,9 @@ impl JsVoiceAgent {
     }
 
     /// Apply a new STT config after the current utterance finalizes (or immediately when idle).
-    /// Calls take effect in call order, also when they are not awaited. The promise resolves
-    /// when the new STT is in use; a slow vendor holds up no other call.
+    /// Calls take effect in call order, also when they are not awaited. When idle, the promise
+    /// resolves once the new STT is in use; during an utterance it resolves once the config is
+    /// queued. Later calls do not wait for the vendor before they start.
     #[napi(ts_return_type = "Promise<void>")]
     pub fn update_stt(&self, env: Env, config: JsSttConfig) -> Result<JsObject> {
         env.execute_tokio_future(self.ordered_update_stt(config), |env, ()| {
@@ -591,7 +592,8 @@ impl JsVoiceAgent {
 
     /// Apply a new TTS config before the next synthesis job.
     /// Calls take effect in call order, also when they are not awaited. With `cancelInflight`,
-    /// the sends called before this call are cancelled and later ones are kept.
+    /// the sends called before this call are cancelled. Sends made after the call stay queued;
+    /// one whose synthesis has already started when the update runs is still cut off.
     #[napi(ts_return_type = "Promise<void>")]
     pub fn update_tts(
         &self,
@@ -1400,6 +1402,17 @@ mod tests {
         let js = mock_agent();
         attach_and_start(&js).await;
         let mut rx = js.inner.subscribe_events();
+        // Parks the synthesis worker once it holds the job, so the order of the send and the
+        // update does not depend on which thread is faster.
+        let (parked, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (p, g) = (Arc::clone(&parked), Arc::clone(&go));
+        js.inner.set_tts_pre_synthesis_hook(Some(Arc::new(move |_| {
+            let (p, g) = (Arc::clone(&p), Arc::clone(&g));
+            Box::pin(async move {
+                p.notify_one();
+                g.notified().await;
+            })
+        })));
         let update = js.ordered_update_tts(
             js_tts("v1"),
             Some(JsUpdateTtsOptions {
@@ -1419,7 +1432,11 @@ mod tests {
             )
             .await
             .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), parked.notified())
+            .await
+            .expect("the worker holds the send");
         update.await.unwrap();
+        go.notify_one();
         let interrupted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 let event = rx.recv().await.expect("event bus open");
@@ -1434,6 +1451,30 @@ mod tests {
         .expect("the reply ends");
         assert_ne!(interrupted, Some(true), "the later send was cancelled");
         js.stop().await.unwrap();
+    }
+
+    /// `replayLastUtterance` waits for the earlier calls of the toggle queue.
+    #[tokio::test]
+    async fn replay_waits_for_an_earlier_call() {
+        let js = mock_agent();
+        let earlier = js.call_order.ticket();
+        let replay = tokio::spawn(js.ordered_replay_last_utterance());
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !replay.is_finished(),
+            "the replay did not wait for its turn"
+        );
+        drop(earlier);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), replay)
+            .await
+            .expect("the replay ends")
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "an agent that is not running cannot replay"
+        );
     }
 
     #[test]

@@ -356,7 +356,10 @@ export class SignalingServer extends EventEmitter {
 
     switch (message.type) {
       case 'join': {
-        if (this.protectPeerIds && !this.admitJoin(socket, sourceIp, message)) return
+        const admission = this.protectPeerIds
+          ? this.admitJoin(socket, sourceIp, message)
+          : 'unverified'
+        if (admission === 'refused') return
         const kind: ParticipantKind = message.participantKind === 'phone' ? 'phone' : 'browser'
         const peer: Peer = { id: message.peerId, room: message.room, socket, kind }
         setPeer(peer)
@@ -380,7 +383,10 @@ export class SignalingServer extends EventEmitter {
               peerId: message.peerId,
               participantKind: kind,
               ...(message.resume === true ? { resume: true as const } : {}),
+              // Only this server's own key check sets it, never a field of the join.
+              ...(admission === 'key-matched' ? { peerKeyVerified: true as const } : {}),
             })
+            // Present peers are listed without `peerKeyVerified`: they are not joining now.
             send(socket, { type: 'peer-joined', peerId: other.id, participantKind: other.kind })
             peerJoinedNotifies += 2
           }
@@ -434,18 +440,22 @@ export class SignalingServer extends EventEmitter {
   }
 
   /**
-   * Checks a join against the key recorded for its peer id and records a first key. Returns `false`
-   * after closing the socket when the join is refused; nothing else changes in that case.
+   * Checks a join against the key recorded for its peer id and records a first key.
+   * `key-matched`: the join carried the key that was already recorded. `unverified`: admitted
+   * without such a match (no key, or the first one). `refused`: the socket was closed and nothing
+   * else changed.
    */
   private admitJoin(
     socket: WebSocket,
     sourceIp: string,
     message: { room: string; peerId: string; peerKey?: string },
-  ): boolean {
+  ): 'key-matched' | 'unverified' | 'refused' {
     const keys = this.peerKeys.get(message.room)
     const recorded = keys?.get(message.peerId)
     if (recorded !== undefined) {
-      if (message.peerKey !== undefined && keysEqual(recorded, message.peerKey)) return true
+      if (message.peerKey !== undefined && keysEqual(recorded, message.peerKey)) {
+        return 'key-matched'
+      }
       this.logLimited(
         sourceIp,
         (suppressed) =>
@@ -454,9 +464,9 @@ export class SignalingServer extends EventEmitter {
         'warn',
       )
       socket.close(1008, 'peer id in use')
-      return false
+      return 'refused'
     }
-    if (message.peerKey === undefined) return true
+    if (message.peerKey === undefined) return 'unverified'
     if (keys !== undefined && keys.size >= MAX_KEYED_PEERS_PER_ROOM) {
       this.logLimited(
         sourceIp,
@@ -466,14 +476,14 @@ export class SignalingServer extends EventEmitter {
         'warn',
       )
       socket.close(1008, 'too many peers')
-      return false
+      return 'refused'
     }
     if (keys === undefined) {
       this.peerKeys.set(message.room, new Map([[message.peerId, message.peerKey]]))
     } else {
       keys.set(message.peerId, message.peerKey)
     }
-    return true
+    return 'unverified'
   }
 
   private logLimited(

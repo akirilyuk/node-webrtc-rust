@@ -129,4 +129,44 @@ describe('SessionPod realtime options', () => {
       await server.close().catch(() => undefined)
     }
   })
+
+  it('passes rejoinGraceMs as the park time and the session id to onRealtimeResumed', async () => {
+    const server = new SignalingServer({ pingIntervalMs: 0 })
+    await server.listen(0, '127.0.0.1')
+    const onRealtimeResumed = vi.fn()
+    const pod = new SessionPod(server, {
+      ...base,
+      signalingUrl: `ws://127.0.0.1:${server.port}/ws`,
+      realtimeConfig,
+      sessionMode: 'data-only',
+      rejoinGraceMs: 1234,
+      realtimeHandler: { onRealtimeResumed },
+    })
+    try {
+      await pod.ensureSession('sess-1')
+      const { host } = (pod as PodAccess).slots.get('sess-1') as {
+        host: {
+          options: {
+            realtimeParkMs?: number
+            realtimeHandler: { onRealtimeResumed: (peerId: string, agent: unknown) => void }
+          }
+        }
+      }
+      expect(host.options.realtimeParkMs).toBe(1234)
+      const agent = {}
+      host.options.realtimeHandler.onRealtimeResumed('client-a', agent)
+      expect(onRealtimeResumed).toHaveBeenCalledWith('client-a', agent, 'sess-1')
+    } finally {
+      await pod.close().catch(() => undefined)
+      await server.close().catch(() => undefined)
+    }
+  })
+
+  it('isPeerTransportUp asks the host of the session and is false for an unknown one', () => {
+    const pod = new SessionPod({} as never, { ...base, realtimeConfig }) as PodAccess
+    pod.slots.set('sess-1', { host: { isPeerTransportUp: (id: string) => id === 'client-a' } })
+    expect(pod.isPeerTransportUp('sess-1', 'client-a')).toBe(true)
+    expect(pod.isPeerTransportUp('sess-1', 'client-b')).toBe(false)
+    expect(pod.isPeerTransportUp('nope', 'client-a')).toBe(false)
+  })
 })

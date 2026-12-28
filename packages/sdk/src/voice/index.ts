@@ -25,6 +25,7 @@ export type {
   RealtimeEventListener,
   RealtimeEventType,
   RealtimeProvider,
+  RealtimeResumeOptions,
   RealtimeStartOptions,
   RealtimeTool,
   RealtimeToolContext,

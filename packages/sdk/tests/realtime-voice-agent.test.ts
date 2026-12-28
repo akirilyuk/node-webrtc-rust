@@ -1,10 +1,13 @@
 import { describe, expect, test, vi } from 'vitest'
 import type { JsConversationItem, JsRealtimeEvent } from '@node-webrtc-rust/bindings'
 
+import { AudioMixGraph } from '../src/mix'
+import { LocalAudioTrack } from '../src'
 import type { RemoteAudioTrack } from '../src'
 import { RealtimeVoiceAgent } from '../src/voice'
 import type { RealtimeEvent, RealtimeTool } from '../src/voice'
 import { toJsRealtimeConfig, toRealtimeEvent } from '../src/voice/RealtimeVoiceAgent'
+import { createVoiceLoopback } from './voice-helpers'
 
 const flush = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
@@ -452,4 +455,209 @@ describe('RealtimeVoiceAgent inboundMode js', () => {
     expect(push).not.toHaveBeenCalled()
     await agent.stop()
   })
+})
+
+/** Real native agent with the offline scripted `mock` provider. */
+describe('RealtimeVoiceAgent detachMedia and resume', () => {
+  const FRAME_MS = 20
+  const frame = Buffer.alloc(3840, 1)
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+  /** An outbound track without a peer connection that counts the agent's non-silent frames. */
+  function outbound(id: string) {
+    const track = new LocalAudioTrack(id, 'resume-test')
+    const heard = { frames: 0 }
+    track.setWriteSampleTee((data) => {
+      if (data.some((b) => b !== 0)) heard.frames += 1
+    })
+    return { track, heard }
+  }
+
+  /** An inbound track that delivers `count` frames at once and then waits like a dead peer. */
+  function inboundFrames(count: number) {
+    let left = count
+    let releaseLast!: (pcm: Buffer) => void
+    const last = new Promise<Buffer>((resolve) => (releaseLast = resolve))
+    const readSample = vi.fn(async () => {
+      if (left > 0) {
+        left -= 1
+        return frame
+      }
+      return last
+    })
+    return { track: { readSample } as unknown as RemoteAudioTrack, readSample, releaseLast }
+  }
+
+  /** The mock answers every 1000 ms of caller audio with one turn. */
+  const TURN_FRAMES = 1000 / FRAME_MS
+
+  function mockAgent() {
+    const agent = new RealtimeVoiceAgent({ provider: 'mock', postSpeechSilenceMs: 0 })
+    const seen: string[] = []
+    for (const type of [
+      'session_started',
+      'response_end',
+      'agent_speaking_start',
+      'agent_speaking_end',
+    ] as const) {
+      agent.on(type, () => seen.push(type))
+    }
+    const count = (type: string) => seen.filter((t) => t === type).length
+    const userTurns = () => agent.getConversation().filter((i) => i.kind === 'user').length
+    return { agent, count, userTurns }
+  }
+
+  test('moves the session to new tracks: conversation, listeners and held audio are kept', async () => {
+    const { agent, count, userTurns } = mockAgent()
+    const first = outbound('first')
+    agent.attach({ outboundTrack: first.track })
+    await agent.start({ inboundTrack: inboundFrames(TURN_FRAMES).track, inboundMode: 'js' })
+    await vi.waitFor(() => expect(first.heard.frames).toBeGreaterThan(3), { timeout: 5000 })
+
+    agent.detachMedia()
+    await sleep(100) // the tee runs on the JS thread: let its queued calls arrive
+    const heardFirst = first.heard.frames
+    expect(heardFirst).toBeLessThan(24)
+    await sleep(700)
+    expect(first.heard.frames).toBe(heardFirst)
+    expect(count('agent_speaking_end')).toBe(0)
+    expect(agent.isRunning()).toBe(true)
+
+    const second = outbound('second')
+    const next = inboundFrames(TURN_FRAMES)
+    await agent.resume({ outboundTrack: second.track, inboundTrack: next.track, inboundMode: 'js' })
+    await vi.waitFor(() => expect(count('response_end')).toBe(2), { timeout: 5000 })
+    await vi.waitFor(() => expect(heardFirst + second.heard.frames).toBeGreaterThanOrEqual(48), {
+      timeout: 5000,
+    })
+    expect(first.heard.frames).toBe(heardFirst)
+    expect(userTurns()).toBe(2)
+    expect(count('session_started')).toBe(1)
+    await agent.stop()
+    expect(agent.isRunning()).toBe(false)
+  }, 30_000)
+
+  test('a frame the old readSample returns after the resume does not reach the agent', async () => {
+    const { agent } = mockAgent()
+    const push = vi.spyOn(agent.getNativeAgent(), 'pushInboundPcm')
+    agent.attach({ outboundTrack: outbound('a').track })
+    const old = inboundFrames(2)
+    await agent.start({ inboundTrack: old.track, inboundMode: 'js' })
+    await vi.waitFor(() => expect(old.readSample).toHaveBeenCalledTimes(3))
+    agent.detachMedia()
+    const next = inboundFrames(1)
+    await agent.resume({
+      outboundTrack: outbound('b').track,
+      inboundTrack: next.track,
+      inboundMode: 'js',
+    })
+    await vi.waitFor(() => expect(next.readSample).toHaveBeenCalledTimes(2))
+    old.releaseLast(frame)
+    await sleep(50)
+    expect(push).toHaveBeenCalledTimes(3)
+    expect(old.readSample).toHaveBeenCalledTimes(3)
+    await agent.stop()
+  })
+
+  test('waits for a frame that is on its way before it attaches the new track', async () => {
+    const { agent } = mockAgent()
+    const native = agent.getNativeAgent()
+    let settle!: () => void
+    vi.spyOn(native, 'pushInboundPcm').mockImplementation(
+      () => new Promise<void>((resolve) => (settle = resolve)),
+    )
+    const nativeResume = vi.spyOn(native, 'resume')
+    agent.attach({ outboundTrack: outbound('a').track })
+    await agent.start({ inboundTrack: inboundFrames(1).track, inboundMode: 'js' })
+    await vi.waitFor(() => expect(settle).toBeDefined())
+    agent.detachMedia()
+    const options = {
+      outboundTrack: outbound('b').track,
+      inboundTrack: inboundFrames(0).track,
+      inboundMode: 'js' as const,
+    }
+    const superseded = agent.resume(options)
+    agent.detachMedia()
+    const resumed = agent.resume(options)
+    await flush()
+    expect(nativeResume).not.toHaveBeenCalled()
+    settle()
+    await expect(superseded).rejects.toThrow('detached again')
+    await resumed
+    expect(nativeResume).toHaveBeenCalledTimes(1)
+    await agent.stop()
+  })
+
+  test('resume rejects on an attached, an unstarted and a stopped agent', async () => {
+    const { agent } = mockAgent()
+    const options = () => ({
+      outboundTrack: outbound('x').track,
+      inboundTrack: inboundFrames(0).track,
+      inboundMode: 'js' as const,
+    })
+    await expect(agent.resume(options())).rejects.toThrow('running agent')
+    agent.attach({ outboundTrack: outbound('a').track })
+    await agent.start({ inboundTrack: inboundFrames(0).track, inboundMode: 'js' })
+    await expect(agent.resume(options())).rejects.toThrow('detached agent')
+    agent.detachMedia()
+    await agent.stop()
+    await expect(agent.resume(options())).rejects.toThrow('running agent')
+  })
+
+  test('an unreadable inbound track leaves the agent detached, and a retry works', async () => {
+    const { agent } = mockAgent()
+    agent.attach({ outboundTrack: outbound('a').track })
+    await agent.start({ inboundTrack: inboundFrames(0).track, inboundMode: 'js' })
+    agent.detachMedia()
+    const startNative = vi
+      .spyOn(agent.getNativeAgent(), 'startNativeInbound')
+      .mockImplementation(() => {
+        throw new Error('no remote track')
+      })
+    const outboundTrack = outbound('b').track
+    await expect(agent.resume({ outboundTrack, inboundTrack: inbound })).rejects.toThrow(
+      'no remote track',
+    )
+    startNative.mockRestore()
+    await agent.resume({
+      outboundTrack,
+      inboundTrack: inboundFrames(0).track,
+      inboundMode: 'js',
+    })
+    await agent.stop()
+  })
+
+  test('the native inbound loop reads a second peer connection after a detach', async () => {
+    const loops = [await createVoiceLoopback(), await createVoiceLoopback()]
+    const { agent, userTurns } = mockAgent()
+    try {
+      const sendTurn = async (track: LocalAudioTrack) => {
+        const anchor = performance.now()
+        for (let n = 0; n < TURN_FRAMES + 20; n++) {
+          await track.writeSample(frame, FRAME_MS)
+          const wait = anchor + (n + 1) * FRAME_MS - performance.now()
+          if (wait > 0) await sleep(wait)
+        }
+      }
+      const mixGraph = new AudioMixGraph()
+      agent.attach({ outboundTrack: outbound('a').track })
+      await agent.start({ inboundTrack: loops[0].userInbound, mixGraph, participantId: 'caller' })
+      await sendTurn(loops[0].agentOut)
+      await vi.waitFor(() => expect(userTurns()).toBe(1), { timeout: 10_000 })
+
+      // Detached and resumed in one go: the aborted loop may still be ending.
+      agent.detachMedia()
+      await agent.resume({
+        outboundTrack: outbound('b').track,
+        inboundTrack: loops[1].userInbound,
+        mixGraph,
+        participantId: 'caller',
+      })
+      await sendTurn(loops[1].agentOut)
+      await vi.waitFor(() => expect(userTurns()).toBe(2), { timeout: 10_000 })
+    } finally {
+      await agent.stop()
+      for (const loop of loops) await loop.cleanup()
+    }
+  }, 60_000)
 })

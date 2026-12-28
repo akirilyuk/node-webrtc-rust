@@ -20,6 +20,29 @@ npm run start:dry-run --workspace=@node-webrtc-rust/example-realtime-voice-agent
 
 Without a key, `start` exits with `Missing OPENAI_API_KEY`.
 
+## Reconnect
+
+```bash
+npm run start:reconnect --workspace=@node-webrtc-rust/example-realtime-voice-agent
+```
+
+`src/reconnect.ts` runs a server and a caller in one process with the offline `mock` provider, so it needs no key and no browser. The caller speaks, joins again on a new peer connection and speaks again. The output shows one provider session and a turn counter that goes on:
+
+```text
+--- first connection
+[agent] provider session started
+[user]  mock user turn 1
+[agent] mock reply
+--- the caller reconnects
+[agent] same session continues on the new connection
+[agent] still knows 2 items of the conversation
+[user]  mock user turn 2
+[agent] mock reply
+OK: one provider session, two connections
+```
+
+On macOS, set `WEBRTC_INCLUDE_LOOPBACK_CANDIDATES=1` when the firewall blocks the connection.
+
 ## Other providers
 
 | Variable            | Meaning                                                         |

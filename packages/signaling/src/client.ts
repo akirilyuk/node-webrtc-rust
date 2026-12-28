@@ -209,6 +209,7 @@ export class SignalingClient extends EventEmitter {
         this.emit('peer-joined', message.peerId, {
           ...(message.participantKind ? { participantKind: message.participantKind } : {}),
           ...(message.resume === true ? { resume: true } : {}),
+          ...(message.peerKeyVerified === true ? { peerKeyVerified: true } : {}),
         } satisfies PeerJoinedInfo)
         break
       case 'peer-left':

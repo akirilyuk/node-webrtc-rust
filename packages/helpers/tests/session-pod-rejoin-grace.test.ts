@@ -31,7 +31,7 @@ type SessionPodTestAccess = SessionPod & {
 function seedIdleSlot(pod: SessionPodTestAccess, sessionId: string): void {
   pod.slots.set(sessionId, {
     sessionId,
-    host: { activeClientCount: 0 },
+    host: { activeClientCount: 0, realtimeParkRemainingMs: () => 0 },
   })
 }
 

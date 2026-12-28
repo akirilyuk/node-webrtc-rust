@@ -99,6 +99,10 @@ export function validateSignalingMessage(raw: string): SignalingValidation {
       delete value.resume
     }
   }
+  if ('peerKeyVerified' in value) {
+    // Only a server announces it, and only as `true`.
+    if (value.type !== 'peer-joined' || value.peerKeyVerified !== true) delete value.peerKeyVerified
+  }
   if (value.type === 'peer-joined' && 'participantKind' in value) {
     if (value.participantKind !== 'browser' && value.participantKind !== 'phone') {
       delete value.participantKind

@@ -130,6 +130,12 @@ export interface TtsSourceLostFields {
   discardedFrames: number
 }
 
+/**
+ * Default for {@link VoiceAgentSessionHostOptions.realtimeParkMs}: how long a speech-to-speech
+ * session outlives its lost peer connection. Same length as the pod's default rejoin grace.
+ */
+export const DEFAULT_REALTIME_PARK_MS = 5_000
+
 /** Fields passed to {@link VoiceAgentSessionHostOptions.onConnectStall}. */
 export interface ConnectStallFields {
   peerId: string
@@ -415,6 +421,22 @@ interface IceServerConfig {
   credential?: string
 }
 
+/**
+ * A running realtime agent without a peer connection. It belongs either to one
+ * {@link ClientSession} or to the host's park, never to both.
+ */
+interface ParkedRealtimeAgent {
+  agent: RealtimeVoiceAgent
+  /** The session's `realtimeSecrets`; they go wherever the agent goes. */
+  secrets: string[]
+  /** Unset until the old peer's teardown has finished; the park time starts there. */
+  deadline?: number
+  /** Loss of the transport + disconnect grace + park time: a server re-offer never ends it earlier. */
+  windowEnd?: number
+  timer?: ReturnType<typeof setTimeout>
+  onClosed: () => void
+}
+
 interface ClientSession {
   pc: RTCPeerConnection
   /** Absent in answer mode ({@link VoiceAgentSessionHost.acceptOffer}): no data channels. */
@@ -450,6 +472,12 @@ interface ClientSession {
   realtimeAgent?: RealtimeVoiceAgent
   /** Realtime only: secrets to remove from error text. Never logged. */
   realtimeSecrets?: string[]
+  /**
+   * Set while {@link realtimeAgent} was adopted from the park and is not resumed yet: the wall-clock
+   * ms at which its park ends. A connect that fails before the resume parks the agent again only
+   * until then.
+   */
+  adoptedParkDeadline?: number
   /** False when `vad.bargeIn.flushTts` is false: barge_in does not stop the agent reply. */
   bargeFlushesTts: boolean
   /**
@@ -611,7 +639,8 @@ export interface RealtimeSessionHandler {
   onRealtimeEvent?(peerId: string, event: RealtimeEvent, agent: RealtimeVoiceAgent): void
   /**
    * Called at most once per connect when the speech-to-speech agent could not be started
-   * (usually because the vendor session could not be created or opened). Not called when no mic
+   * (usually because the vendor session could not be created or opened), or when a kept agent
+   * could not continue on the peer's new connection (the host stops that agent). Not called when no mic
    * track arrived: the vendor start was never tried and the host closes that peer itself.
    * `ctx` can still reach the client (`ctx.sendToClient`, `ctx.flushToClient`); `ctx.roomId` is
    * the session id. `message` is the error text with the API key and key-like values removed
@@ -620,6 +649,12 @@ export interface RealtimeSessionHandler {
    * caught and logged.
    */
   onRealtimeStartFailed?(ctx: VoiceSessionContext, failure: { message: string }): void
+  /**
+   * The peer reconnected and its running session continues on the new peer connection: same
+   * `agent`, same conversation, and no second `session_started` event. Not called for a new
+   * session. A throw is caught and logged.
+   */
+  onRealtimeResumed?(peerId: string, agent: RealtimeVoiceAgent): void
 }
 
 export interface VoiceAgentSessionHostOptions {
@@ -643,7 +678,8 @@ export interface VoiceAgentSessionHostOptions {
   realtimeConfig?: RealtimeVoiceAgentConfig
   /**
    * Per-peer {@link RealtimeVoiceAgentConfig}; may be async. Called once per agent, right before
-   * it is constructed (also for a same-peer reconnect). Return `undefined` to use
+   * it is constructed. Not called when a reconnecting peer continues its running session (see
+   * {@link realtimeParkMs}). Return `undefined` to use
    * {@link realtimeConfig}. If it throws, the host logs a metadata-only warning and uses
    * {@link realtimeConfig}; when that is not set the peer's connect fails with the error.
    */
@@ -652,6 +688,17 @@ export interface VoiceAgentSessionHostOptions {
   ) => RealtimeVoiceAgentConfig | undefined | Promise<RealtimeVoiceAgentConfig | undefined>
   /** Receives realtime events. Only used in realtime mode. */
   realtimeHandler?: RealtimeSessionHandler
+  /**
+   * Realtime mode: how long a running speech-to-speech session is kept after its peer connection
+   * was lost and closed, so the same peer continues the conversation when it reconnects. A new
+   * join continues it only with `peerKeyVerified` (a `SignalingServer` with `protectPeerIds` and a
+   * client that sends its `peerKey` again); any other join gets a new session. The time
+   * starts when the old peer is torn down. After a server re-offer the session is kept until at
+   * least {@link transportDisconnectGraceMs} + `realtimeParkMs` after the loss. A hangup,
+   * {@link VoiceAgentSessionHost.disconnectPeer} and host close stop the session at once. Default {@link DEFAULT_REALTIME_PARK_MS}; `0`
+   * disables. {@link SessionPod} sets it to its `rejoinGraceMs`.
+   */
+  realtimeParkMs?: number
   /**
    * Per-peer {@link VoiceAgentConfig}. Called synchronously, once per agent, right before the
    * agent is constructed (also for a same-peer reconnect), so the peer's pipeline (for example
@@ -817,6 +864,17 @@ export class VoiceAgentSessionHost {
   private readonly connectStallTimeoutMs: number
   private readonly answerTimeoutMs: number
   private readonly connectTimeoutMs: number
+  private readonly realtimeParkMs: number
+  /** Running realtime agents that wait for their peer to reconnect, by peer id. */
+  private readonly parkedRealtime = new Map<string, ParkedRealtimeAgent>()
+  /**
+   * Set by {@link SessionPod}: a kept agent ended without a reconnect. `expired` is true when its
+   * time was over, false when the provider closed before that.
+   * @internal
+   */
+  onRealtimeParkEnded?: (expired: boolean) => void
+  /** Bounded stops of agents that left the park; host close waits for them. */
+  private readonly parkedRealtimeStops = new Set<Promise<void>>()
   private clientMixer: ClientAudioMixer | undefined
   /** Last explicit {@link setSttEnabled} per client (default true when agent is started). */
   private readonly explicitSttEnabled = new Map<string, boolean>()
@@ -882,6 +940,7 @@ export class VoiceAgentSessionHost {
     this.connectStallTimeoutMs = options.connectStallTimeoutMs ?? CONNECT_STALL_TIMEOUT_MS
     this.answerTimeoutMs = options.answerTimeoutMs ?? DEFAULT_ANSWER_TIMEOUT_MS
     this.connectTimeoutMs = options.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS
+    this.realtimeParkMs = options.realtimeParkMs ?? DEFAULT_REALTIME_PARK_MS
     this.clientMixer =
       this.sessionMode === 'data-only'
         ? undefined
@@ -913,8 +972,9 @@ export class VoiceAgentSessionHost {
         if (stale) {
           this.noteTransportRestored(peerId, stale, 'rejoin')
           this.log(`[voice ${peerId}] peer re-joined — replacing stale session`)
-          await this.closeClientInner(peerId)
+          await this.closeClientInner(peerId, { park: true })
         }
+        if (!this.mayJoinClaimParkedAgent(info)) await this.stopParkedRealtimeAgent(peerId)
         await this.connectOrClose(peerId)
       }).catch((error: unknown) => {
         console.error(`Failed to handle peer-joined for ${peerId}:`, error)
@@ -939,7 +999,8 @@ export class VoiceAgentSessionHost {
 
     this.signaling.on('peer-left', (peerId) => {
       const closeNow = (): void => {
-        void this.enqueuePeerOp(peerId, () => this.closeClientInner(peerId)).catch(
+        // `park`: only signaling is gone, unless the client hung up (then the agent is stopped).
+        void this.enqueuePeerOp(peerId, () => this.closeClientInner(peerId, { park: true })).catch(
           (error: unknown) => {
             console.error(`Failed to close client ${peerId} after peer-left:`, error)
           },
@@ -986,7 +1047,16 @@ export class VoiceAgentSessionHost {
    * quarantines the lease (capacity stays occupied; host becomes non-assignable).
    */
   async disconnectPeer(peerId: string): Promise<PeerCloseOutcome> {
-    return this.enqueuePeerOp(peerId, () => this.closeClientInner(peerId))
+    return this.enqueuePeerOp(peerId, () => this.endClientInner(peerId))
+  }
+
+  /** Final close: also ends a speech-to-speech session that waits for this peer to reconnect. */
+  private async endClientInner(peerId: string): Promise<PeerCloseOutcome> {
+    const [outcome] = await Promise.all([
+      this.closeClientInner(peerId),
+      this.stopParkedRealtimeAgent(peerId),
+    ])
+    return outcome
   }
 
   /**
@@ -1211,7 +1281,7 @@ export class VoiceAgentSessionHost {
     return this.enqueuePeerOp(peerId, () => {
       const queued = this.sessions.get(peerId)
       if (queued) queued.clientHangup = true
-      return this.closeClientInner(peerId)
+      return this.endClientInner(peerId)
     })
   }
 
@@ -1287,6 +1357,8 @@ export class VoiceAgentSessionHost {
 
   async close(): Promise<void> {
     this.hostClosing = true
+    // Nothing is parked once `hostClosing` is set, so this empties the park for good.
+    for (const peerId of [...this.parkedRealtime.keys()]) void this.stopParkedRealtimeAgent(peerId)
     const connecting = [...this.connectingPeers.values()]
     if (connecting.length > 0) {
       await Promise.allSettled(connecting)
@@ -1307,6 +1379,7 @@ export class VoiceAgentSessionHost {
     if (stillClosing.length > 0) {
       await Promise.allSettled(stillClosing)
     }
+    if (this.parkedRealtimeStops.size > 0) await Promise.all(this.parkedRealtimeStops)
     this.audioClips.close()
   }
 
@@ -1346,7 +1419,7 @@ export class VoiceAgentSessionHost {
       console.error(
         `Failed to connect client session=${this.signaling.room} peer=${peerId}: ${this.redactedErrorText(error, [])}`,
       )
-      await this.closeClientInner(peerId)
+      await this.closeClientInner(peerId, { park: true })
     }
   }
 
@@ -1439,7 +1512,7 @@ export class VoiceAgentSessionHost {
   ): Promise<void> {
     if (partial.registered) {
       // Registered sessions own the lease until closeClientInner releases it.
-      await this.closeClientInner(peerId)
+      await this.closeClientInner(peerId, { park: true })
       return
     }
     this.reconnectAttempts.delete(peerId)
@@ -1515,6 +1588,7 @@ export class VoiceAgentSessionHost {
     let agent: VoiceAgent | undefined
     let realtimeAgent: RealtimeVoiceAgent | undefined
     let realtimeSecrets: string[] | undefined
+    let adoptedParkDeadline: number | undefined
     let agentConfig: VoiceAgentConfig | undefined = this.options.voiceConfig
     let agentOut: LocalAudioTrack | undefined
     let inboundPromise: Promise<RemoteAudioTrack> | undefined
@@ -1524,22 +1598,31 @@ export class VoiceAgentSessionHost {
     } else {
       agentOut = new LocalAudioTrack(`agent-out-${peerId}`, 'voice-agent')
       if (this.isRealtimeMode()) {
-        const realtimeConfig = await this.resolveRealtimeConfigForPeer(peerId)
-        const secrets = realtimeConfig.apiKey ? [realtimeConfig.apiKey] : []
-        realtimeSecrets = secrets
-        try {
-          realtimeAgent = new RealtimeVoiceAgent(realtimeConfig)
-        } catch (error: unknown) {
-          throw new Error(this.redactedErrorText(error, secrets))
+        await pc.addTrack(agentOut)
+        // No await between the adoption and `sessions.set`: the agent always has one owner.
+        const adopted = answerMode ? undefined : this.adoptParkedRealtimeAgent(peerId)
+        if (adopted) {
+          realtimeAgent = adopted.agent
+          adoptedParkDeadline = adopted.deadline
+          realtimeSecrets = adopted.secrets
+        } else {
+          const realtimeConfig = await this.resolveRealtimeConfigForPeer(peerId)
+          const secrets = realtimeConfig.apiKey ? [realtimeConfig.apiKey] : []
+          realtimeSecrets = secrets
+          try {
+            realtimeAgent = new RealtimeVoiceAgent(realtimeConfig)
+          } catch (error: unknown) {
+            throw new Error(this.redactedErrorText(error, secrets))
+          }
+          hooks.onAgentCreated(realtimeAgent)
         }
-        hooks.onAgentCreated(realtimeAgent)
       } else {
         agentConfig = this.resolveVoiceConfigForPeer(peerId)
         agent = new VoiceAgent(agentConfig)
         this.wrapAgentFlushTts(peerId, agent)
         hooks.onAgentCreated(agent)
+        await pc.addTrack(agentOut)
       }
-      await pc.addTrack(agentOut)
     }
 
     const session: ClientSession = {
@@ -1550,6 +1633,7 @@ export class VoiceAgentSessionHost {
       agent,
       realtimeAgent,
       ...(realtimeSecrets ? { realtimeSecrets: realtimeSecrets } : {}),
+      adoptedParkDeadline,
       bargeFlushesTts: (agentConfig?.vad?.bargeIn?.flushTts ?? true) !== false,
       budgetLease,
       agentStarted: false,
@@ -1579,7 +1663,7 @@ export class VoiceAgentSessionHost {
       void inboundPromise.catch((error: unknown) => {
         const message = error instanceof Error ? error.message : String(error)
         this.log(`[voice ${peerId}] ${message}`)
-        this.voidCloseClient(peerId, session)
+        this.voidCloseClient(peerId, session, { park: true })
       })
 
       pc.ontrack = (event) => {
@@ -2040,6 +2124,7 @@ export class VoiceAgentSessionHost {
     }
     session.agentStartInProgress = true
     const realtimeAgent = session.realtimeAgent
+    const adopted = session.adoptedParkDeadline !== undefined
 
     let agentRunning = false
     try {
@@ -2116,6 +2201,14 @@ export class VoiceAgentSessionHost {
         // native agent attaches to the outbound track, so the two writes cannot overlap. With a
         // mixer the mix pump already writes the PC track and keeps RTP primed, so it is skipped.
         if (!mixer) await session.agentOut.writeSample(createKickFrame(), PCM_KICK_DURATION_MS)
+        if (adopted) {
+          await this.resumeRealtimeAgent(peerId, session, realtimeAgent, {
+            inboundTrack: inboundTrack as RemoteAudioTrack,
+            outboundTrack: agentOutbound!,
+            nativeInbound,
+          })
+          return
+        }
         await this.attachAndStartRealtimeAgent(peerId, session, realtimeAgent, {
           inboundTrack: inboundTrack as RemoteAudioTrack,
           outboundTrack: agentOutbound!,
@@ -2167,6 +2260,12 @@ export class VoiceAgentSessionHost {
       this.log(`[voice ${peerId}] VoiceAgent started — mic → STT, TTS → browser`)
       this.maybeNotifyPeerLifecycle(peerId, session)
     } catch (error) {
+      if (realtimeAgent && adopted) {
+        // Teardown took the agent back (park or stop) while the resume ran: it is not ours.
+        if (session.realtimeAgent !== realtimeAgent) return
+        await this.failRealtimeResume(peerId, session, realtimeAgent, error)
+        return
+      }
       if (agentRunning && !session.agentStarted) {
         session.unwireSpeechForward?.()
         session.unwireSpeechForward = undefined
@@ -2176,6 +2275,209 @@ export class VoiceAgentSessionHost {
     } finally {
       session.agentStartInProgress = false
     }
+  }
+
+  /**
+   * Realtime mode, adopted agent: continues the running session on the new tracks. Its event loop
+   * still runs from the first start, so none is started here.
+   */
+  private async resumeRealtimeAgent(
+    peerId: string,
+    session: ClientSession,
+    agent: RealtimeVoiceAgent,
+    tracks: {
+      inboundTrack: RemoteAudioTrack
+      outboundTrack: LocalAudioTrack
+      nativeInbound: false | { mixGraph?: AudioMixGraph; participantId: string }
+    },
+  ): Promise<void> {
+    // Teardown may have run while earlier steps awaited; it owns the agent then.
+    if (this.sessions.get(peerId) !== session) return
+    const native = tracks.nativeInbound
+    await agent.resume({
+      outboundTrack: tracks.outboundTrack,
+      inboundTrack: tracks.inboundTrack,
+      inboundMode: native ? 'native' : 'js',
+      ...(native && native.mixGraph
+        ? { mixGraph: native.mixGraph, participantId: native.participantId }
+        : {}),
+    })
+    if (this.sessions.get(peerId) !== session) return
+    session.adoptedParkDeadline = undefined
+    session.agentStarted = true
+    this.log(`[voice ${peerId}] RealtimeVoiceAgent resumed — conversation kept`)
+    this.maybeNotifyPeerLifecycle(peerId, session)
+    try {
+      this.options.realtimeHandler?.onRealtimeResumed?.(peerId, agent)
+    } catch (error: unknown) {
+      console.error(`[voice ${peerId}] realtimeHandler.onRealtimeResumed failed:`, error)
+    }
+  }
+
+  /** The adopted agent could not continue on the new connection: stop it, keep the peer. */
+  private async failRealtimeResume(
+    peerId: string,
+    session: ClientSession,
+    agent: RealtimeVoiceAgent,
+    error: unknown,
+  ): Promise<void> {
+    // Reported while the session still holds the agent (the hook needs it). A close that the
+    // handler asks for is queued, so it runs after the agent has left the session here.
+    this.reportRealtimeResumeFailed(peerId, session, error)
+    session.realtimeAgent = undefined
+    session.adoptedParkDeadline = undefined
+    await this.stopDetachedRealtimeAgent(peerId, agent, session.realtimeSecrets ?? [])
+  }
+
+  private reportRealtimeResumeFailed(peerId: string, session: ClientSession, error: unknown): void {
+    const message = this.redactedErrorText(error, session.realtimeSecrets ?? [])
+    console.error(
+      `[voice ${peerId}] speech-to-speech resume failed (session=${this.signaling.room}): ${message}`,
+    )
+    this.notifyRealtimeStartFailed(peerId, session, message)
+  }
+
+  /**
+   * Whether a signaling join may continue its peer id's parked conversation: only when the server
+   * matched the peer key of an earlier join. Peer ids are known to everyone in the room, so any
+   * other join could be somebody else and gets a new session. A re-offer to the socket that is
+   * still joined needs no proof.
+   */
+  private mayJoinClaimParkedAgent(info: PeerJoinedInfo | undefined): boolean {
+    return info?.peerKeyVerified === true
+  }
+
+  /**
+   * Takes a running realtime agent out of `session` and keeps it for the peer's reconnect. Returns
+   * `false` (session unchanged) when the agent has to be stopped instead. Synchronous, and called
+   * before the peer connection closes: no audio reaches the old track afterwards.
+   */
+  private parkRealtimeAgent(peerId: string, session: ClientSession): boolean {
+    const agent = session.realtimeAgent
+    const adoptedDeadline = session.adoptedParkDeadline
+    if (
+      !agent ||
+      !(this.realtimeParkMs > 0) ||
+      this.hostClosing ||
+      session.answerMode ||
+      session.clientHangup ||
+      (!session.agentStarted && adoptedDeadline === undefined) ||
+      (adoptedDeadline !== undefined && adoptedDeadline <= Date.now()) ||
+      !agent.isRunning()
+    ) {
+      return false
+    }
+    try {
+      agent.detachMedia()
+    } catch (error: unknown) {
+      console.error(
+        `[voice ${peerId}] detachMedia failed — stopping the agent: ${this.redactedErrorText(error, session.realtimeSecrets ?? [])}`,
+      )
+      return false
+    }
+    void this.stopParkedRealtimeAgent(peerId)
+    const parked: ParkedRealtimeAgent = {
+      agent,
+      secrets: session.realtimeSecrets ?? [],
+      deadline: adoptedDeadline,
+      windowEnd:
+        session.transportDownSince === undefined
+          ? undefined
+          : session.transportDownSince + this.transportDisconnectGraceMs + this.realtimeParkMs,
+      onClosed: () => {
+        if (this.parkedRealtime.get(peerId) !== parked) return
+        this.log(`[voice ${peerId}] parked speech-to-speech session ended`)
+        void this.stopParkedRealtimeAgent(peerId)
+        this.onRealtimeParkEnded?.(false)
+      },
+    }
+    session.realtimeAgent = undefined
+    session.adoptedParkDeadline = undefined
+    this.parkedRealtime.set(peerId, parked)
+    agent.on('closed', parked.onClosed)
+    return true
+  }
+
+  /** Starts the park time once the old peer is gone (its teardown is bounded). */
+  private armRealtimeParkTimer(peerId: string): void {
+    const parked = this.parkedRealtime.get(peerId)
+    if (!parked || parked.timer) return
+    parked.deadline ??= Math.max(Date.now() + this.realtimeParkMs, parked.windowEnd ?? 0)
+    const remainingMs = Math.max(0, parked.deadline - Date.now())
+    this.log(`[voice ${peerId}] speech-to-speech session kept for a reconnect for ${remainingMs}ms`)
+    parked.timer = setTimeout(() => {
+      if (this.parkedRealtime.get(peerId) !== parked) return
+      this.log(`[voice ${peerId}] no reconnect — stopping the kept speech-to-speech session`)
+      void this.stopParkedRealtimeAgent(peerId)
+      this.onRealtimeParkEnded?.(true)
+    }, remainingMs)
+  }
+
+  /**
+   * Longest time in ms that an agent is still kept for a reconnect; 0 when none is. For
+   * {@link SessionPod}, which keeps the slot open that long.
+   * @internal
+   */
+  realtimeParkRemainingMs(): number {
+    const now = Date.now()
+    let remaining = 0
+    for (const parked of this.parkedRealtime.values()) {
+      remaining = Math.max(remaining, (parked.deadline ?? now + this.realtimeParkMs) - now)
+    }
+    return remaining
+  }
+
+  private unparkRealtimeAgent(peerId: string): ParkedRealtimeAgent | undefined {
+    const parked = this.parkedRealtime.get(peerId)
+    if (!parked) return undefined
+    this.parkedRealtime.delete(peerId)
+    if (parked.timer) clearTimeout(parked.timer)
+    parked.agent.off('closed', parked.onClosed)
+    return parked
+  }
+
+  /** Hands the parked agent to the caller, which owns it from here on. */
+  private adoptParkedRealtimeAgent(
+    peerId: string,
+  ): { agent: RealtimeVoiceAgent; deadline: number; secrets: string[] } | undefined {
+    const parked = this.parkedRealtime.get(peerId)
+    if (!parked) return undefined
+    if (!parked.agent.isRunning()) {
+      void this.stopParkedRealtimeAgent(peerId)
+      return undefined
+    }
+    this.unparkRealtimeAgent(peerId)
+    this.log(`[voice ${peerId}] reconnect continues the kept speech-to-speech session`)
+    return {
+      agent: parked.agent,
+      deadline: parked.deadline ?? Date.now() + this.realtimeParkMs,
+      secrets: parked.secrets,
+    }
+  }
+
+  private async stopParkedRealtimeAgent(peerId: string): Promise<void> {
+    const parked = this.unparkRealtimeAgent(peerId)
+    if (parked) await this.stopDetachedRealtimeAgent(peerId, parked.agent, parked.secrets)
+  }
+
+  /** Bounded stop of an agent that no session owns; never rejects. */
+  private stopDetachedRealtimeAgent(
+    peerId: string,
+    agent: RealtimeVoiceAgent,
+    secrets: string[],
+  ): Promise<void> {
+    const stop = awaitAgentStopped(agent, PEER_NATIVE_CLOSE_TIMEOUT_MS)
+      .then((result) => {
+        if (result.status === 'ok') return
+        console.error(
+          `[voice ${peerId}] stop of a detached speech-to-speech session ${result.status} (session=${this.signaling.room})${result.error === undefined ? '' : `: ${this.redactedErrorText(result.error, secrets)}`}`,
+        )
+      })
+      .finally(() => {
+        this.parkedRealtimeStops.delete(stop)
+      })
+    this.parkedRealtimeStops.add(stop)
+    return stop
   }
 
   /**
@@ -2481,9 +2783,26 @@ export class VoiceAgentSessionHost {
     }
   }
 
-  /** The realtime (speech-to-speech) agent of a peer, or `undefined` (pipeline mode, no such peer). */
+  /**
+   * The realtime (speech-to-speech) agent of a peer, also while it waits for the peer to reconnect;
+   * `undefined` in pipeline mode or without such a peer.
+   */
   getRealtimeAgent(peerId: string): RealtimeVoiceAgent | undefined {
-    return this.sessions.get(peerId)?.realtimeAgent
+    return this.sessions.get(peerId)?.realtimeAgent ?? this.parkedRealtime.get(peerId)?.agent
+  }
+
+  /**
+   * Whether the peer is registered, `connected` and not in the transport-disconnect grace. `false`
+   * for an unknown peer.
+   */
+  isPeerTransportUp(peerId: string): boolean {
+    const session = this.sessions.get(peerId)
+    return (
+      session !== undefined &&
+      !session.closingLocally &&
+      session.pc.connectionState === 'connected' &&
+      session.transportDownSince === undefined
+    )
   }
 
   /** Manual `flushTts()` emits no barge_in, so the host discards the mix queue itself. */
@@ -2564,7 +2883,7 @@ export class VoiceAgentSessionHost {
       this.noteAnswerApplied(peerId, session)
     } catch (error: unknown) {
       console.error(`Failed to apply answer from ${peerId}:`, error)
-      this.voidCloseClient(peerId, session)
+      this.voidCloseClient(peerId, session, { park: session.adoptedParkDeadline !== undefined })
     }
   }
 
@@ -2738,7 +3057,8 @@ export class VoiceAgentSessionHost {
     session.connectPhaseExpired = phase
     // Same guarded close the transport grace ends in; it also stops the other close timers.
     this.clearTransportDisconnectTimer(session)
-    this.voidCloseClient(peerId, session)
+    // Only an adopted agent can be running here; it goes back for the rest of its park time.
+    this.voidCloseClient(peerId, session, { park: true })
   }
 
   private clearConnectStallTimer(session: ClientSession): void {
@@ -2786,7 +3106,7 @@ export class VoiceAgentSessionHost {
         console.error(`[${tag} ${peerId}] onConnectStall failed:`, error)
       }
       // Same terminal close the transport-grace path ends in (releases the slot, closes the pc).
-      this.voidCloseClient(peerId, session)
+      this.voidCloseClient(peerId, session, { park: true })
     }, timeoutMs)
   }
 
@@ -2902,7 +3222,7 @@ export class VoiceAgentSessionHost {
         connState === 'closed'
       ) {
         this.log(`[${tag} ${peerId}] transport still down after ${graceMs}ms — closing peer`)
-        this.voidCloseClient(peerId, session)
+        this.voidCloseClient(peerId, session, { park: true })
         return
       }
       // The client left signaling before its transport was established (no answer, or ICE still
@@ -2913,7 +3233,7 @@ export class VoiceAgentSessionHost {
         this.log(
           `[${tag} ${peerId}] transport never established (connection=${connState} ice=${iceState}) ${graceMs}ms after the client left signaling — closing peer`,
         )
-        this.voidCloseClient(peerId, session)
+        this.voidCloseClient(peerId, session, { park: true })
       }
     }, graceMs)
   }
@@ -2952,7 +3272,7 @@ export class VoiceAgentSessionHost {
     )
     void this.enqueuePeerOp(peerId, async () => {
       if (this.hostClosing || this.sessions.get(peerId) !== session) return
-      await this.closeClientInner(peerId)
+      await this.closeClientInner(peerId, { park: true })
       await this.connectOrClose(peerId, { reoffer: true })
     }).catch((error: unknown) => {
       console.error(`Failed to re-offer client ${peerId} after transport loss:`, error)
@@ -2960,7 +3280,11 @@ export class VoiceAgentSessionHost {
   }
 
   /** Close `peerId` only while `expected` is still its live session (a replaced peer's late events are ignored). */
-  private voidCloseClient(peerId: string, expected: ClientSession): void {
+  private voidCloseClient(
+    peerId: string,
+    expected: ClientSession,
+    opts?: { park?: boolean },
+  ): void {
     // A close is decided: no other close timer of this session may fire a second one.
     if (this.sessions.get(peerId) === expected) {
       this.clearConnectPhaseTimers(expected)
@@ -2973,7 +3297,7 @@ export class VoiceAgentSessionHost {
         )
         return
       }
-      await this.closeClientInner(peerId)
+      await this.closeClientInner(peerId, opts)
     }).catch((error: unknown) => {
       console.error(`[voice ${peerId}] closeClient failed:`, error)
     })
@@ -2983,15 +3307,22 @@ export class VoiceAgentSessionHost {
    * Tear down one peer. Must be invoked from {@link enqueuePeerOp} (or already-queued work).
    * Budget release happens after agent+peer teardown (or bounded timeout) in finally.
    * Lifecycle hooks are nonblocking so they cannot stall cleanup.
+   *
+   * `park` marks a close that follows a lost connection: a running realtime agent is kept for the
+   * peer's reconnect. Without it (hangup, disconnect, host close) the agent is stopped.
    */
-  private async closeClientInner(peerId: string): Promise<PeerCloseOutcome> {
+  private async closeClientInner(
+    peerId: string,
+    opts?: { park?: boolean },
+  ): Promise<PeerCloseOutcome> {
     const inFlight = this.closingPeers.get(peerId)
     if (inFlight) {
       return inFlight
     }
 
-    const flight = this.closeClientTeardown(peerId).finally(() => {
+    const flight = this.closeClientTeardown(peerId, opts?.park === true).finally(() => {
       this.closingPeers.delete(peerId)
+      this.armRealtimeParkTimer(peerId)
     })
     this.closingPeers.set(peerId, flight)
     return flight
@@ -3146,7 +3477,7 @@ export class VoiceAgentSessionHost {
     }
   }
 
-  private async closeClientTeardown(peerId: string): Promise<PeerCloseOutcome> {
+  private async closeClientTeardown(peerId: string, park: boolean): Promise<PeerCloseOutcome> {
     const session = this.sessions.get(peerId)
     if (!session) {
       return { status: 'absent' }
@@ -3164,6 +3495,8 @@ export class VoiceAgentSessionHost {
     // peer stays counted via closingPeers until this flight finishes.
     this.sessions.delete(peerId)
     this.reconnectAttempts.delete(peerId)
+    // Before the mixer drops the peer and the pc closes: the agent stops using both here.
+    if (park) this.parkRealtimeAgent(peerId, session)
 
     let preCloseStats: Promise<InboundAudioStats | null> | undefined
     if (session.peerTransportReadyNotified) {
@@ -3241,6 +3574,8 @@ export class VoiceAgentSessionHost {
     const agent = session.agent ?? session.realtimeAgent
     session.agent = undefined
     session.realtimeAgent = undefined
+    // An adopted agent runs already: a resume in flight is not a start to wait for.
+    const agentRunsAlready = session.adoptedParkDeadline !== undefined
 
     if (preCloseStats) {
       // Let the pre-close stats read settle (at most PRE_CLOSE_INBOUND_STATS_TIMEOUT_MS) so the
@@ -3263,8 +3598,10 @@ export class VoiceAgentSessionHost {
         PEER_NATIVE_CLOSE_TIMEOUT_MS,
         // Start in flight: wait for it. Start queued but not called yet: it never will be (it
         // re-checks the session map first), so the agent never ran and a stop is a clean release.
-        session.agentStartSettled ??
-          (session.agentStartInProgress ? Promise.resolve('failed' as const) : undefined),
+        agentRunsAlready
+          ? undefined
+          : (session.agentStartSettled ??
+              (session.agentStartInProgress ? Promise.resolve('failed' as const) : undefined)),
       ),
     ])
     if (agentResult.status === 'failed' && agentResult.error !== undefined) {

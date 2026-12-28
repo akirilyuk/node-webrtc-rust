@@ -1019,17 +1019,30 @@ export declare class JsRtpTransceiver {
   setDirection(direction: string): Promise<void>
   stop(): Promise<void>
 }
-/** Speech-to-speech session for one peer connection. */
+/** Speech-to-speech session. It starts on one peer connection and can move to another one. */
 export declare class JsRealtimeVoiceAgent {
   constructor(config: JsRealtimeVoiceAgentConfig)
   /** Attaches the outbound local audio track the agent speaks into. */
   attach(outboundTrack: JsLocalAudioTrack): void
   start(): Promise<void>
   /**
+   * Takes the agent off its connection: ends the native inbound loop and stops writing to the
+   * outbound track. The provider session stays open, and agent audio that was not played yet
+   * is held for `resume`.
+   */
+  detachMedia(): void
+  /**
+   * Continues a running, detached agent on a new outbound track. Throws when the agent is not
+   * running or not detached. Call `startNativeInbound` (or push frames) for the new inbound
+   * track afterwards.
+   */
+  resume(outboundTrack: JsLocalAudioTrack): void
+  /**
    * Runs the inbound PCM loop natively: reads `track`, pushes frames into `mix_graph` for
    * `participant_id` (unless globally muted), notifies the track's read tee and feeds the
    * agent. Call when `start` begins (not after it resolves): frames read while the provider
-   * session opens are held natively and sent first once it is open.
+   * session opens are held natively and sent first once it is open. After `detachMedia` it can
+   * be called again for the next track.
    */
   startNativeInbound(track: JsMediaStreamTrack, mixGraph?: JsMixGraph | undefined | null, participantId?: string | undefined | null): void
   /**
@@ -1046,7 +1059,8 @@ export declare class JsRealtimeVoiceAgent {
    * only (a wrapped `readSample`, `NWR_NATIVE_INBOUND=0` or a JS-only mixer); the native
    * loop of `startNativeInbound` feeds the agent itself. Frames pushed before the provider
    * session is open (before or during `start`) are held, up to 5 s with the oldest dropped,
-   * and sent first once it opens. Rejects after `stop` or once the session is closed.
+   * and sent first once it opens. Frames pushed while detached are ignored. Rejects after
+   * `stop` or once the session is closed.
    */
   pushInboundPcm(data: Buffer, durationMs: number): Promise<void>
   isRunning(): boolean

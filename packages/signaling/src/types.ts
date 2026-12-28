@@ -52,7 +52,8 @@ export interface SignalingServerOptions {
   /**
    * When `true`, the first join of a peer id that carries a `peerKey` binds the id to that key for
    * the room's lifetime; a later join of that id without the same key is closed with 1008 and the
-   * existing peer is kept. Joins without a key behave as before. Default `false`.
+   * existing peer is kept. Joins without a key behave as before. A join that repeats the recorded
+   * key is announced with {@link PeerJoinedInfo.peerKeyVerified}. Default `false`.
    */
   protectPeerIds?: boolean
 }
@@ -92,6 +93,12 @@ export type PeerJoinedInfo = {
   participantKind?: ParticipantKind
   /** True only when the joined peer sent `resume: true` on its `join` frame. */
   resume?: boolean
+  /**
+   * True only when this join carried the `peerKey` that the server had already recorded for the peer
+   * id in this room, so it comes from the same client as the earlier join. Absent for a first join,
+   * a join without a key, a server without `protectPeerIds` and older servers.
+   */
+  peerKeyVerified?: boolean
 }
 
 /** Arguments for {@link autoNegotiate}. */
@@ -168,7 +175,14 @@ export type SignalingMessage =
       targetPeerId: string
       candidate: RTCIceCandidateInit
     }
-  | { type: 'peer-joined'; peerId: string; participantKind?: ParticipantKind; resume?: true }
+  | {
+      type: 'peer-joined'
+      peerId: string
+      participantKind?: ParticipantKind
+      resume?: true
+      /** Set by the server's own key check, see {@link PeerJoinedInfo.peerKeyVerified}. */
+      peerKeyVerified?: true
+    }
   | { type: 'peer-left'; peerId: string }
 
 /** Payload for the `offer` client event. */

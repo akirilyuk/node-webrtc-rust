@@ -356,7 +356,35 @@ async fn next_event(
     }
 }
 
-/// Speech-to-speech session for one peer connection.
+/// Writes agent frames into `outbound_track`.
+fn pcm_writer_for(outbound_track: &JsLocalAudioTrack) -> PcmWriter {
+    let track = outbound_track.inner();
+    // Live Arc so `setWriteSampleTee` after attach still receives agent frames.
+    let write_tee = outbound_track.write_tee_handle();
+    let tts_sink = outbound_track.tts_sink_handle();
+    Arc::new(move |pcm, duration_ms| {
+        let track = Arc::clone(&track);
+        let write_tee = Arc::clone(&write_tee);
+        let bytes = pcm;
+        crate::media::notify_write_tee_handle(&write_tee, bytes.as_ref(), duration_ms);
+        // Native mix pump sink: feed its queue directly, no Opus encode on the sidecar.
+        let sink = tts_sink.lock().ok().and_then(|g| g.clone());
+        if let Some(queue) = sink {
+            queue.push_pcm(bytes.as_ref());
+            return Ok(());
+        }
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                track
+                    .write_sample(bytes, Duration::from_millis(duration_ms as u64))
+                    .await
+                    .map_err(|e| node_webrtc_rust_speech::SpeechError::Tts(e.to_string()))
+            })
+        })
+    })
+}
+
+/// Speech-to-speech session. It starts on one peer connection and can move to another one.
 #[napi]
 pub struct JsRealtimeVoiceAgent {
     inner: Arc<RealtimeVoiceAgent>,
@@ -382,6 +410,12 @@ pub struct JsRealtimeVoiceAgent {
 
 impl Drop for JsRealtimeVoiceAgent {
     fn drop(&mut self) {
+        self.abort_native_inbound();
+    }
+}
+
+impl JsRealtimeVoiceAgent {
+    fn abort_native_inbound(&self) {
         if let Ok(mut slot) = self.native_inbound.lock() {
             if let Some(handles) = slot.take() {
                 handles.abort();
@@ -418,34 +452,7 @@ impl JsRealtimeVoiceAgent {
             self.starting.load(Ordering::SeqCst),
             self.started.load(Ordering::SeqCst),
         )?;
-        let outbound = outbound_track.inner();
-        // Live Arc so `setWriteSampleTee` after attach still receives agent frames.
-        let write_tee = outbound_track.write_tee_handle();
-        let tts_sink = outbound_track.tts_sink_handle();
-        let pcm_writer: PcmWriter = {
-            let track = Arc::clone(&outbound);
-            Arc::new(move |pcm, duration_ms| {
-                let track = Arc::clone(&track);
-                let write_tee = Arc::clone(&write_tee);
-                let bytes = pcm;
-                crate::media::notify_write_tee_handle(&write_tee, bytes.as_ref(), duration_ms);
-                // Native mix pump sink: feed its queue directly, no Opus encode on the sidecar.
-                let sink = tts_sink.lock().ok().and_then(|g| g.clone());
-                if let Some(queue) = sink {
-                    queue.push_pcm(bytes.as_ref());
-                    return Ok(());
-                }
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(async move {
-                        track
-                            .write_sample(bytes, Duration::from_millis(duration_ms as u64))
-                            .await
-                            .map_err(|e| node_webrtc_rust_speech::SpeechError::Tts(e.to_string()))
-                    })
-                })
-            })
-        };
-        self.inner.attach(pcm_writer);
+        self.inner.attach(pcm_writer_for(outbound_track));
         Ok(())
     }
 
@@ -472,10 +479,31 @@ impl JsRealtimeVoiceAgent {
         Ok(())
     }
 
+    /// Takes the agent off its connection: ends the native inbound loop and stops writing to the
+    /// outbound track. The provider session stays open, and agent audio that was not played yet
+    /// is held for `resume`.
+    #[napi]
+    pub fn detach_media(&self) {
+        // The abort may take effect later; frames of the old loop are refused by their epoch.
+        self.abort_native_inbound();
+        self.inner.detach_media();
+    }
+
+    /// Continues a running, detached agent on a new outbound track. Throws when the agent is not
+    /// running or not detached. Call `startNativeInbound` (or push frames) for the new inbound
+    /// track afterwards.
+    #[napi]
+    pub fn resume(&self, outbound_track: &JsLocalAudioTrack) -> Result<()> {
+        self.inner
+            .resume_media(pcm_writer_for(outbound_track))
+            .map_err(speech_err)
+    }
+
     /// Runs the inbound PCM loop natively: reads `track`, pushes frames into `mix_graph` for
     /// `participant_id` (unless globally muted), notifies the track's read tee and feeds the
     /// agent. Call when `start` begins (not after it resolves): frames read while the provider
-    /// session opens are held natively and sent first once it is open.
+    /// session opens are held natively and sent first once it is open. After `detachMedia` it can
+    /// be called again for the next track.
     #[napi]
     pub fn start_native_inbound(
         &self,
@@ -495,7 +523,11 @@ impl JsRealtimeVoiceAgent {
         if slot.as_ref().is_some_and(|h| !h.is_finished()) {
             return Err(Error::from_reason("native inbound loop already running"));
         }
+        // `abort` ends a loop only at its next wait; the epoch keeps an ended loop from acting on
+        // the connection that replaced it.
+        let epoch = self.inner.media_epoch();
         let read_agent = Arc::clone(&self.inner);
+        let tee_agent = Arc::clone(&self.inner);
         let process_agent = Arc::clone(&self.inner);
         // The reader task (read, mix graph, read tee) never waits for the agent: frames reach
         // the agent through an unbounded queue (see `inbound_pump`).
@@ -515,6 +547,9 @@ impl JsRealtimeVoiceAgent {
                 }
             },
             move |pcm: &Bytes, dur: u32| {
+                if tee_agent.media_epoch() != epoch {
+                    return;
+                }
                 if let (Some(graph), Some(pid)) = (&graph, &participant_id) {
                     let mut g = graph.lock().unwrap_or_else(|e| e.into_inner());
                     if !g.is_globally_muted(pid) {
@@ -533,12 +568,12 @@ impl JsRealtimeVoiceAgent {
                 let agent = Arc::clone(&process_agent);
                 async move {
                     agent
-                        .process_inbound_pcm(pcm, dur)
+                        .process_inbound_pcm_at(epoch, pcm, dur)
                         .await
                         .map_err(|e| e.to_string())
                 }
             },
-            move || read_agent.accepts_inbound(),
+            move || read_agent.accepts_inbound() && read_agent.media_epoch() == epoch,
             napi::bindgen_prelude::spawn,
         ));
         Ok(())
@@ -586,11 +621,7 @@ impl JsRealtimeVoiceAgent {
 
     #[napi]
     pub async fn stop(&self) -> Result<()> {
-        if let Ok(mut slot) = self.native_inbound.lock() {
-            if let Some(handles) = slot.take() {
-                handles.abort();
-            }
-        }
+        self.abort_native_inbound();
         let result = self.inner.stop().await.map_err(speech_err);
         self.stopped.store(true, Ordering::SeqCst);
         result
@@ -600,7 +631,8 @@ impl JsRealtimeVoiceAgent {
     /// only (a wrapped `readSample`, `NWR_NATIVE_INBOUND=0` or a JS-only mixer); the native
     /// loop of `startNativeInbound` feeds the agent itself. Frames pushed before the provider
     /// session is open (before or during `start`) are held, up to 5 s with the oldest dropped,
-    /// and sent first once it opens. Rejects after `stop` or once the session is closed.
+    /// and sent first once it opens. Frames pushed while detached are ignored. Rejects after
+    /// `stop` or once the session is closed.
     #[napi]
     pub async fn push_inbound_pcm(&self, data: Buffer, duration_ms: u32) -> Result<()> {
         self.inner

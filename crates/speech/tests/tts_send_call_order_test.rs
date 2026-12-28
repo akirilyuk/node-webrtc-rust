@@ -1294,3 +1294,46 @@ async fn configure_races_send() {
     );
     agent.stop().await.unwrap();
 }
+
+/// `update_tts_config` with `cancel_inflight` cancels what was sent before the call. C is sent
+/// after the cut and before the update runs: it plays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_tts_config_keeps_a_send_after_its_cut() {
+    let agent = make_agent(true).await;
+    let mut rx = agent.subscribe_events();
+    // The mock speaks 50 ms per character: A plays for 3 s, so B and C stay queued.
+    let a = "a".repeat(60);
+    agent
+        .send_text_to_tts_with_options(&a, tagged("ra"))
+        .await
+        .unwrap();
+    timeout(BOUND, async {
+        while rx.recv().await.unwrap().kind != SpeechEventKind::AgentReplyStart {}
+    })
+    .await
+    .expect("A plays");
+    agent
+        .send_text_to_tts_with_options("bb", tagged("rb"))
+        .await
+        .unwrap();
+    let cut = agent.begin_flush_tts();
+    agent
+        .send_text_to_tts_with_options("cc", tagged("rc"))
+        .await
+        .unwrap();
+    assert_eq!(agent.queued_tts_tickets().await, vec![1, 2]);
+
+    let tts = config(true).tts.unwrap();
+    agent.update_tts_config_from(tts, Some(cut)).await.unwrap();
+    let seen = recv_until_reply_end(&mut rx, "rc").await;
+    assert_eq!(
+        reply_ends(&seen),
+        vec![
+            ("rb".to_string(), Some(true)),
+            ("ra".to_string(), Some(true)),
+            ("rc".to_string(), Some(false)),
+        ],
+        "C is kept: {seen:?}"
+    );
+    agent.stop().await.unwrap();
+}

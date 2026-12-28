@@ -1,7 +1,7 @@
 //! Outbound TTS PCM buffer with flush support for barge-in.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -60,28 +60,37 @@ fn played_ms(played_bytes: u64) -> u32 {
 #[derive(Clone, Default)]
 pub struct TtsBuffer {
     inner: Arc<Mutex<TtsBufferInner>>,
-    /// True from the moment a chunk is handed to the drain worker through a [`TtsDrainHold`]
-    /// until that drain pass has finished writing it. Without it, `speaking` is false in the gap
+    /// Id of the [`TtsDrainHold`] that handed the last chunk to the drain worker, until that drain
+    /// pass has finished writing it; 0 = none. Without it, `speaking` is false in the gap
     /// between "last chunk popped" and "first frame written", so idle checks (blocking send,
     /// `wait_tts_playback_idle`) can return before any PCM is written.
-    held: Arc<AtomicBool>,
+    held: Arc<AtomicU64>,
+    /// Id of the last hold; ids start at 1.
+    last_hold_id: Arc<AtomicU64>,
 }
 
 /// One drain pass. Chunks popped through it count as in flight until it is dropped, so the
 /// hold cannot outlive the pass that owns the chunks (a plain [`TtsBuffer::pop_chunk`] never
-/// sets it).
-pub struct TtsDrainHold(TtsBuffer);
+/// sets it). Dropping it releases only its own mark: a pass that outlived a flush does not release
+/// the chunk of a newer one.
+pub struct TtsDrainHold {
+    buffer: TtsBuffer,
+    id: u64,
+}
 
 impl TtsDrainHold {
     /// Pop the next chunk and keep the buffer "speaking" until this guard is dropped.
     pub async fn pop_chunk(&self) -> Option<TtsAudioChunk> {
-        self.0.pop_chunk_marking(true).await
+        self.buffer.pop_chunk_marking(Some(self.id)).await
     }
 }
 
 impl Drop for TtsDrainHold {
     fn drop(&mut self) {
-        self.0.held.store(false, Ordering::SeqCst);
+        let _ = self
+            .buffer
+            .held
+            .compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
@@ -287,7 +296,7 @@ impl TtsBuffer {
         inner.flushed_replies.extend(dropped);
         inner.speaking = false;
         inner.producing = false;
-        self.held.store(false, Ordering::SeqCst);
+        self.held.store(0, Ordering::SeqCst);
         inner.generation = inner.generation.wrapping_add(1);
         inner.flushed_generation = inner.generation;
         inner.generation
@@ -306,10 +315,10 @@ impl TtsBuffer {
     }
 
     pub async fn pop_chunk(&self) -> Option<TtsAudioChunk> {
-        self.pop_chunk_marking(false).await
+        self.pop_chunk_marking(None).await
     }
 
-    async fn pop_chunk_marking(&self, hold: bool) -> Option<TtsAudioChunk> {
+    async fn pop_chunk_marking(&self, hold: Option<u64>) -> Option<TtsAudioChunk> {
         let mut inner = self.inner.lock().await;
         let chunk = inner.queue.pop_front();
         // Clear `speaking` only when the drain worker finds nothing left to pop. Clearing it
@@ -320,8 +329,8 @@ impl TtsBuffer {
             inner.speaking = false;
         }
         // Set under the buffer lock so `is_speaking` never sees the chunk in neither place.
-        if hold && chunk.is_some() {
-            self.held.store(true, Ordering::SeqCst);
+        if let (Some(id), true) = (hold, chunk.is_some()) {
+            self.held.store(id, Ordering::SeqCst);
         }
         chunk
     }
@@ -329,14 +338,17 @@ impl TtsBuffer {
     /// Guard for one drain pass: chunks popped through it count as in flight even when the
     /// queue is empty and nothing is producing. Dropping it releases them.
     pub fn drain_hold(&self) -> TtsDrainHold {
-        TtsDrainHold(self.clone())
+        TtsDrainHold {
+            buffer: self.clone(),
+            id: self.last_hold_id.fetch_add(1, Ordering::SeqCst) + 1,
+        }
     }
 
     /// True when PCM is queued, synthesis is still producing chunks, **or** the drain worker
     /// holds a popped chunk it has not finished writing.
     pub async fn is_speaking(&self) -> bool {
         let inner = self.inner.lock().await;
-        inner.speaking || inner.producing || self.held.load(Ordering::SeqCst)
+        inner.speaking || inner.producing || self.held.load(Ordering::SeqCst) != 0
     }
 
     pub async fn pending_count(&self) -> usize {
@@ -429,6 +441,28 @@ mod tests {
             "the newer pass still holds a chunk"
         );
         assert!(b.pop_chunk().await.is_none());
+        drop(b);
+        assert!(!buf.is_speaking().await);
+    }
+
+    /// Like above, once synthesis has ended: only the newer hold keeps the buffer speaking.
+    #[tokio::test]
+    async fn stale_hold_does_not_release_a_newer_hold_after_producing_ended() {
+        let buf = TtsBuffer::new();
+        buf.enqueue(vec![chunk(20)]).await;
+        let a = buf.drain_hold();
+        assert!(a.pop_chunk().await.is_some());
+        buf.flush().await;
+        buf.set_producing(true).await;
+        buf.enqueue(vec![chunk(20)]).await;
+        let b = buf.drain_hold();
+        assert!(b.pop_chunk().await.is_some());
+        buf.set_producing(false).await;
+        drop(a);
+        assert!(
+            buf.is_speaking().await,
+            "the newer pass still holds a chunk"
+        );
         drop(b);
         assert!(!buf.is_speaking().await);
     }

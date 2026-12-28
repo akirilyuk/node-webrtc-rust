@@ -52,6 +52,8 @@ struct Script {
     /// Taken by the next synthesis: it streams its audio as one chunk, waits for this, then
     /// streams the same audio again as a second chunk.
     second_tts_chunk: Option<Arc<Notify>>,
+    /// Language of the config of every STT provider created, in order.
+    stt_languages: Vec<Option<String>>,
     /// Language-ID identify calls so far.
     lid_calls: usize,
     /// The next this many provider `start` calls fail.
@@ -179,8 +181,13 @@ struct ScriptedFactory {
 impl VendorFactory for ScriptedFactory {
     fn create_stt(
         &self,
-        _config: &node_webrtc_rust_speech::SttConfig,
+        config: &node_webrtc_rust_speech::SttConfig,
     ) -> SpeechResult<Box<dyn SttProvider>> {
+        self.script
+            .lock()
+            .unwrap()
+            .stt_languages
+            .push(config.language.clone());
         Ok(Box::new(ScriptedStt {
             script: Arc::clone(&self.script),
             queue: VecDeque::new(),
@@ -501,6 +508,11 @@ impl Rig {
         assert!(self.agent.wait_stt_idle(Duration::from_secs(10)).await);
         self.wait_kind_since(base, SpeechEventKind::UserSpeechFinal)
             .await;
+    }
+
+    fn stt_languages(&self) -> Vec<String> {
+        let script = self.script.lock().unwrap();
+        script.stt_languages.iter().flatten().cloned().collect()
     }
 
     fn lid_calls(&self) -> usize {
@@ -1195,5 +1207,98 @@ async fn stale_pump_keyless_final_does_not_start_language_id_in_the_new_session(
         .await;
     assert!(rig.agent.wait_stt_idle(Duration::from_secs(10)).await);
     assert_eq!(rig.lid_calls(), 1);
+    rig.agent.stop().await.unwrap();
+}
+
+/// The actor has swapped the STT provider, and the pump is held on that result past the bound of
+/// `stop()`: the next session uses the new config, and reports no config update.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stt_config_applied_before_a_stuck_stop_survives_the_restart() {
+    let mut rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    let gate = Arc::new(PumpGate::default());
+    let _release = release_pump_on_drop(&gate);
+    gate.install(&rig.agent);
+    let agent = Arc::clone(&rig.agent);
+    let update = tokio::spawn(async move { agent.update_stt_config(swapped_stt_config()).await });
+
+    let base = rig.release_stale_pump_in_the_new_session(&gate).await;
+    update.await.unwrap().unwrap();
+    assert_eq!(
+        rig.stt_languages(),
+        ["en", "de", "de"],
+        "created with the agent, by the swap, by the restart"
+    );
+    rig.assert_clean_new_session(base).await;
+    rig.agent.stop().await.unwrap();
+}
+
+/// The actor has swapped the STT provider, and the pump waits for the step of a frame when a
+/// `stop()` that is not stuck aborts it: the next session uses the new config.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stt_config_applied_during_a_healthy_stop_survives_the_restart() {
+    let mut rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    let taken = Arc::new(Notify::new());
+    let hook_taken = Arc::clone(&taken);
+    rig.agent
+        .set_stt_result_taken_hook(Some(Arc::new(move || hook_taken.notify_one())));
+
+    // The swap waits in the start of the new provider.
+    let (entered, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    rig.script.lock().unwrap().hold_start = Some((Arc::clone(&entered), Arc::clone(&go)));
+    let agent = Arc::clone(&rig.agent);
+    let update = tokio::spawn(async move { agent.update_stt_config(swapped_stt_config()).await });
+    entered.notified().await;
+
+    // A frame parks in its step, so the pump cannot apply a result.
+    let (parked, unpark) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (hook_parked, hook_unpark) = (Arc::clone(&parked), Arc::clone(&unpark));
+    rig.agent.set_inbound_running_hook(Some(Arc::new(move || {
+        let (parked, unpark) = (Arc::clone(&hook_parked), Arc::clone(&hook_unpark));
+        Box::pin(async move {
+            parked.notify_one();
+            unpark.notified().await;
+        })
+    })));
+    let agent = Arc::clone(&rig.agent);
+    let frame = tokio::spawn(async move {
+        agent
+            .process_inbound_pcm(Bytes::from(silent_stereo_frame()), 20)
+            .await
+    });
+    parked.notified().await;
+    rig.agent.set_inbound_running_hook(None);
+
+    // The swap succeeds, and the pump takes its result.
+    go.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), taken.notified())
+        .await
+        .expect("the pump took the swap result");
+    rig.agent.set_stt_result_taken_hook(None);
+
+    // `stop()` ends the actor and the pump, then waits for the frame. The frame goes on only once
+    // the actor is gone and the update has seen that.
+    let agent = Arc::clone(&rig.agent);
+    let stop = tokio::spawn(async move { agent.stop().await });
+    let _ = update.await.unwrap();
+    unpark.notify_one();
+    frame.await.unwrap().unwrap();
+    stop.await.unwrap().unwrap();
+    rig.drain();
+    assert_eq!(
+        rig.count_since(0, SpeechEventKind::SttConfigUpdated),
+        0,
+        "the pump was aborted before it applied the swap"
+    );
+
+    rig.agent.start(None).await.unwrap();
+    assert_eq!(
+        rig.stt_languages(),
+        ["en", "de", "de"],
+        "created with the agent, by the swap, by the restart"
+    );
+    let base = rig.log.len();
+    rig.assert_clean_new_session(base).await;
     rig.agent.stop().await.unwrap();
 }

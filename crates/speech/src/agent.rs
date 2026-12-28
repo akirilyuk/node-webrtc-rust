@@ -116,6 +116,13 @@ impl SttPump {
     }
 }
 
+/// An STT config update between [`VoiceAgent::begin_update_stt_config`] and
+/// [`VoiceAgent::finish_update_stt_config`]: the actor's answer to the swap, `None` when there is
+/// nothing to wait for.
+#[doc(hidden)]
+#[must_use = "pass it to finish_update_stt_config"]
+pub struct PendingSttSwap(Option<oneshot::Receiver<SpeechResult<()>>>);
+
 /// One TTS drain worker.
 struct TtsDrainWorker {
     join: tokio::task::JoinHandle<()>,
@@ -1275,28 +1282,76 @@ impl VoiceAgent {
 
     /// Queue a new STT vendor config; applies after the current utterance finalizes (or immediately when idle).
     pub async fn update_stt_config(&self, config: SttConfig) -> SpeechResult<()> {
+        let swap = self.begin_update_stt_config(config).await?;
+        self.finish_update_stt_config(swap).await
+    }
+
+    /// First half of [`update_stt_config`](Self::update_stt_config): queues the config and, when no
+    /// utterance is in progress, sends the swap to the STT actor (or swaps the provider of an agent
+    /// that is not started). Never waits for a vendor.
+    #[doc(hidden)]
+    pub async fn begin_update_stt_config(&self, config: SttConfig) -> SpeechResult<PendingSttSwap> {
         let apply_now = {
             let mut inner = self.inner.lock().await;
             inner.pending_stt_config = Some(config);
             !Self::utterance_in_progress(&inner)
         };
         if apply_now {
-            self.apply_pending_stt_config_if_any().await?;
+            self.begin_pending_stt_swap().await
+        } else {
+            Ok(PendingSttSwap(None))
         }
+    }
+
+    /// Second half of [`update_stt_config`](Self::update_stt_config): waits (bounded) until the
+    /// actor has swapped the provider and the result was emitted.
+    #[doc(hidden)]
+    pub async fn finish_update_stt_config(&self, swap: PendingSttSwap) -> SpeechResult<()> {
+        let PendingSttSwap(Some(swap_rx)) = swap else {
+            return Ok(());
+        };
+        match tokio::time::timeout(std::time::Duration::from_millis(30_000), swap_rx).await {
+            Ok(Ok(result)) => result?,
+            Ok(Err(_)) => {
+                return Err(SpeechError::Stt(
+                    "stt actor stopped before the config swap finished".into(),
+                ))
+            }
+            Err(_) => return Err(SpeechError::Stt("stt config swap timed out".into())),
+        }
+        // `stt_config_updated` is emitted by the result pump; wait until it ran.
+        let _ = self
+            .wait_stt_idle(std::time::Duration::from_millis(5_000))
+            .await;
         Ok(())
     }
 
-    /// Queue a new TTS vendor config; applies before the next synthesis job.
+    /// Queue a new TTS vendor config; applies before the next synthesis job. With
+    /// `cancel_inflight`, every send called before this call is cancelled.
     pub async fn update_tts_config(
         &self,
         config: TtsConfig,
         options: UpdateTtsConfigOptions,
     ) -> SpeechResult<()> {
-        if options.cancel_inflight {
-            self.cancel_pending_tts_synthesis().await;
-            self.flush_tts().await?;
-        }
+        let cut = options.cancel_inflight.then(|| self.begin_flush_tts());
+        self.update_tts_config_from(config, cut).await
+    }
+
+    /// [`update_tts_config`](Self::update_tts_config) with a flush cut taken earlier with
+    /// [`begin_flush_tts`](Self::begin_flush_tts) (`None`: nothing is cancelled). Sends called
+    /// after the cut was taken are kept and use the new config.
+    pub async fn update_tts_config_from(
+        &self,
+        config: TtsConfig,
+        cut: Option<TtsFlushCut>,
+    ) -> SpeechResult<()> {
         self.inner.lock().await.pending_tts_config = Some(config);
+        if let Some(cut) = cut {
+            // Unlike `flush_tts_from`, the queued replies end before the one that plays.
+            let dropped = self.cancel_pending_tts_synthesis_collect_before(cut).await;
+            self.emit_dropped_reply_ends(dropped);
+            self.flush_tts_playback().await;
+        }
         Ok(())
     }
 
@@ -1838,11 +1893,17 @@ impl VoiceAgent {
 
     /// Applies a queued STT config and waits (bounded) until the actor swapped the provider.
     async fn apply_pending_stt_config_if_any(&self) -> SpeechResult<()> {
+        let swap = self.begin_pending_stt_swap().await?;
+        self.finish_update_stt_config(swap).await
+    }
+
+    /// Sends a queued STT config to the actor, or swaps the provider when the agent has no actor.
+    async fn begin_pending_stt_swap(&self) -> SpeechResult<PendingSttSwap> {
         if self.actor().is_none() {
             // Not started yet: swap the provider the actor will receive at `start`.
             let config = self.inner.lock().await.pending_stt_config.take();
             let Some(config) = config else {
-                return Ok(());
+                return Ok(PendingSttSwap(None));
             };
             let session_ctx = self.inner.lock().await.otel.session_context.clone();
             let new_stt = self.registry.create_stt(&config)?;
@@ -1850,30 +1911,11 @@ impl VoiceAgent {
             *self.stt_provider.lock().unwrap_or_else(|e| e.into_inner()) = Some(new_stt);
             self.inner.lock().await.config.stt = Some(config.clone());
             self.emit(SpeechEvent::stt_config_updated(&config));
-            return Ok(());
+            return Ok(PendingSttSwap(None));
         }
-        let swap_rx = {
-            let _step = self.utterance_step.lock().await;
-            let mut inner = self.inner.lock().await;
-            self.send_pending_swap(&mut inner)
-        };
-        let Some(swap_rx) = swap_rx else {
-            return Ok(());
-        };
-        match tokio::time::timeout(std::time::Duration::from_millis(30_000), swap_rx).await {
-            Ok(Ok(result)) => result?,
-            Ok(Err(_)) => {
-                return Err(SpeechError::Stt(
-                    "stt actor stopped before the config swap finished".into(),
-                ))
-            }
-            Err(_) => return Err(SpeechError::Stt("stt config swap timed out".into())),
-        }
-        // `stt_config_updated` is emitted by the result pump; wait until it ran.
-        let _ = self
-            .wait_stt_idle(std::time::Duration::from_millis(5_000))
-            .await;
-        Ok(())
+        let _step = self.utterance_step.lock().await;
+        let mut inner = self.inner.lock().await;
+        Ok(PendingSttSwap(self.send_pending_swap(&mut inner)))
     }
 
     /// Waits until every STT command sent before this call was processed by the STT actor and
@@ -2519,6 +2561,7 @@ impl VoiceAgent {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        let actor_status = actor.as_ref().map(|actor| Arc::clone(&actor.status));
         if let Some(actor) = actor {
             let (done, stopped) = oneshot::channel();
             if actor.send(SttCommand::Stop { done })
@@ -2559,6 +2602,17 @@ impl VoiceAgent {
         let mut inner = self.inner.lock().await;
         if let Some(ended) = outlived {
             ended.store(true, Ordering::SeqCst);
+        }
+        // A swap whose result the pump did not apply: the next session starts with its config.
+        let applied = actor_status.and_then(|status| {
+            status
+                .applied_config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        });
+        if let Some(config) = applied {
+            inner.config.stt = Some(config);
         }
         inner.closing.clear();
     }
@@ -4164,6 +4218,13 @@ impl VoiceAgent {
     /// [`begin_flush_tts`](Self::begin_flush_tts).
     pub async fn flush_tts_from(&self, cut: TtsFlushCut) -> SpeechResult<()> {
         let dropped = self.cancel_pending_tts_synthesis_collect_before(cut).await;
+        self.flush_tts_playback().await;
+        self.emit_dropped_reply_ends(dropped);
+        Ok(())
+    }
+
+    /// Flushes the buffered audio and ends the playback of a [`flush_tts_from`](Self::flush_tts_from).
+    async fn flush_tts_playback(&self) {
         let barge_in = {
             let inner = self.inner.lock().await;
             inner.config.vad.barge_in.clone()
@@ -4181,8 +4242,6 @@ impl VoiceAgent {
                 self.emit(SpeechEvent::agent_speaking_end());
             }
         }
-        self.emit_dropped_reply_ends(dropped);
-        Ok(())
     }
 
     /// Non-blocking poll for stream-mode event delivery (NAPI / TS `speechEvents()`).

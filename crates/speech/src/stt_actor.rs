@@ -130,6 +130,9 @@ pub struct SttActorStatus {
     /// `SttProvider::emits_partials` of the active provider. `true` until a provider has been
     /// started; stored after every successful start and every applied `Swap`.
     pub emits_partials: AtomicBool,
+    /// Config of the last applied `Swap`, stored when the new provider is in place. `stop()` takes
+    /// it, so the next session starts with it even when `SwapApplied` was never handled.
+    pub applied_config: std::sync::Mutex<Option<SttConfig>>,
 }
 
 impl Default for SttActorStatus {
@@ -142,6 +145,7 @@ impl Default for SttActorStatus {
             outstanding_finalizes: AtomicUsize::new(0),
             generation: AtomicU64::new(0),
             emits_partials: AtomicBool::new(true),
+            applied_config: std::sync::Mutex::new(None),
         }
     }
 }
@@ -1027,6 +1031,11 @@ impl Actor {
         self.status.generation.store(self.gen, Ordering::SeqCst);
         self.outstanding.clear();
         self.inline_late_key = None;
+        *self
+            .status
+            .applied_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(config.clone());
         self.emit(SttResult::SwapApplied {
             config,
             result: Ok(()),

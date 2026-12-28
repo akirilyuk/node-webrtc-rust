@@ -22,7 +22,9 @@
 //!   follows is another.
 //! - An agent turn is final where its item closes.
 //! - Text that belongs to a turn that is already final (a user fragment before `E`, an agent
-//!   fragment before the user speech that followed it) is appended to that item, which is returned
+//!   fragment before the user speech that followed it) is appended to that item. `E` grows from
+//!   turn to turn, so the first final user turn whose `E` is after the fragment's start is the one;
+//!   a fragment before the first `E` joins the first turn, which is returned
 //!   again under the same id. It gets no second final.
 //!
 //! Limits: words that overlap the agent's speech, or follow it after a shorter pause, join the
@@ -479,22 +481,18 @@ impl ConversationLog {
             return Vec::new();
         }
         if self.open_user().is_none() {
-            // With two closed questions a fragment from before `E` belongs to the first one: pick
-            // the newest user item that did not start after the fragment.
-            let newest = self.items.iter().rposition(|e| {
+            // `E` grows from turn to turn, so the first match is the turn the fragment belongs to.
+            let late = self.items.iter().position(|e| {
                 e.is_user()
-                    && match (e.first_start_ms, times.start_ms) {
-                        (Some(first), Some(start)) => first <= start,
-                        _ => true,
-                    }
+                    && times
+                        .start_ms
+                        .zip(e.closed_before_ms)
+                        .is_some_and(|(s, end)| s < end)
             });
-            if let Some(i) = newest {
+            if let Some(i) = late {
                 let e = &mut self.items[i];
-                let late = times.start_ms.zip(e.closed_before_ms);
-                if late.is_some_and(|(start, end)| start < end) {
-                    e.append(delta);
-                    return vec![e.item.clone()];
-                }
+                e.append(delta);
+                return vec![e.item.clone()];
             }
         }
         self.add_user_fragment(Fragment {
@@ -1144,5 +1142,76 @@ mod tests {
         log.user_final("other", 2);
         assert_eq!(log.take_derived_final(&done[0]).as_deref(), Some("a"));
         assert!(log.finals_sent.is_empty());
+    }
+
+    fn times(start: u64) -> FragmentTimes {
+        FragmentTimes {
+            start_ms: Some(start),
+            end_ms: Some(start + 200),
+        }
+    }
+
+    fn user(log: &mut ConversationLog, text: &str, start: u64) {
+        assert!(log.user_partial(text, times(start), start).is_empty());
+    }
+
+    fn agent_answer(log: &mut ConversationLog, text: &str, start: u64) {
+        log.agent_text(text, false, times(start), start);
+        log.agent_interrupt_all(None, 0, start);
+    }
+
+    fn texts(log: &ConversationLog) -> Vec<String> {
+        log.snapshot()
+            .into_iter()
+            .filter_map(|i| match i {
+                ConversationItem::User { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn late_fragment_before_the_first_start_joins_its_closed_turn() {
+        let late = |log: &mut ConversationLog, text: &str, start: u64, want: &str| {
+            let out = log.user_partial(text, times(start), 9000);
+            assert_eq!(out.len(), 1, "{out:?}");
+            assert!(matches!(&out[0], ConversationItem::User { text, .. } if text == want));
+        };
+        // Before the first start.
+        let mut log = ConversationLog::new(20);
+        log.set_derive_finals(true);
+        user(&mut log, "Q1", 1000);
+        agent_answer(&mut log, "A1", 2000);
+        late(&mut log, "early", 900, "Q1early");
+        assert_eq!(texts(&log), ["Q1early"]);
+
+        // Between two closed questions: the second one.
+        let mut log = ConversationLog::new(20);
+        log.set_derive_finals(true);
+        user(&mut log, "Q1", 1000);
+        agent_answer(&mut log, "A1", 2000);
+        user(&mut log, "Q2", 4000);
+        agent_answer(&mut log, "A2", 5000);
+        late(&mut log, "mid", 3800, "Q2mid");
+        assert_eq!(texts(&log), ["Q1", "Q2mid"]);
+
+        // Overlapping a greeting, closed by a tool call.
+        let mut log = ConversationLog::new(20);
+        log.set_derive_finals(true);
+        log.agent_text("Hi", false, times(1000), 1000);
+        user(&mut log, "Q1", 1300);
+        log.user_turn_done();
+        late(&mut log, "ov", 1100, "Q1ov");
+        assert_eq!(texts(&log), ["Q1ov"]);
+
+        // Before E1, after Q2 was closed too: the first question.
+        let mut log = ConversationLog::new(20);
+        log.set_derive_finals(true);
+        user(&mut log, "Q1", 1000);
+        agent_answer(&mut log, "A1", 2000);
+        user(&mut log, "Q2", 4000);
+        agent_answer(&mut log, "A2", 5000);
+        late(&mut log, "x", 1500, "Q1x");
+        assert_eq!(texts(&log), ["Q1x", "Q2"]);
     }
 }

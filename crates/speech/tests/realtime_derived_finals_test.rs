@@ -529,11 +529,10 @@ async fn tool_call_during_playback_splits_the_next_question() {
     h.tool_call();
     h.settle().await;
     assert_eq!(h.story(), ["U:Q1", "u:Q1", "U:Q2", "u:Q2", "tool"]);
-    h.playback_ends().await;
+    sleep(Duration::from_secs(6)).await;
+    assert_eq!(h.story(), ["A:Answer", "a:Answer"]);
     h.agent.stop().await.unwrap();
-    let rest = h.story();
-    assert!(rest.contains(&"A:Answer".to_string()), "{rest:?}");
-    assert!(!rest.iter().any(|e| e.starts_with("U:")), "{rest:?}");
+    assert_eq!(h.story(), ["closed"]);
 }
 
 #[tokio::test(start_paused = true)]

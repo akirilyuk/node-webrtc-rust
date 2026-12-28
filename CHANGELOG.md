@@ -8,6 +8,16 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.34.1] - 2026-12-29
+
+### Added
+
+- **helpers:** `isPeerSignalingJoined(peerId)` on the host and `isPeerSignalingJoined(roomId, peerId)` on `SessionPod` tell whether a peer's signaling is still joined. `isPeerTransportUp` can stay true for some seconds after a page was reloaded; combine the two.
+
+### Fixed
+
+- **helpers:** `SessionPod` now accepts `controlChannelProtocol` and passes it to the session host of every room. The option already existed on `VoiceAgentSessionHost`, but a server built on `SessionPod` had no way to set it, so clients always saw an empty protocol on the control data channel.
+
 ## [0.34.0] - 2026-12-28
 
 ### Added

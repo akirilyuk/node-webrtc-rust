@@ -17,12 +17,14 @@ import {
 import {
   analyseSequence,
   attributeMissing,
+  compareReceived,
   detectIndex,
   FrameMarkerGenerator,
   type DetectedIndex,
   type SequenceAnalysis,
   type AccountingEntryLike,
   type Attribution,
+  type ReceivedFault,
 } from './support/frame-marker.js'
 
 // Same-process loopback: do not set WEBRTC_NAT_1TO1_IPS (breaks ICE in CI).
@@ -229,7 +231,7 @@ function attachListenerTee(mixer: ClientMixer, listenerPid: string, label: strin
   }
 }
 
-/** Stalled runs (MIX_FC_EXTERNAL_STALLS): the received stream is dumped, not asserted. */
+/** Runs whose whole process is stopped from outside (MIX_FC_EXTERNAL_STALLS, see expectContinuous). */
 const EXTERNAL_STALLS = Boolean(process.env.MIX_FC_EXTERNAL_STALLS)
 
 /**
@@ -610,6 +612,8 @@ interface CaseResult {
   burst: BurstAccounting
   /** The mixer's output (the pump's write tee): what the mixer oracle judges. */
   mix: { seq: SequenceAnalysis; burst: BurstAccounting }
+  /** The received sequence compared with the tee, frame by frame (`compareReceived`). */
+  afterMixer: { offset: number | null; faults: ReceivedFault[] }
   /** Cumulative counters of the source at the end of the burst. */
   totals: MixStats | null
 }
@@ -665,18 +669,24 @@ function accountBurst(
  *   lends one stand-in (Opus smear) to one index no pair explains within 2 seqs of it, in any
  *   gap. Measured on 396 clean and stalled bursts,
  *   standInsUsed exceeds `concealed + 2` by up to 47 (backlog drains through merges), so a cap
- *   on concealments alone does not fit. Residual: a gap can hold own allowance its frames did
- *   not need (an edge concealment, a stacked merge its pairs already explain), so a loss placed
- *   right next to a stand-in run can still be absorbed: on the recorded batches 357/378 and
- *   364/376 (clean) and 940/948 and 943/966 (stalled) of such loss5 injections and 344/348,
- *   348/348, 384/386 and 364/364 of loss10 are caught; every loss5, loss10 and replay elsewhere
- *   is caught (follow-up: lend smear and count edge concealments only after own allowance).
+ *   on concealments alone does not fit. On the received sequence a loss next to an unknown frame
+ *   can still use a smear stand-in no frame needed (c5f/batch5, clean: 364/374 loss5 and 349/358
+ *   loss10 caught there); the comparison with the tee below catches those.
  * - Two sequences (chunk 5f). The mixer oracle (everything below) judges the listener pump's
  *   write tee, the mixer's output before the Opus encoder, in every run, clean and stalled;
  *   its precondition is that the tee saw every frame the pump wrote. The received sequence
- *   (after encoder, transport and receiver) gets the same checks in clean runs only: under
- *   MIX_FC_EXTERNAL_STALLS the stall freezes the encoder, the transport and the receiver too, so
- *   the received sequence is dumped (`SEQ`), not asserted.
+ *   (after encoder, transport and receiver) gets the same checks, plus `afterMixer.faults == []`:
+ *   frame by frame it is the tee at one constant offset, except for Opus smear next to a tee
+ *   discontinuity (`compareReceived`). That catches every injected loss5, loss10 and replay
+ *   (frames removed or repeated; for packets concealed in place see `compareReceived`), also
+ *   next to an unknown frame.
+ * - Under MIX_FC_EXTERNAL_STALLS `lost` and `onsetExcess` are not asserted on the received
+ *   sequence. Both want a logged cause for every unknown frame, and a stop can leave a silent
+ *   output frame between two markers: it loses nothing, so the log has no entry, but Opus smears
+ *   the frames next to it (`lost`: 7 of 88 unchanged bursts of c5f/batch5; `onsetExcess`: 3 of 87
+ *   bursts recorded for this check). The tee comparison sees the silent frame and compares
+ *   every slot there, the burst start included, but accepts `ambiguous` right next to the
+ *   silent frame.
  * - Burst start (chunk 5f): at the tee nothing may precede marker 0 but the silence before the
  *   burst's first write: no unknown frame and no missing onset marker without a logged cause.
  *   The received sequence holds exactly one frame inserted after the mixer at the talkspurt
@@ -698,8 +708,8 @@ function accountBurst(
  *   given the burst's merge count (counters at the end minus `base`), so a long run of merged
  *   frames that steps the marker more than half its period ahead is read as forward.
  */
-function expectContinuous({ seq, burst, mix, totals }: CaseResult): void {
-  const detail = JSON.stringify({ mix, seq, burst, totals })
+function expectContinuous({ seq, burst, mix, afterMixer, totals }: CaseResult): void {
+  const detail = JSON.stringify({ afterMixer, mix, seq, burst, totals })
   expect(burst.pushed, `transport loss before the mixer: ${detail}`).toBeGreaterThanOrEqual(
     burst.sent,
   )
@@ -707,19 +717,22 @@ function expectContinuous({ seq, burst, mix, totals }: CaseResult): void {
   const t = totals!
   const sides: Array<[string, { seq: SequenceAnalysis; burst: BurstAccounting }]> = [
     ['mixer output', mix],
+    ['received', { seq, burst }],
   ]
-  if (!EXTERNAL_STALLS) sides.push(['received', { seq, burst }])
   for (const [side, r] of sides) {
     const a = r.burst.attribution
-    expect(a.lost, `${side}: frames lost without a counted reason: ${detail}`).toEqual([])
+    if (side === 'mixer output' || !EXTERNAL_STALLS) {
+      expect(a.lost, `${side}: frames lost without a counted reason: ${detail}`).toEqual([])
+      expect(a.onsetExcess, `${side}: unexplained frames at the burst start: ${detail}`).toBe(0)
+    }
     expect(a.heardInSkipped, `${side}: heard markers logged as skipped: ${detail}`).toEqual([])
-    expect(a.onsetExcess, `${side}: unexplained frames at the burst start: ${detail}`).toBe(0)
     expect(r.seq.reordered, `${side}: ${detail}`).toBe(0)
     expect(r.seq.span, `${side}: ${detail}`).toBeLessThanOrEqual(burst.sent - 1)
     expect(r.seq.duplicates, `${side}: ${detail}`).toBeLessThanOrEqual(
       t.concealed + t.listenerRepeated,
     )
   }
+  expect(afterMixer.faults, `received differs from the mixer output: ${detail}`).toEqual([])
   expect(t.decodeErrors, detail).toBe(0)
   // `overflowCompressed` is not asserted to be 0: when the whole test process is starved for
   // about a second (a shared CI host), the source queue fills to its 50-frame capacity and the
@@ -915,6 +928,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
         seq: analyseSequence(tee.detected, counted),
         burst: accountBurst(tee.detected, base!, totals, accountingLog(), 0, false),
       }
+      const afterMixer = compareReceived(tee.detected, recorder.detected, base!.pushed, burst.log)
       // Machine-readable lines for aggregating repeated runs (and the evidence injector).
       if (process.env.MIX_FC_DUMP) {
         console.log(`SEQ ${caseKey} ${JSON.stringify(recorder.detected)}`)
@@ -925,9 +939,9 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
         )
       }
       console.log(
-        `MIXSTATS ${JSON.stringify({ pattern, ...result, attribution: burst.attribution, mixAttribution: mix.burst.attribution, totals, heldBacklogDepth })}`,
+        `MIXSTATS ${JSON.stringify({ pattern, ...result, attribution: burst.attribution, mixAttribution: mix.burst.attribution, afterMixer, totals, heldBacklogDepth })}`,
       )
-      return { seq: result, burst, mix, totals, heldBacklogDepth }
+      return { seq: result, burst, mix, afterMixer, totals, heldBacklogDepth }
     } finally {
       closeClient(speaker)
       closeClient(listener)
@@ -1080,8 +1094,9 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
             seq: analyseSequence(teeSlice, counted),
             burst: accountBurst(teeSlice, base!, totals, accountingLog(), 0, false),
           }
+          const afterMixer = compareReceived(teeSlice, detected, base!.pushed, accounting.log)
           console.log(
-            `MIXSTATS ${JSON.stringify({ pattern: `${caseKey}-burst${burst}`, ...seq, firstFrameMs, attribution: accounting.attribution, totals, resume: burst > 0 ? resume : undefined })}`,
+            `MIXSTATS ${JSON.stringify({ pattern: `${caseKey}-burst${burst}`, ...seq, firstFrameMs, attribution: accounting.attribution, afterMixer, totals, resume: burst > 0 ? resume : undefined })}`,
           )
           if (process.env.MIX_FC_DUMP) {
             console.log(`SEQ ${caseKey}-burst${burst} ${JSON.stringify(detected)}`)
@@ -1090,7 +1105,7 @@ describe.skipIf(!nativeAvailable())('SessionPod mix frame continuity (JS to JS)'
               `ACCT ${caseKey}-burst${burst} ${JSON.stringify({ base: base!.pushed, merged: mergedFrames(totals) - mergedFrames(base), catchup: (totals?.listenerCatchupCompressed ?? 0) - base!.listenerCatchupCompressed, skipped: (totals?.listenerSkipped ?? 0) - base!.listenerSkipped, sent: accounting.sent, pushed: accounting.pushed, concealed: totals?.concealed, listenerRepeated: totals?.listenerRepeated, concealedBurst: (totals?.concealed ?? 0) - base!.concealed, standInsUsed: accounting.attribution.standInsUsed, standInGaps: accounting.attribution.standInGaps, log: accounting.log })}`,
             )
           }
-          results.push({ seq, burst: accounting, mix, totals, firstFrameMs })
+          results.push({ seq, burst: accounting, mix, afterMixer, totals, firstFrameMs })
         }
       } finally {
         await recorder.stop()

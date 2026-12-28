@@ -169,4 +169,12 @@ describe('SessionPod realtime options', () => {
     expect(pod.isPeerTransportUp('sess-1', 'client-b')).toBe(false)
     expect(pod.isPeerTransportUp('nope', 'client-a')).toBe(false)
   })
+
+  it('isPeerSignalingJoined asks the host of the session and is false for an unknown one', () => {
+    const pod = new SessionPod({} as never, { ...base, realtimeConfig }) as PodAccess
+    pod.slots.set('sess-1', { host: { isPeerSignalingJoined: (id: string) => id === 'client-a' } })
+    expect(pod.isPeerSignalingJoined('sess-1', 'client-a')).toBe(true)
+    expect(pod.isPeerSignalingJoined('sess-1', 'client-b')).toBe(false)
+    expect(pod.isPeerSignalingJoined('nope', 'client-a')).toBe(false)
+  })
 })

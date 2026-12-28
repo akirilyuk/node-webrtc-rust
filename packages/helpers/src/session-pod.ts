@@ -950,6 +950,15 @@ export class SessionPod {
     return this.slots.get(roomId)?.host.isPeerTransportUp(peerId) ?? false
   }
 
+  /**
+   * Whether `peerId` of session `roomId` is registered and its signaling is still joined. `false`
+   * for an unknown session or peer. Combine with {@link isPeerTransportUp}: the transport can stay
+   * up for some seconds after the page was reloaded.
+   */
+  isPeerSignalingJoined(roomId: string, peerId: string): boolean {
+    return this.slots.get(roomId)?.host.isPeerSignalingJoined(peerId) ?? false
+  }
+
   /** Per-listener mute via the shared pod mix graph. */
   async setListenerMute(listenerId: string, targetId: string, muted: boolean): Promise<void> {
     const mixHost = this.findMixCapableHost()

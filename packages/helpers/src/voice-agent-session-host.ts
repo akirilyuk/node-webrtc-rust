@@ -138,11 +138,15 @@ export const DEFAULT_REALTIME_PARK_MS = 5_000
 
 /**
  * How long after the end of its kept speech-to-speech session's window a server re-offer may still
- * be answered; see {@link VoiceAgentSessionHostOptions.realtimeParkMs}. `@voicethere/client` gives up
- * 15 s after it noticed the loss, but lets an attempt that is in flight then run 4 s longer
- * (its `RECONNECT_INFLIGHT_GRACE_MS`), so nobody who still tries is cut off.
+ * be answered; see {@link VoiceAgentSessionHostOptions.realtimeParkMs}. Two parts of 4 s each:
+ * - `@voicethere/client` gives up 15 s after it noticed the loss, but lets an attempt that is in
+ *   flight then run 4 s longer (its `RECONNECT_INFLIGHT_GRACE_MS`).
+ * - The client can notice the loss a few seconds later than the host (ICE detection differs).
+ *
+ * A client that notices the loss much later (for example a device that slept) is ended by this
+ * limit, although its answer would otherwise be accepted until `answerTimeoutMs`.
  */
-export const REOFFER_LATE_ANSWER_MS = 4_000
+export const REOFFER_LATE_ANSWER_MS = 8_000
 
 /** Fields passed to {@link VoiceAgentSessionHostOptions.onConnectStall}. */
 export interface ConnectStallFields {
@@ -707,7 +711,7 @@ export interface VoiceAgentSessionHostOptions {
    * client that sends its `peerKey` again); any other join gets a new session. The time
    * starts when the old peer is torn down. After a server re-offer the session is kept until at
    * least {@link transportDisconnectGraceMs} + `realtimeParkMs` after the loss, and ends
-   * 4 s after that when nobody answered. A hangup,
+   * 8 s after that when nobody answered. A hangup,
    * {@link VoiceAgentSessionHost.disconnectPeer} and host close stop the session at once. Default {@link DEFAULT_REALTIME_PARK_MS}; `0`
    * disables. {@link SessionPod} sets it to its `rejoinGraceMs`.
    */

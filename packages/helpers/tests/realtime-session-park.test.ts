@@ -54,6 +54,8 @@ vi.mock('@node-webrtc-rust/sdk/voice', async (importOriginal) => ({
 
 import type { PeerJoinedInfo } from '@node-webrtc-rust/signaling'
 import {
+  DEFAULT_ANSWER_TIMEOUT_MS,
+  DEFAULT_TRANSPORT_REOFFER_AFTER_MS,
   REOFFER_LATE_ANSWER_MS,
   VoiceAgentSessionHost,
   type VoiceAgentSessionHostOptions,
@@ -257,7 +259,7 @@ describe('VoiceAgentSessionHost: speech-to-speech across a reconnect', () => {
       signaling.emit('answer', { peerId: PEER, sdp: { type: 'answer', sdp: '' } })
     const limitLines = (logs: string[]) => logs.filter((l) => l.includes('re-offer not answered'))
 
-    it('stops the agent 4 s after the window, long before the answer timeout', async () => {
+    it('stops the agent once, at the end of the late-answer time', async () => {
       const { host, agent, session, close, ended, lostReasons, logs } = await reoffer({
         answerTimeoutMs: 60_000,
       })
@@ -279,7 +281,24 @@ describe('VoiceAgentSessionHost: speech-to-speech across a reconnect', () => {
       expect(agent.stop).toHaveBeenCalledTimes(1)
     })
 
-    it('answered after the window but inside the 4 s: resumed, same agent', async () => {
+    it('default options: ends 23 s after the loss, before the answer timeout', async () => {
+      const { host, agent, logs } = await reoffer({
+        realtimeParkMs: undefined,
+        transportDisconnectGraceMs: undefined,
+        answerTimeoutMs: undefined,
+      })
+      await vi.advanceTimersByTimeAsync(23_000 - 1)
+      await settle(host)
+      expect(agent.stop).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(1)
+      await settle(host)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      expect(limitLines(logs)).toHaveLength(1)
+      // The offer goes out this long after the loss; the clock here starts with the offer.
+      expect(23_000).toBeLessThan(DEFAULT_TRANSPORT_REOFFER_AFTER_MS + DEFAULT_ANSWER_TIMEOUT_MS)
+    })
+
+    it('answered after the window but inside the late-answer time: resumed, same agent', async () => {
       const { host, agent, session, ended } = await reoffer()
       await vi.advanceTimersByTimeAsync(LIMIT_MS - 1)
       answer()

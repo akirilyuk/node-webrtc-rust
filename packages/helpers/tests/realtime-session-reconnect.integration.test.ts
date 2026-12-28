@@ -320,7 +320,7 @@ describe('SessionPod: speech-to-speech across a reconnect (native, mock provider
     expect(agents).toHaveLength(1)
   }, 60_000)
 
-  it('nobody answers the re-offer: the agent stops 4 s after the window, then the slot closes', async () => {
+  it('nobody answers the re-offer: the agent stops after the late-answer time, then the slot closes', async () => {
     const graceMs = 300
     const parkMs = 200
     const destroyed: number[] = []

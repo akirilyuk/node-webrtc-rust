@@ -349,6 +349,68 @@ describe('VoiceAgentSessionHost: speech-to-speech across a reconnect', () => {
     expect(agent.stop).toHaveBeenCalledTimes(1)
   })
 
+  it('a failed resume reports once to onRealtimeStartFailed, with the API key redacted', async () => {
+    const error = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    const onRealtimeStartFailed = vi.fn()
+    const apiKey = 'vendor-key-0123456789'
+    const host = makeHost({
+      realtimeConfig: { provider: 'mock', apiKey },
+      realtimeHandler: { onRealtimeStartFailed },
+    })
+    const agent = await joinAndStart(host)
+    // Two moves: the key has to follow the agent through the park each time.
+    await loseConnection(host)
+    await join(host)
+    await loseConnection(host)
+    await join(host)
+    agent.resume.mockRejectedValueOnce(new Error(`vendor refused ${apiKey} here`))
+    await media(host)
+    expect(onRealtimeStartFailed).toHaveBeenCalledTimes(1)
+    const [ctx, failure] = onRealtimeStartFailed.mock.calls[0]!
+    expect(ctx).toMatchObject({ peerId: PEER, roomId: 'sess-1' })
+    expect(failure).toEqual({ message: 'vendor refused <redacted> here' })
+    expect(error.mock.calls.flat().map(String).join(' ')).not.toContain(apiKey)
+    expect(agent.stop).toHaveBeenCalledTimes(1)
+  })
+
+  it('a handler that disconnects the peer on a failed resume does not stop the agent twice', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined)
+    let closed: Promise<unknown> | undefined
+    const host: Access = makeHost({
+      realtimeHandler: {
+        onRealtimeStartFailed: (ctx) => {
+          closed = host.disconnectPeer(ctx.peerId)
+        },
+      },
+    })
+    const agent = await joinAndStart(host)
+    await join(host)
+    agent.resume.mockRejectedValueOnce(new Error('no inbound'))
+    await media(host)
+    await closed
+    expect(host.sessions.has(PEER)).toBe(false)
+    expect(agent.stop).toHaveBeenCalledTimes(1)
+  })
+
+  it('a resume that fails after its session was replaced is not reported', async () => {
+    const onRealtimeStartFailed = vi.fn()
+    const host = makeHost({ realtimeHandler: { onRealtimeStartFailed } })
+    const agent = await joinAndStart(host)
+    await join(host)
+    let fail!: (error: Error) => void
+    agent.resume.mockImplementationOnce(
+      () => new Promise<void>((_resolve, reject) => (fail = reject)),
+    )
+    const starting = media(host)
+    await vi.waitFor(() => expect(agent.resume).toHaveBeenCalled())
+    const replacement = await join(host)
+    fail(new Error('detached again'))
+    await starting
+    expect(onRealtimeStartFailed).not.toHaveBeenCalled()
+    expect(replacement.realtimeAgent).toBe(agent)
+    expect(agent.stop).not.toHaveBeenCalled()
+  })
+
   it.each([
     ['an explicit disconnect stops it', false, 1],
     ['a second connection loss parks it again', true, 0],

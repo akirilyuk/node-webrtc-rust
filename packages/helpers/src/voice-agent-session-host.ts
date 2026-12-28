@@ -2805,7 +2805,8 @@ export class VoiceAgentSessionHost {
 
   /**
    * Whether the peer is registered, `connected` and not in the transport-disconnect grace. `false`
-   * for an unknown peer.
+   * for an unknown peer. It can stay `true` for some seconds after the page was reloaded (the
+   * transport is only noticed as lost later); combine it with {@link isPeerSignalingJoined}.
    */
   isPeerTransportUp(peerId: string): boolean {
     const session = this.sessions.get(peerId)
@@ -2815,6 +2816,15 @@ export class VoiceAgentSessionHost {
       session.pc.connectionState === 'connected' &&
       session.transportDownSince === undefined
     )
+  }
+
+  /**
+   * Whether the peer is registered and its signaling is still joined (no `peer-left` since its last
+   * join or signaling resume). `false` for an unknown peer.
+   */
+  isPeerSignalingJoined(peerId: string): boolean {
+    const session = this.sessions.get(peerId)
+    return session !== undefined && session.signalingLeft !== true
   }
 
   /** Manual `flushTts()` emits no barge_in, so the host discards the mix queue itself. */

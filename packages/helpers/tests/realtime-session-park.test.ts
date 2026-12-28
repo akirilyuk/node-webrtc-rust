@@ -472,4 +472,47 @@ describe('VoiceAgentSessionHost: speech-to-speech across a reconnect', () => {
     expect(host.isPeerTransportUp(PEER)).toBe(false)
     session.pc = pc
   })
+
+  describe('isPeerSignalingJoined', () => {
+    it('joined and connected: signaling joined and transport up', async () => {
+      const host = makeHost()
+      const session = await join(host)
+      session.pc = { connectionState: 'connected', iceConnectionState: 'connected' }
+      expect(host.isPeerTransportUp(PEER)).toBe(true)
+      expect(host.isPeerSignalingJoined(PEER)).toBe(true)
+    })
+
+    it('peer-left with the transport up: transport still up, signaling no longer joined', async () => {
+      const host = makeHost()
+      const session = await join(host)
+      session.pc = { connectionState: 'connected', iceConnectionState: 'connected' }
+      signaling.emit('peer-left', PEER)
+      await settle(host)
+      expect(host.sessions.has(PEER)).toBe(true)
+      expect(host.isPeerTransportUp(PEER)).toBe(true)
+      expect(host.isPeerSignalingJoined(PEER)).toBe(false)
+    })
+
+    it('a phone resuming after a leave is joined again', async () => {
+      const host = makeHost()
+      const session = await join(host, PEER, { peerKeyVerified: true, participantKind: 'phone' })
+      session.pc = { connectionState: 'connected', iceConnectionState: 'connected' }
+      signaling.emit('peer-left', PEER)
+      await settle(host)
+      expect(host.isPeerSignalingJoined(PEER)).toBe(false)
+      signaling.emit('peer-joined', PEER, {
+        peerKeyVerified: true,
+        participantKind: 'phone',
+        resume: true,
+      })
+      await settle(host)
+      expect(host.sessions.get(PEER)).toBe(session)
+      expect(host.isPeerSignalingJoined(PEER)).toBe(true)
+    })
+
+    it('an unknown peer is not joined', () => {
+      const host = makeHost()
+      expect(host.isPeerSignalingJoined('nobody')).toBe(false)
+    })
+  })
 })

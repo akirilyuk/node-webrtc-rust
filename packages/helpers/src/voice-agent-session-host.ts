@@ -429,6 +429,8 @@ interface ParkedRealtimeAgent {
   agent: RealtimeVoiceAgent
   /** Unset until the old peer's teardown has finished; the park time starts there. */
   deadline?: number
+  /** Loss of the transport + disconnect grace + park time: a server re-offer never ends it earlier. */
+  windowEnd?: number
   timer?: ReturnType<typeof setTimeout>
   onClosed: () => void
 }
@@ -688,8 +690,9 @@ export interface VoiceAgentSessionHostOptions {
    * was lost and closed, so the same peer continues the conversation when it reconnects. A new
    * join continues it only with `peerKeyVerified` (a `SignalingServer` with `protectPeerIds` and a
    * client that sends its `peerKey` again); any other join gets a new session. The time
-   * starts when the old peer is torn down. A hangup, {@link VoiceAgentSessionHost.disconnectPeer}
-   * and host close stop the session at once. Default {@link DEFAULT_REALTIME_PARK_MS}; `0`
+   * starts when the old peer is torn down. After a server re-offer the session is kept until at
+   * least {@link transportDisconnectGraceMs} + `realtimeParkMs` after the loss. A hangup,
+   * {@link VoiceAgentSessionHost.disconnectPeer} and host close stop the session at once. Default {@link DEFAULT_REALTIME_PARK_MS}; `0`
    * disables. {@link SessionPod} sets it to its `rejoinGraceMs`.
    */
   realtimeParkMs?: number
@@ -987,7 +990,8 @@ export class VoiceAgentSessionHost {
 
     this.signaling.on('peer-left', (peerId) => {
       const closeNow = (): void => {
-        void this.enqueuePeerOp(peerId, () => this.closeClientInner(peerId)).catch(
+        // `park`: only signaling is gone, unless the client hung up (then the agent is stopped).
+        void this.enqueuePeerOp(peerId, () => this.closeClientInner(peerId, { park: true })).catch(
           (error: unknown) => {
             console.error(`Failed to close client ${peerId} after peer-left:`, error)
           },
@@ -2368,6 +2372,10 @@ export class VoiceAgentSessionHost {
     const parked: ParkedRealtimeAgent = {
       agent,
       deadline: adoptedDeadline,
+      windowEnd:
+        session.transportDownSince === undefined
+          ? undefined
+          : session.transportDownSince + this.transportDisconnectGraceMs + this.realtimeParkMs,
       onClosed: () => {
         if (this.parkedRealtime.get(peerId) !== parked) return
         this.log(`[voice ${peerId}] parked speech-to-speech session ended`)
@@ -2385,7 +2393,7 @@ export class VoiceAgentSessionHost {
   private armRealtimeParkTimer(peerId: string): void {
     const parked = this.parkedRealtime.get(peerId)
     if (!parked || parked.timer) return
-    parked.deadline ??= Date.now() + this.realtimeParkMs
+    parked.deadline ??= Math.max(Date.now() + this.realtimeParkMs, parked.windowEnd ?? 0)
     const remainingMs = Math.max(0, parked.deadline - Date.now())
     this.log(`[voice ${peerId}] speech-to-speech session kept for a reconnect for ${remainingMs}ms`)
     parked.timer = setTimeout(() => {

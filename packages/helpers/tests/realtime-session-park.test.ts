@@ -200,6 +200,49 @@ describe('VoiceAgentSessionHost: speech-to-speech across a reconnect', () => {
     expect(created).toHaveLength(1)
   })
 
+  it('an unanswered re-offer does not shorten the drop window', async () => {
+    const host = makeHost({ realtimeParkMs: 100, transportDisconnectGraceMs: 1_000 })
+    const agent = await joinAndStart(host)
+    const lost = host.sessions.get(PEER)!
+    lost.transportDownSince = Date.now()
+    host.maybeReofferAfterTransportLoss(PEER, lost)
+    await settle(host)
+    // Longer than the park time, inside grace + park time.
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    const session = await join(host)
+    expect(agent.stop).not.toHaveBeenCalled()
+    expect(session.realtimeAgent).toBe(agent)
+  })
+
+  it('signaling lost during the re-offer parks the agent again', async () => {
+    const host = makeHost()
+    const agent = await joinAndStart(host)
+    const lost = host.sessions.get(PEER)!
+    const pc = lost.pc as unknown as { closeAsync: () => Promise<unknown> }
+    const closeAsync = pc.closeAsync.bind(pc)
+    vi.spyOn(pc, 'closeAsync').mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      return closeAsync()
+    })
+    host.maybeReofferAfterTransportLoss(PEER, lost)
+    await vi.waitFor(() => expect(host.parkedRealtime.size).toBe(1), { interval: 5 })
+    signaling.emit('peer-left', PEER)
+    await settle(host)
+    expect(host.sessions.has(PEER)).toBe(false)
+    expect(agent.stop).not.toHaveBeenCalled()
+    expect(host.parkedRealtime.size).toBe(1)
+  })
+
+  it('signaling lost after a client hangup stops the agent', async () => {
+    const host = makeHost()
+    const agent = await joinAndStart(host)
+    host.sessions.get(PEER)!.clientHangup = true
+    signaling.emit('peer-left', PEER)
+    await settle(host)
+    expect(agent.stop).toHaveBeenCalledTimes(1)
+    expect(host.parkedRealtime.size).toBe(0)
+  })
+
   it('rejoin inside the park time continues; a parked agent is no active client', async () => {
     const host = makeHost()
     const agent = await joinAndStart(host)

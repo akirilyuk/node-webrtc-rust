@@ -136,6 +136,14 @@ export interface TtsSourceLostFields {
  */
 export const DEFAULT_REALTIME_PARK_MS = 5_000
 
+/**
+ * How long after the end of its kept speech-to-speech session's window a server re-offer may still
+ * be answered; see {@link VoiceAgentSessionHostOptions.realtimeParkMs}. `@voicethere/client` gives up
+ * 15 s after it noticed the loss, but lets an attempt that is in flight then run 4 s longer
+ * (its `RECONNECT_INFLIGHT_GRACE_MS`), so nobody who still tries is cut off.
+ */
+export const REOFFER_LATE_ANSWER_MS = 4_000
+
 /** Fields passed to {@link VoiceAgentSessionHostOptions.onConnectStall}. */
 export interface ConnectStallFields {
   peerId: string
@@ -548,6 +556,10 @@ interface ClientSession {
   reoffer?: boolean
   /** Armed when the offer is sent; cleared when the answer is applied. See `answerTimeoutMs`. */
   answerTimer?: ReturnType<typeof setTimeout>
+  /** Set as soon as the peer's answer arrives, before it is applied. */
+  answerReceived?: boolean
+  /** Re-offer with an adopted agent only: ends it when no answer arrives. See {@link REOFFER_LATE_ANSWER_MS}. */
+  reofferAnswerTimer?: ReturnType<typeof setTimeout>
   /** Armed when the answer is applied; cleared on connectionState `connected`. See `connectTimeoutMs`. */
   connectTimer?: ReturnType<typeof setTimeout>
   /** Set when the answer or connect bound expired and the host closed the peer. */
@@ -694,7 +706,8 @@ export interface VoiceAgentSessionHostOptions {
    * join continues it only with `peerKeyVerified` (a `SignalingServer` with `protectPeerIds` and a
    * client that sends its `peerKey` again); any other join gets a new session. The time
    * starts when the old peer is torn down. After a server re-offer the session is kept until at
-   * least {@link transportDisconnectGraceMs} + `realtimeParkMs` after the loss. A hangup,
+   * least {@link transportDisconnectGraceMs} + `realtimeParkMs` after the loss, and ends
+   * 4 s after that when nobody answered. A hangup,
    * {@link VoiceAgentSessionHost.disconnectPeer} and host close stop the session at once. Default {@link DEFAULT_REALTIME_PARK_MS}; `0`
    * disables. {@link SessionPod} sets it to its `rejoinGraceMs`.
    */
@@ -876,7 +889,7 @@ export class VoiceAgentSessionHost {
   private readonly parkedRealtime = new Map<string, ParkedRealtimeAgent>()
   /**
    * Set by {@link SessionPod}: a kept agent ended without a reconnect. `expired` is true when its
-   * time was over, false when the provider closed before that.
+   * time was over (also in a re-offer that nobody answered), false when the provider closed before that.
    * @internal
    */
   onRealtimeParkEnded?: (expired: boolean) => void
@@ -1901,6 +1914,7 @@ export class VoiceAgentSessionHost {
     this.signaling.sendOffer(peerId, localInit)
     session.offerSent = true
     this.armAnswerTimer(peerId, session)
+    this.armReofferAnswerTimer(peerId, session)
     const sdpLen = typeof localInit.sdp === 'string' ? localInit.sdp.length : 0
     this.log(
       `[${tag} ${peerId}] offer sent sdp_len=${sdpLen} (${dataOnly ? '' : 'audio + '}${VOICE_CONTROL_CHANNEL_LABEL} DC${syncChannel ? ` + ${syncChannel.label}` : ''})`,
@@ -2861,6 +2875,9 @@ export class VoiceAgentSessionHost {
       console.warn(`[voice ${peerId}] answer received but no session yet`)
       return
     }
+    // The caller is back: applying the answer may take longer than the rest of the limit.
+    session.answerReceived = true
+    this.clearReofferAnswerTimer(session)
     if (!session.offerSent) {
       session.pendingAnswer = sdp
       return
@@ -3018,7 +3035,15 @@ export class VoiceAgentSessionHost {
     return session.transportExpired ? 'transport' : 'other'
   }
 
+  private clearReofferAnswerTimer(session: ClientSession): void {
+    if (session.reofferAnswerTimer) {
+      clearTimeout(session.reofferAnswerTimer)
+      session.reofferAnswerTimer = undefined
+    }
+  }
+
   private clearConnectPhaseTimers(session: ClientSession): void {
+    this.clearReofferAnswerTimer(session)
     if (session.answerTimer) {
       clearTimeout(session.answerTimer)
       session.answerTimer = undefined
@@ -3042,6 +3067,44 @@ export class VoiceAgentSessionHost {
       if (session.remoteDescriptionSet) return
       this.expireConnectPhase(peerId, session, 'answer-timeout', timeoutMs)
     }, timeoutMs)
+  }
+
+  /**
+   * A server re-offer took over a kept speech-to-speech agent: without an answer the agent ends
+   * {@link REOFFER_LATE_ANSWER_MS} after its window. A join of the caller has no such limit: some
+   * clients answer only after full ICE gathering, and `answerTimeoutMs` bounds them.
+   */
+  private armReofferAnswerTimer(peerId: string, session: ClientSession): void {
+    const deadline = session.adoptedParkDeadline
+    if (!session.reoffer || deadline === undefined || session.answerReceived) return
+    session.reofferAnswerTimer = setTimeout(
+      () => {
+        session.reofferAnswerTimer = undefined
+        this.closeUnansweredReoffer(peerId, session)
+      },
+      Math.max(0, deadline + REOFFER_LATE_ANSWER_MS - Date.now()),
+    )
+  }
+
+  /** Nobody answered the re-offer in time: closes the peer and stops its agent (never parks it). */
+  private closeUnansweredReoffer(peerId: string, session: ClientSession): void {
+    void this.enqueuePeerOp(peerId, async () => {
+      // An answer that arrived while this close was queued wins.
+      if (this.hostClosing || this.sessions.get(peerId) !== session || session.answerReceived) {
+        return
+      }
+      this.log(
+        `[voice ${peerId}] re-offer not answered ${REOFFER_LATE_ANSWER_MS}ms after the reconnect window — stopping the kept speech-to-speech session (signaling=${session.signalingLeft ? 'left' : 'joined'})`,
+      )
+      session.connectPhaseExpired = 'answer-timeout'
+      await this.closeClientInner(peerId)
+      // Next macrotask: a join queued behind this close counts as an active client by then.
+      setTimeout(() => {
+        if (!this.hostClosing) this.onRealtimeParkEnded?.(true)
+      }, 0)
+    }).catch((error: unknown) => {
+      console.error(`[voice ${peerId}] closing the unanswered re-offer failed:`, error)
+    })
   }
 
   /** Answer applied: the answer bound is met and the connect bound starts; see `connectTimeoutMs`. */

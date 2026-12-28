@@ -267,6 +267,11 @@ export class SessionPod {
    * entry in `teardownTimers` ends with the agent's deadline.
    */
   private readonly parkWaits = new Set<string>()
+  /**
+   * Empty slots whose reconnect window ended before the idle grace of the last peer was armed:
+   * that grace is skipped. Cleared when a client joins.
+   */
+  private readonly windowsOver = new Set<string>()
   /** Single-flight teardown per session (idle / forced / drain share one destroy). */
   private readonly teardownFlights = new Map<string, Promise<void>>()
   /**
@@ -325,6 +330,7 @@ export class SessionPod {
       this.teardownTimers.delete(sessionId)
     }
     this.parkWaits.delete(sessionId)
+    this.windowsOver.delete(sessionId)
     const slot = this.slots.get(sessionId)
     if (slot?.pendingEndReason === 'never_connected') {
       slot.pendingEndReason = undefined
@@ -597,6 +603,11 @@ export class SessionPod {
     host.onRealtimeParkEnded = (expired) => {
       // Expired: the whole reconnect window is over, also for a longer idle grace that still runs.
       // Closed by the provider: the caller may still rejoin within the grace, with a new agent.
+      if (expired && !this.teardownTimers.has(sessionId) && host.activeClientCount === 0) {
+        // The last peer closed a moment ago and its idle grace is not armed yet.
+        this.windowsOver.add(sessionId)
+        return
+      }
       if (expired || this.parkWaits.has(sessionId)) this.endIdleWait(sessionId)
     }
 
@@ -725,7 +736,8 @@ export class SessionPod {
         }
         return
       }
-      this.scheduleIdleTeardown(sessionId, undefined, graceMs)
+      const windowOver = this.windowsOver.delete(sessionId)
+      this.scheduleIdleTeardown(sessionId, undefined, windowOver ? 0 : graceMs)
     }
     setTimeout(poll, 0)
   }

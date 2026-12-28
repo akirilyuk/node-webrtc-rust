@@ -51,7 +51,10 @@ import {
   type SessionPodChangeEvent,
   type SessionPodOptions,
 } from '../src/session-pod.js'
-import type { VoiceAgentSessionHost } from '../src/voice-agent-session-host.js'
+import {
+  REOFFER_LATE_ANSWER_MS,
+  type VoiceAgentSessionHost,
+} from '../src/voice-agent-session-host.js'
 
 const SESSION = 'sess-1'
 const PEER = 'client-a'
@@ -71,6 +74,7 @@ type HostAccess = VoiceAgentSessionHost & {
   parkedRealtime: Map<string, unknown>
   startAgentSession: (peerId: string, inbound: Promise<unknown>) => Promise<void>
   maybeReofferAfterTransportLoss: (peerId: string, session: Session) => void
+  voidCloseClient: (peerId: string, session: Session) => void
 }
 type PodAccess = SessionPod & { slots: Map<string, { host: HostAccess }> }
 
@@ -108,11 +112,11 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
     await pod.ensureSession(SESSION)
     const { host } = pod.slots.get(SESSION)!
 
-    const join = async (): Promise<SignalingClient> => {
+    const join = async (peerId = PEER): Promise<SignalingClient> => {
       const client = new SignalingClient({
         url,
         room: SESSION,
-        peerId: PEER,
+        peerId,
         peerKey: 'key-of-client-a-0123456789',
       })
       cleanups.push(() => client.disconnect())
@@ -123,6 +127,8 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
     }
     return { pod, host, destroyed, join }
   }
+
+  type Context = Awaited<ReturnType<typeof setup>>
 
   /** Started agent, transport lost, and signaling lost while the re-offer closes the old peer. */
   async function dropDuringReoffer(overrides: Partial<SessionPodOptions> = {}) {
@@ -194,6 +200,119 @@ describe('SessionPod: slot of a dropped speech-to-speech caller', () => {
     expect(closedAfter).toBeGreaterThanOrEqual(WINDOW_MS)
     expect(closedAfter).toBeLessThan(WINDOW_MS + REJOIN_MS)
     expect(agent.stop).toHaveBeenCalledTimes(1)
+  })
+
+  describe('the re-offer is never answered', () => {
+    /** The pod looks 15 s for an empty slot after the lost peer; only a later end needs the host's report. */
+    const LONG_TRANSPORT_MS = 20_000
+    const LIMIT_MS = LONG_TRANSPORT_MS + REJOIN_MS + REOFFER_LATE_ANSWER_MS
+    const realTurn = () => new Promise((resolve) => setImmediate(resolve))
+    /** Advances the fake clock in small steps, with real I/O in between. */
+    const pass = async (ms: number) => {
+      const until = Date.now() + ms
+      while (Date.now() < until) {
+        await vi.advanceTimersByTimeAsync(Math.min(20, until - Date.now()))
+        await realTurn()
+      }
+    }
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    /** The caller stays on signaling and gets a replacement offer that it does not answer. */
+    async function unansweredReoffer(prepare?: (ctx: Context) => Promise<unknown>) {
+      const ctx = await setup({
+        neverConnectedRejoinGraceMs: 60_000,
+        transportDisconnectGraceMs: LONG_TRANSPORT_MS,
+      })
+      const { host, join } = ctx
+      const client = await join()
+      await host.startAgentSession(PEER, Promise.resolve({ kind: 'audio' }))
+      const agent = created[0]!
+      await prepare?.(ctx)
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+      const lost = host.sessions.get(PEER)!
+      lost.peerTransportReadyNotified = true
+      lost.transportDownSince = Date.now()
+      const offered = new Promise((resolve) => client.once('offer', resolve))
+      host.maybeReofferAfterTransportLoss(PEER, lost)
+      await offered
+      expect(host.sessions.get(PEER)!.realtimeAgent).toBe(agent)
+      return { ...ctx, client, agent }
+    }
+
+    /** The ended window must not take the idle grace from a peer that leaves later. */
+    const expectOwnGrace = async (host: HostAccess, peerId: string, destroyed: unknown[]) => {
+      host.voidCloseClient(peerId, host.sessions.get(peerId)!)
+      await pass(1_000)
+      expect(host.activeClientCount).toBe(0)
+      expect(destroyed).toHaveLength(0)
+    }
+
+    it('the agent stops at the limit and the slot closes right after, not 60 s later', async () => {
+      const { pod, destroyed, agent } = await unansweredReoffer()
+      await pass(LIMIT_MS - 100)
+      expect(agent.stop).not.toHaveBeenCalled()
+      expect(destroyed).toHaveLength(0)
+      await pass(400)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      expect(destroyed).toHaveLength(1)
+      expect(pod.activeSessionCount).toBe(0)
+      await pass(61_000)
+      expect(destroyed).toHaveLength(1)
+    })
+
+    it('the peer connection takes long to close: the slot closes after it, not 60 s later', async () => {
+      const { host, destroyed, agent } = await unansweredReoffer()
+      const { pc } = host.sessions.get(PEER)!
+      const closeAsync = pc.closeAsync.bind(pc)
+      vi.spyOn(pc, 'closeAsync').mockImplementation(async () => {
+        await sleep(1_000)
+        return closeAsync()
+      })
+      await pass(LIMIT_MS + 900)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      expect(host.activeClientCount).toBe(1)
+      expect(destroyed).toHaveLength(0)
+      await pass(400)
+      expect(destroyed).toHaveLength(1)
+    })
+
+    it('another live peer keeps the slot open', async () => {
+      const { pod, host, destroyed, agent } = await unansweredReoffer(({ join }) =>
+        join('client-b'),
+      )
+      await pass(LIMIT_MS + 1_000)
+      expect(agent.stop).toHaveBeenCalledTimes(1)
+      expect(host.sessions.has(PEER)).toBe(false)
+      expect(host.sessions.has('client-b')).toBe(true)
+      expect(destroyed).toHaveLength(0)
+      expect(pod.activeSessionCount).toBe(1)
+
+      await expectOwnGrace(host, 'client-b', destroyed)
+    })
+
+    it('the caller joins again while its peer closes: the slot stays open', async () => {
+      const { pod, host, destroyed, join } = await unansweredReoffer()
+      const { pc } = host.sessions.get(PEER)!
+      const closeAsync = pc.closeAsync.bind(pc)
+      vi.spyOn(pc, 'closeAsync').mockImplementation(async () => {
+        await sleep(500)
+        return closeAsync()
+      })
+      await pass(LIMIT_MS + 100)
+      expect(host.sessions.has(PEER)).toBe(false)
+      const rejoined = join()
+      await pass(1_500)
+      await rejoined
+      expect(host.sessions.has(PEER)).toBe(true)
+      expect(destroyed).toHaveLength(0)
+      expect(pod.activeSessionCount).toBe(1)
+      expect(created).toHaveLength(2)
+
+      await expectOwnGrace(host, PEER, destroyed)
+    })
   })
 
   it('the provider ends the kept session within the rejoin grace: the grace still runs', async () => {

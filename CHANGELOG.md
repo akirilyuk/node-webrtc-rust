@@ -12,6 +12,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **helpers:** `VoiceAgentSessionHost` takes a new option, `controlChannelProtocol`. It sets the
+  sub-protocol of the control data channel the host creates for each client. The client reads it as
+  `RTCDataChannel.protocol` when the channel arrives, before any message, so a host can announce a
+  capability that way. Without the option the protocol stays empty, as before.
 - **helpers:** `realtimeHandler.onRealtimeStartFailed(ctx, { message })` on `VoiceAgentSessionHost` and `SessionPod`. It is called once when the speech-to-speech agent could not be started, usually because the vendor session could not be created or opened, with the peer's own context, so the host app can tell the caller and end the session. `message` has the API key and key-like values removed and is cut to 500 characters. It is not called when the peer left or was replaced, or when no mic track arrived.
 - **sdk:** `RealtimeVoiceAgent.detachMedia()` and `resume({ outboundTrack, inboundTrack, ... })` move a running speech-to-speech session to a new peer connection. The provider session and the conversation are kept, and agent audio that was not played yet plays after the resume. `isRunning()` tells whether the session is still open.
 - **helpers:** A speech-to-speech peer that loses its connection and comes back within the rejoin window continues its conversation. `SessionPod` and `VoiceAgentSessionHost` keep the running agent for `realtimeParkMs` (the pod uses `rejoinGraceMs`) and move it to the new connection; `realtimeHandler.onRealtimeResumed` fires. A new join needs a verified peer key for this (`SignalingServer({ protectPeerIds: true })` and a client that repeats its `peerKey`). Any other join gets a new session, as before.
@@ -21,6 +25,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Fixed
 
 - **helpers:** The "Failed to start VoiceAgent" and "Failed to connect client" log lines now carry the session id and the peer id, and no longer print the raw error object; API keys in the error text are redacted.
+- **core:** The offering side waited 500 ms (the webrtc-rs default) before it nominated an ICE pair
+  with a server-reflexive candidate, so a client behind NAT took about 600 ms from ICE `checking` to
+  `connected`. nwr now sets that wait to 0 for every peer connection; a working host pair still wins
+  on priority. `NWR_ICE_SRFLX_ACCEPTANCE_MIN_WAIT_MS` (integer, 0 to 5000) overrides it; any other
+  value logs a warning and uses 0. Host, peer-reflexive and relay waits keep their defaults.
+- **sdk:** A data channel received through `ondatachannel` always reported `protocol === ""`, even
+  when the remote peer had created it with a sub-protocol. It now reports the value the remote
+  announced. Channels you create keep reporting the `protocol` you passed.
 
 ## [0.33.3] - 2026-12-26
 

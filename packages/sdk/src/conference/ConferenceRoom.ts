@@ -70,6 +70,8 @@ function toParticipantInfo(info: JsParticipantInfo): ParticipantInfo {
  *
  * Wraps the native {@link JsConferenceRoom} with typed mute/kick APIs and forwards
  * lifecycle events to the parent {@link ConferenceServer}.
+ *
+ * Calls on one room take effect in call order, also when they are not awaited.
  */
 export class ConferenceRoom {
   /** Room identifier this handle manages. */

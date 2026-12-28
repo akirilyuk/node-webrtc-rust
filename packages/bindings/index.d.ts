@@ -747,21 +747,45 @@ export interface JsUpdateTtsOptions {
 export declare function version(): string
 /** One conference room with participant and mixing controls. */
 export declare class JsConferenceRoom {
-  /** Returns participant summaries for admin/list APIs. */
+  /**
+   * Returns participant summaries for admin/list APIs.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   listParticipants(): Promise<Array<JsParticipantInfo>>
-  /** Mutes a participant globally or for one listener. */
+  /**
+   * Mutes a participant globally or for one listener.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   muteParticipant(targetId: string, options: JsMuteOptions): Promise<void>
-  /** Unmutes a participant globally or for one listener. */
+  /**
+   * Unmutes a participant globally or for one listener.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   unmuteParticipant(targetId: string, options: JsMuteOptions): Promise<void>
-  /** Enables or disables room-wide mixing. */
+  /**
+   * Enables or disables room-wide mixing.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   setMixingEnabled(enabled: boolean): Promise<void>
-  /** Returns whether room-wide mixing is enabled. */
+  /**
+   * Returns whether room-wide mixing is enabled.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   isMixingEnabled(): Promise<boolean>
-  /** Removes a participant with an optional kick reason. */
+  /**
+   * Removes a participant with an optional kick reason.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   kickParticipant(participantId: string, reason?: string | undefined | null): Promise<void>
-  /** Routes a JSON signaling payload through the room. */
+  /**
+   * Routes a JSON signaling payload through the room.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   handleSignalingMessage(json: string): Promise<string>
-  /** Closes all participants and clears room state. */
+  /**
+   * Closes all participants and clears room state.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   close(): Promise<void>
   /** Registers a callback for participant joined events. */
   setOnParticipantJoined(callback: (...args: any[]) => any): void
@@ -1136,9 +1160,17 @@ export declare class JsVoiceAgent {
    * included). `user_utterance_split.fromStartMs` is on this clock.
    */
   inboundMediaMs(): Promise<number>
-  /** Apply a new STT config after the current utterance finalizes (or immediately when idle). */
+  /**
+   * Apply a new STT config after the current utterance finalizes (or immediately when idle).
+   * Calls take effect in call order, also when they are not awaited. The promise resolves
+   * when the new STT is in use; a slow vendor holds up no other call.
+   */
   updateStt(config: JsSttConfig): Promise<void>
-  /** Apply a new TTS config before the next synthesis job. */
+  /**
+   * Apply a new TTS config before the next synthesis job.
+   * Calls take effect in call order, also when they are not awaited. With `cancelInflight`,
+   * the sends called before this call are cancelled and later ones are kept.
+   */
   updateTts(config: JsTtsConfig, options?: JsUpdateTtsOptions | undefined | null): Promise<void>
   /**
    * Start a host STT hold: stop feeding/polling the current STT and buffer user PCM.
@@ -1148,6 +1180,8 @@ export declare class JsVoiceAgent {
   /**
    * End the hold after `update_stt`; `replay` decodes held audio through the new STT.
    * Resolves with how the hold ended (`released_empty` when nothing was replayed).
+   * Starts after the earlier calls of the toggle queue, and holds up none of the later ones:
+   * await `releaseSttHold` before the next `beginSttHold` or `cancelSttHold`.
    */
   releaseSttHold(options: JsReleaseSttHoldOptions): Promise<JsSttHoldRelease>
   /**
@@ -1155,6 +1189,9 @@ export declare class JsVoiceAgent {
    * Calls take effect in call order, also when they are not awaited.
    */
   cancelSttHold(): Promise<void>
-  /** Re-transcribe the last utterance PCM on the current STT provider (after `update_stt`). */
+  /**
+   * Re-transcribe the last utterance PCM on the current STT provider (after `update_stt`).
+   * Starts after the earlier calls of the toggle queue and holds up none of the later ones.
+   */
   replayLastUtterance(): Promise<void>
 }

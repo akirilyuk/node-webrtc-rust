@@ -112,6 +112,24 @@ fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The outbound writer of one connection.
+#[derive(Clone)]
+struct OutboundWriter {
+    write: PcmWriter,
+    /// Set by the first failed write. Kept with the writer, so a late failure on an old
+    /// connection never hides one on the next connection.
+    error_reported: Arc<AtomicBool>,
+}
+
+impl OutboundWriter {
+    fn new(write: PcmWriter) -> Self {
+        Self {
+            write,
+            error_reported: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
 struct Frame {
     gen: u64,
     output_index: u32,
@@ -180,7 +198,7 @@ struct Inner {
     t0: Mutex<Instant>,
     /// Outbound writer, read for every frame; empty while the agent is detached. Locked after
     /// `queue`, before `inbound`, and never held during a write.
-    pcm_writer: Mutex<Option<PcmWriter>>,
+    pcm_writer: Mutex<Option<OutboundWriter>>,
     provider: Mutex<Option<Arc<dyn S2sProvider>>>,
     handler: Mutex<Option<ToolHandler>>,
     pending: Mutex<HashMap<String, PendingTool>>,
@@ -196,7 +214,6 @@ struct Inner {
     closed: AtomicBool,
     closed_emitted: AtomicBool,
     writer_stop: AtomicBool,
-    write_error_reported: AtomicBool,
     push_error_reported: AtomicBool,
     last_inbound: Mutex<Instant>,
     inbound: Mutex<InboundState>,
@@ -697,9 +714,9 @@ impl Inner {
 
     // ---- writer task ----
 
-    fn write_frame(&self, writer: &PcmWriter, data: Bytes) {
-        if let Err(e) = writer(data, FRAME_MS as u32) {
-            if !self.write_error_reported.swap(true, Ordering::SeqCst) {
+    fn write_frame(&self, writer: &OutboundWriter, data: Bytes) {
+        if let Err(e) = (writer.write)(data, FRAME_MS as u32) {
+            if !writer.error_reported.swap(true, Ordering::SeqCst) {
                 self.emit_error("writer_failed", &e.to_string(), false);
             }
         }
@@ -949,7 +966,6 @@ impl RealtimeVoiceAgent {
                 closed: AtomicBool::new(false),
                 closed_emitted: AtomicBool::new(false),
                 writer_stop: AtomicBool::new(false),
-                write_error_reported: AtomicBool::new(false),
                 push_error_reported: AtomicBool::new(false),
                 last_inbound: Mutex::new(Instant::now()),
                 inbound: Mutex::new(InboundState::default()),
@@ -967,7 +983,7 @@ impl RealtimeVoiceAgent {
             return;
         }
         lk(&self.inner.inbound).detached = false;
-        *slot = Some(writer);
+        *slot = Some(OutboundWriter::new(writer));
     }
 
     /// Takes the agent off its connection while the provider session stays open. Agent audio
@@ -1023,7 +1039,7 @@ impl RealtimeVoiceAgent {
                 inbound.resampler = Some(Stereo48kToMono::new(rate)?);
             }
             inbound.detached = false;
-            *slot = Some(writer);
+            *slot = Some(OutboundWriter::new(writer));
         }
         inner.notify.notify_one();
         Ok(())

@@ -1334,6 +1334,30 @@ async fn y_gap_filler_keeps_the_vendor_fed_while_detached() {
     assert!(n >= 90, "silence pushes in 2 s: {n}");
 }
 
+#[tokio::test(start_paused = true)]
+async fn y_writer_failure_is_reported_once_per_connection() {
+    let mut h = harness(MockS2s::new(24_000), |c| c.post_speech_silence_ms = 0).await;
+    let mut total = 0;
+    for cycle in 0..2 {
+        h.agent.detach_media();
+        h.agent
+            .resume_media(Arc::new(|_, _| {
+                Err(node_webrtc_rust_speech::SpeechError::Tts("x".into()))
+            }))
+            .unwrap();
+        h.mock.send(numbered_audio(1, 5));
+        h.mock.send(response_end());
+        sleep(Duration::from_secs(1)).await;
+        let failures = drain(&mut h.rx)
+            .iter()
+            .filter(|e| e.kind == K::Error && e.code.as_deref() == Some("writer_failed"))
+            .count();
+        assert_eq!(failures, 1, "cycle {cycle}");
+        total += failures;
+    }
+    assert_eq!(total, 2);
+}
+
 /// Real time: the write runs on another thread while `detach_media` is called.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn y_detach_waits_for_the_running_write() {

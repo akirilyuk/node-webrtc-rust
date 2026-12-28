@@ -436,6 +436,8 @@ if (agent.isRunning()) {
 
 A detached agent keeps its provider session, and the vendor may bill for it. Call `stop()` when the caller does not come back. The provider can also end the session while the agent is detached: `closed` fires, and `resume()` rejects.
 
+`SessionPod` and `VoiceAgentSessionHost` from `@node-webrtc-rust/helpers` do this for you when the same peer joins again: see `realtimeParkMs` in the [helpers README](../helpers/README.md) and `start:reconnect` in the [example](../../examples/realtime-voice-agent/README.md#reconnect).
+
 ### Config
 
 | Field                  | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                                             |

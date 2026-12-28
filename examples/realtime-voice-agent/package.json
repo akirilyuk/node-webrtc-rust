@@ -7,9 +7,11 @@
   "scripts": {
     "start": "tsx src/index.ts",
     "start:dry-run": "tsx src/index.ts --dry-run",
+    "start:reconnect": "tsx src/reconnect.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@node-webrtc-rust/helpers": "0.33.3",
     "@node-webrtc-rust/sdk": "0.33.3",
     "@node-webrtc-rust/signaling": "0.33.3"
   },

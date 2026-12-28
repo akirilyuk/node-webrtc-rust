@@ -47,8 +47,11 @@ const PORT = Number(process.env.PORT ?? 3005)
 const SERVER_PEER_ID = 'realtime-agent-server'
 const ICE_SERVERS = [{ urls: 'stun:stun.l.google.com:19302' }]
 
+/** The offline `mock` provider answers with a tone and has no key; see `reconnect.ts`. */
+type LiveProvider = Exclude<RealtimeProvider, 'mock'>
+
 /** Environment variable that holds each provider's API key. */
-const KEY_ENV: Record<RealtimeProvider, string> = {
+const KEY_ENV: Record<LiveProvider, string> = {
   openai: 'OPENAI_API_KEY',
   fishaudio: 'FISH_API_KEY',
   gemini: 'GEMINI_API_KEY',
@@ -62,7 +65,7 @@ const MIME_TYPES: Record<string, string> = {
 }
 
 const dryRun = process.argv.includes('--dry-run')
-const provider = (process.env.REALTIME_PROVIDER ?? 'openai') as RealtimeProvider
+const provider = (process.env.REALTIME_PROVIDER ?? 'openai') as LiveProvider
 const keyEnv = KEY_ENV[provider]
 
 if (!keyEnv) {

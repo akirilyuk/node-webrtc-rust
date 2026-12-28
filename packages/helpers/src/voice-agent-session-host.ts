@@ -664,6 +664,13 @@ export interface VoiceAgentSessionHostOptions {
   voiceConfigForPeer?: (ctx: VoiceConfigForPeerContext) => VoiceAgentConfig | undefined
   /** `data-only` skips audio tracks and VoiceAgent (DataChannels only). */
   sessionMode?: 'voice' | 'voice+data' | 'data-only'
+  /**
+   * Sub-protocol of the control data channel the host creates for each client. The client sees
+   * it as `RTCDataChannel.protocol` as soon as the channel arrives, before any message, so it
+   * can be used to announce a capability. Default: none (the client sees an empty string).
+   * Answer mode creates no control channel, so it has no effect there.
+   */
+  controlChannelProtocol?: string
   /** Peer id prefix for clients that receive an agent (default `client-`). */
   clientPeerIdPrefix?: string
   /** Log connection lifecycle when provided. */
@@ -1502,7 +1509,12 @@ export class VoiceAgentSessionHost {
     // Answer mode negotiates audio only: the remote offer decides the m-lines.
     const controlChannel = answerMode
       ? undefined
-      : pc.createDataChannel(VOICE_CONTROL_CHANNEL_LABEL, { ordered: true })
+      : pc.createDataChannel(VOICE_CONTROL_CHANNEL_LABEL, {
+          ordered: true,
+          ...(this.options.controlChannelProtocol
+            ? { protocol: this.options.controlChannelProtocol }
+            : {}),
+        })
     const syncEnabled =
       !answerMode &&
       (this.sessionMode === 'voice+data' || (this.options.syncChannel?.enabled ?? false))

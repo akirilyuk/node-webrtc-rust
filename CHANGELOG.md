@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.34.3] - 2026-12-29
+
+### Added
+
+- **helpers:** `SessionPod.extendIdleGrace(sessionId, graceMs)` keeps the empty slot of one session open longer than `rejoinGraceMs` after its last client left. A server can call it from `onPeerDisconnected` when it knows that somebody will still join, for example a reloaded page that was turned away while its old connection was up. It applies to that one loss only; without a call nothing changes.
+
 ## [0.34.2] - 2026-12-29
 
 ### Fixed

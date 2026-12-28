@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.34.2] - 2026-12-29
+
+### Fixed
+
+- **helpers:** A speech-to-speech session whose caller never answered the server's re-offer ran until the answer timeout, and its `SessionPod` slot stayed open for the never-connected grace after that (about 90 s after the loss with the defaults). The session now stops 8 seconds after its reconnect window (`transportDisconnectGraceMs` + `realtimeParkMs` after the loss, so 23 s after the loss with the defaults) and the empty slot closes right away. A caller who joins again and answers late still continues the conversation.
+
 ## [0.34.1] - 2026-12-29
 
 ### Added

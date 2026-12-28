@@ -234,6 +234,12 @@ impl JsRTCDataChannel {
         self.inner.label().to_string()
     }
 
+    /// Sub-protocol of the channel; empty when none was set.
+    #[napi(getter)]
+    pub fn protocol(&self) -> String {
+        self.inner.protocol().to_string()
+    }
+
     #[napi(getter)]
     pub fn id(&self) -> u16 {
         self.inner.id()

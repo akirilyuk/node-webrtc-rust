@@ -62,6 +62,8 @@ struct Script {
     pushed_bytes: usize,
     /// Taken by the next provider `start`: it notifies the first, then waits for the second.
     hold_start: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// Like `hold_start`, for the next provider `stop`.
+    hold_stop: Option<(Arc<Notify>, Arc<Notify>)>,
 }
 
 struct ScriptedStt {
@@ -90,6 +92,11 @@ impl SttProvider for ScriptedStt {
         Ok(())
     }
     async fn stop(&mut self) -> SpeechResult<()> {
+        let hold = self.script.lock().unwrap().hold_stop.take();
+        if let Some((entered, go)) = hold {
+            entered.notify_one();
+            go.notified().await;
+        }
         Ok(())
     }
     async fn push_audio(&mut self, pcm: Bytes) -> SpeechResult<()> {
@@ -525,8 +532,12 @@ impl Rig {
 }
 
 fn swapped_stt_config() -> node_webrtc_rust_speech::SttConfig {
+    stt_config_with_language("de")
+}
+
+fn stt_config_with_language(language: &str) -> node_webrtc_rust_speech::SttConfig {
     let mut config = agent_config().stt.unwrap();
-    config.language = Some("de".into());
+    config.language = Some(language.into());
     config
 }
 
@@ -1300,5 +1311,73 @@ async fn stt_config_applied_during_a_healthy_stop_survives_the_restart() {
     );
     let base = rig.log.len();
     rig.assert_clean_new_session(base).await;
+    rig.agent.stop().await.unwrap();
+}
+
+/// The session applied the config `de`. While `stop()` waits for the provider to stop, the host
+/// updates to `fr`: the next sessions use `fr`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stt_config_updated_during_stop_is_not_replaced_by_an_older_swap() {
+    let rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    rig.agent
+        .update_stt_config(swapped_stt_config())
+        .await
+        .unwrap();
+
+    let (entered, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    rig.script.lock().unwrap().hold_stop = Some((Arc::clone(&entered), Arc::clone(&go)));
+    let agent = Arc::clone(&rig.agent);
+    let stop = tokio::spawn(async move { agent.stop().await });
+    entered.notified().await;
+    rig.agent
+        .update_stt_config(stt_config_with_language("fr"))
+        .await
+        .unwrap();
+    go.notify_one();
+    stop.await.unwrap().unwrap();
+
+    rig.agent.start(None).await.unwrap();
+    rig.agent.stop().await.unwrap();
+    rig.agent.start(None).await.unwrap();
+    assert_eq!(
+        rig.stt_languages(),
+        ["en", "de", "fr", "fr"],
+        "created with the agent, by the swap, by the update during the stop, by the 2nd restart"
+    );
+    rig.agent.stop().await.unwrap();
+}
+
+/// Like the test above, and the pump applies the older swap only after the update to `fr`, within
+/// the time `stop()` waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stt_config_updated_during_stop_is_not_replaced_by_a_swap_the_pump_holds() {
+    let rig = attached_rig().await;
+    rig.agent.start(None).await.unwrap();
+    let gate = Arc::new(PumpGate::default());
+    let _release = release_pump_on_drop(&gate);
+    gate.install(&rig.agent);
+    let agent = Arc::clone(&rig.agent);
+    let update = tokio::spawn(async move { agent.update_stt_config(swapped_stt_config()).await });
+    gate.wait_taken().await;
+
+    let (entered, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    rig.script.lock().unwrap().hold_stop = Some((Arc::clone(&entered), Arc::clone(&go)));
+    let agent = Arc::clone(&rig.agent);
+    let stop = tokio::spawn(async move { agent.stop().await });
+    entered.notified().await;
+    rig.agent
+        .update_stt_config(stt_config_with_language("fr"))
+        .await
+        .unwrap();
+    gate.release();
+    go.notify_one();
+    stop.await.unwrap().unwrap();
+    update.await.unwrap().unwrap();
+
+    rig.agent.start(None).await.unwrap();
+    rig.agent.stop().await.unwrap();
+    rig.agent.start(None).await.unwrap();
+    assert_eq!(rig.stt_languages(), ["en", "de", "fr", "fr"]);
     rig.agent.stop().await.unwrap();
 }

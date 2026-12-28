@@ -774,6 +774,10 @@ pub struct VoiceAgent {
     stt_provider: std::sync::Mutex<Option<Box<dyn SttProvider>>>,
     /// The per-agent STT actor, spawned by `start`. It is the only caller of the provider.
     stt_actor: std::sync::Mutex<Option<Arc<SttActorHandle>>>,
+    /// Raised with every `config.stt` an update wrote while there was no actor, under the `inner`
+    /// lock. `stop()` compares it, so a config the ended session applied does not replace one that
+    /// was set while it waited.
+    stt_config_updates_without_actor: AtomicU64,
     /// Applies the actor's results to utterance records (holds only a `Weak<VoiceAgent>`).
     stt_pump: std::sync::Mutex<Option<SttPump>>,
     /// Serialises one whole `process_inbound_pcm` call, one pumped STT result, one C1/C2 ticker
@@ -1061,6 +1065,7 @@ impl VoiceAgent {
             })),
             stt_provider: std::sync::Mutex::new(stt),
             stt_actor: std::sync::Mutex::new(None),
+            stt_config_updates_without_actor: AtomicU64::new(0),
             stt_pump: std::sync::Mutex::new(None),
             utterance_step: Mutex::new(()),
             stt_ready_wait_override_ms: AtomicU64::new(0),
@@ -1909,7 +1914,12 @@ impl VoiceAgent {
             let new_stt = self.registry.create_stt(&config)?;
             new_stt.bind_session_context(&session_ctx);
             *self.stt_provider.lock().unwrap_or_else(|e| e.into_inner()) = Some(new_stt);
-            self.inner.lock().await.config.stt = Some(config.clone());
+            {
+                let mut inner = self.inner.lock().await;
+                inner.config.stt = Some(config.clone());
+                self.stt_config_updates_without_actor
+                    .fetch_add(1, Ordering::SeqCst);
+            }
             self.emit(SpeechEvent::stt_config_updated(&config));
             return Ok(PendingSttSwap(None));
         }
@@ -2556,6 +2566,8 @@ impl VoiceAgent {
         if let Some(hook) = hook {
             hook().await;
         }
+        // Read before the actor is taken: an update that finds no actor raises it after this.
+        let updates_before = self.stt_config_updates_without_actor.load(Ordering::SeqCst);
         let actor = self
             .stt_actor
             .lock()
@@ -2603,7 +2615,8 @@ impl VoiceAgent {
         if let Some(ended) = outlived {
             ended.store(true, Ordering::SeqCst);
         }
-        // A swap whose result the pump did not apply: the next session starts with its config.
+        // The swap the session applied last, also when the pump did not handle its result: the next
+        // session starts with its config, unless a newer one was set since the actor was taken.
         let applied = actor_status.and_then(|status| {
             status
                 .applied_config
@@ -2611,7 +2624,9 @@ impl VoiceAgent {
                 .unwrap_or_else(|e| e.into_inner())
                 .take()
         });
-        if let Some(config) = applied {
+        let updated_since =
+            self.stt_config_updates_without_actor.load(Ordering::SeqCst) != updates_before;
+        if let (Some(config), false) = (applied, updated_since) {
             inner.config.stt = Some(config);
         }
         inner.closing.clear();
@@ -7896,7 +7911,11 @@ impl VoiceAgent {
                             voice_debug("STT config swap of an ended session dropped");
                             return;
                         }
-                        inner.config.stt = Some(config.clone());
+                        // Without an actor `stop()` runs and sets this config itself, unless a
+                        // newer one was set meanwhile.
+                        if self.actor().is_some() {
+                            inner.config.stt = Some(config.clone());
+                        }
                     }
                     self.emit(SpeechEvent::stt_config_updated(&config));
                 }

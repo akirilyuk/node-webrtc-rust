@@ -98,6 +98,25 @@ fn cfg(endpoint: &str, model: &str) -> S2sSessionConfig {
     c
 }
 
+/// JSON Schema as agents declare it: closed objects, an enum, and properties named like schema
+/// keywords.
+fn tool_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "City"},
+            "format": {"type": "string", "enum": ["12h", "24h"]},
+            "options": {
+                "type": "object",
+                "properties": {"additionalProperties": {"type": "boolean"}},
+                "additionalProperties": false
+            }
+        },
+        "required": ["title"],
+        "additionalProperties": false
+    })
+}
+
 async fn open(cfg: &S2sSessionConfig) -> Arc<dyn S2sProvider> {
     let p = GeminiS2sFactory.create(cfg).unwrap();
     p.open(cfg).await.unwrap();
@@ -178,7 +197,7 @@ async fn bidi_handshake_url_key_and_setup_body() {
     c.tools = vec![S2sTool {
         name: "get_time".into(),
         description: "Returns the time".into(),
-        parameters: json!({"type": "object", "properties": {}}),
+        parameters: tool_schema(),
     }];
     let p = open(&c).await;
     let setup = rx.await.unwrap();
@@ -196,7 +215,7 @@ async fn bidi_handshake_url_key_and_setup_body() {
             "systemInstruction": {"parts": [{"text": "be brief"}]},
             "tools": [{"functionDeclarations": [{
                 "name": "get_time", "description": "Returns the time",
-                "parameters": {"type": "object", "properties": {}}}]}],
+                "parametersJsonSchema": tool_schema()}]}],
             "inputAudioTranscription": {},
             "outputAudioTranscription": {}
         }})
@@ -719,7 +738,7 @@ async fn duplex_handshake_header_and_create_frame() {
     c.tools = vec![S2sTool {
         name: "get_time".into(),
         description: "Returns the time".into(),
-        parameters: json!({"type": "object", "properties": {}}),
+        parameters: tool_schema(),
     }];
     let p = open(&c).await;
     assert_eq!(
@@ -731,7 +750,7 @@ async fn duplex_handshake_header_and_create_frame() {
             "system_instruction": "be brief",
             "tools": [{"type": "function", "name": "get_time",
                        "description": "Returns the time",
-                       "parameters": {"type": "object", "properties": {}}}],
+                       "parameters": tool_schema()}],
             "generation_config": {"speech_config": [{"voice": "Fola", "language": "en-US"}]}
         })
     );

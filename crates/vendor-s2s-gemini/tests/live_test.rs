@@ -216,20 +216,52 @@ async fn s2s_gemini_duplex_live() {
     answer_round(Some("gemini-live-duplex-1")).await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s2s_gemini_tool_live() {
+/// The parameters of a tool as real agents declare them: closed objects, an enum and a nested
+/// object. Two properties are named like schema keywords.
+fn get_time_parameters() -> serde_json::Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "description": "Name of the city, e.g. Berlin"},
+            "format": {"type": "string", "enum": ["12h", "24h"]},
+            "options": {
+                "type": "object",
+                "properties": {"seconds": {"type": "boolean"}},
+                "additionalProperties": false
+            }
+        },
+        "required": ["title"],
+        "additionalProperties": false
+    })
+}
+
+/// One tool round: the model calls `get_time`, gets the result and speaks after it.
+async fn tool_round(model: &str) {
     let Some(key) = live_key() else { return };
     let capture = Arc::new(Capture::default());
     let mut cfg = base_config(
         &key,
-        Some("gemini-live-1"),
-        "Always call get_time before answering, then say the time.",
+        Some(model),
+        "Whatever the user says, call get_time for Berlin before answering, then say the time.",
     );
-    cfg.tools = vec![S2sTool {
-        name: "get_time".into(),
-        description: "Returns the current time".into(),
-        parameters: json!({"type": "object", "properties": {}}),
-    }];
+    cfg.tools = vec![
+        S2sTool {
+            name: "get_time".into(),
+            description: "Returns the current time".into(),
+            parameters: get_time_parameters(),
+        },
+        // Tools without arguments, in the two shapes agents declare them.
+        S2sTool {
+            name: "noop_empty".into(),
+            description: "Internal. Never call this.".into(),
+            parameters: json!({"type": "object", "properties": {}}),
+        },
+        S2sTool {
+            name: "noop_closed".into(),
+            description: "Internal. Never call this.".into(),
+            parameters: json!({"type": "object", "additionalProperties": false}),
+        },
+    ];
     let agent = agent_for(cfg, &capture);
     let mut events = agent.subscribe_events();
     agent
@@ -250,6 +282,10 @@ async fn s2s_gemini_tool_live() {
             RealtimeEventKind::ToolCall if !called => {
                 called = true;
                 assert_eq!(ev.name.as_deref(), Some("get_time"));
+                let args: serde_json::Value =
+                    serde_json::from_str(ev.arguments.as_deref().unwrap_or_default())
+                        .expect("tool arguments are JSON");
+                assert!(args["title"].is_string(), "required argument missing");
                 let call_id = ev.call_id.clone().expect("call id");
                 audio_at_result = Some(capture.voiced_ms());
                 agent
@@ -277,4 +313,9 @@ async fn s2s_gemini_tool_live() {
         capture.voiced_ms() > audio_at_result.unwrap_or(0),
         "no agent audio after the tool result"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn s2s_gemini_tool_live() {
+    tool_round("gemini-live-1").await;
 }

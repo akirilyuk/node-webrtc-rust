@@ -11,12 +11,13 @@ use napi_derive::napi;
 use node_webrtc_rust_mixer::{Frame, FRAME_BYTES};
 use node_webrtc_rust_speech::inbound_pump::{spawn_inbound_pump, InboundPumpHandles, InboundRead};
 use node_webrtc_rust_speech::{
-    PcmReader, PcmWriter, SendTextToTtsOptions, SpeechEvent, UpdateTtsConfigOptions, VoiceAgent,
+    PcmReader, PcmWriter, SendTextToTtsOptions, SpeechEvent, VoiceAgent,
 };
 use tokio::sync::{broadcast, mpsc, Mutex, Notify};
 
 use crate::media::{JsLocalAudioTrack, JsMediaStreamTrack};
 use crate::mixer::JsMixGraph;
+use crate::speech::call_order::CallOrder;
 use crate::speech::events::{speech_event_to_js, wire_speech_callback};
 use crate::speech::registry::default_vendor_registry;
 use crate::speech::types::{
@@ -70,6 +71,14 @@ pub struct JsVoiceAgent {
     starts_pending: AtomicU64,
     /// Native inbound PCM loop task (see `start_native_inbound`).
     native_inbound: std::sync::Mutex<Option<InboundPumpHandles>>,
+    /// Orders the toggles (`set_stt_enabled`, STT holds, ...) in call order.
+    call_order: CallOrder,
+    /// Own order for `setSharedReplyActive`: the other toggles can wait for the utterance step,
+    /// and the barge-in state must not wait with them.
+    shared_reply_order: CallOrder,
+    /// Own order for `updateTts`: a config swap can wait for the TTS queue, and the other
+    /// toggles must not wait with it.
+    tts_config_order: CallOrder,
     /// Test hook: notified when a `stop()` has entered, before its native call.
     #[cfg(test)]
     stop_entered_hook: Notify,
@@ -144,6 +153,9 @@ impl JsVoiceAgent {
             lifecycle: Mutex::new(()),
             starts_pending: AtomicU64::new(0),
             native_inbound: std::sync::Mutex::new(None),
+            call_order: CallOrder::default(),
+            shared_reply_order: CallOrder::default(),
+            tts_config_order: CallOrder::default(),
             #[cfg(test)]
             stop_entered_hook: Notify::new(),
             #[cfg(test)]
@@ -394,10 +406,24 @@ impl JsVoiceAgent {
 
     /// Multi-party listener: another agent's reply is (or is no longer) playing to this client;
     /// barge-in gates treat it as this agent speaking.
-    #[napi]
-    pub async fn set_shared_reply_active(&self, active: bool) -> Result<()> {
-        self.inner.set_shared_reply_active(active).await;
-        Ok(())
+    /// Calls of this method keep their order, also when not awaited, and do not wait for others.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn set_shared_reply_active(&self, env: Env, active: bool) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_set_shared_reply_active(active), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_set_shared_reply_active(
+        &self,
+        active: bool,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let turn = self.shared_reply_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move {
+            agent.set_shared_reply_active(active).await;
+            Ok(())
+        })
     }
 
     /// Cancels every `sendTextToTts` called before this call (queued or on its way to the
@@ -473,20 +499,48 @@ impl JsVoiceAgent {
     }
 
     /// When `false`, inbound PCM still runs VAD but skips STT and user speech events.
-    #[napi]
-    pub async fn set_stt_enabled(&self, enabled: bool) -> Result<()> {
-        self.inner.set_stt_enabled(enabled).await;
-        Ok(())
+    /// Calls take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn set_stt_enabled(&self, env: Env, enabled: bool) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_set_stt_enabled(enabled), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_set_stt_enabled(
+        &self,
+        enabled: bool,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move {
+            agent.set_stt_enabled(enabled).await;
+            Ok(())
+        })
     }
 
     /// Switch spoken-language ID on or off for later utterances. Enabling needs
     /// `languageId.modelPath` in the agent config.
-    #[napi]
-    pub async fn set_language_id_enabled(&self, enabled: bool) -> Result<()> {
-        self.inner
-            .set_language_id_enabled(enabled)
-            .await
-            .map_err(speech_err)
+    /// Calls take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn set_language_id_enabled(&self, env: Env, enabled: bool) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_set_language_id_enabled(enabled), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_set_language_id_enabled(
+        &self,
+        enabled: bool,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move {
+            agent
+                .set_language_id_enabled(enabled)
+                .await
+                .map_err(speech_err)
+        })
     }
 
     #[napi]
@@ -502,81 +556,176 @@ impl JsVoiceAgent {
     }
 
     /// Apply a new STT config after the current utterance finalizes (or immediately when idle).
-    #[napi]
-    pub async fn update_stt(&self, config: JsSttConfig) -> Result<()> {
-        self.inner
-            .update_stt_config(config.try_into()?)
-            .await
-            .map_err(speech_err)
+    /// Calls take effect in call order, also when they are not awaited. When idle, the promise
+    /// resolves once the new STT is in use; during an utterance it resolves once the config is
+    /// queued. Later calls do not wait for the vendor before they start.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn update_stt(&self, env: Env, config: JsSttConfig) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_update_stt(config), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_update_stt(
+        &self,
+        config: JsSttConfig,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let config: Result<node_webrtc_rust_speech::SttConfig> = config.try_into();
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        async move {
+            // Only the queueing is ordered: waiting for the vendor happens outside the turn.
+            let pending = turn
+                .run(async {
+                    agent
+                        .begin_update_stt_config(config?)
+                        .await
+                        .map_err(speech_err)
+                })
+                .await?;
+            agent
+                .finish_update_stt_config(pending)
+                .await
+                .map_err(speech_err)
+        }
     }
 
     /// Apply a new TTS config before the next synthesis job.
-    #[napi]
-    pub async fn update_tts(
+    /// Calls take effect in call order, also when they are not awaited. With `cancelInflight`,
+    /// the sends called before this call are cancelled. Sends made after the call stay queued;
+    /// one whose synthesis has already started when the update runs is still cut off.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn update_tts(
+        &self,
+        env: Env,
+        config: JsTtsConfig,
+        options: Option<JsUpdateTtsOptions>,
+    ) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_update_tts(config, options), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_update_tts(
         &self,
         config: JsTtsConfig,
         options: Option<JsUpdateTtsOptions>,
-    ) -> Result<()> {
-        let opts = options.unwrap_or_default();
-        self.inner
-            .update_tts_config(
-                config.try_into()?,
-                UpdateTtsConfigOptions {
-                    cancel_inflight: opts.cancel_inflight.unwrap_or(false),
-                },
-            )
-            .await
-            .map_err(speech_err)
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let config: Result<node_webrtc_rust_speech::config::TtsConfig> = config.try_into();
+        let cancel_inflight = options.unwrap_or_default().cancel_inflight.unwrap_or(false);
+        // The cut is taken now: the update runs later, and a send called in between is kept.
+        let cut = (config.is_ok() && cancel_inflight).then(|| self.inner.begin_flush_tts());
+        let turn = self.tts_config_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move {
+            agent
+                .update_tts_config_from(config?, cut)
+                .await
+                .map_err(speech_err)
+        })
     }
 
     /// Start a host STT hold: stop feeding/polling the current STT and buffer user PCM.
-    #[napi]
-    pub async fn begin_stt_hold(&self, options: JsBeginSttHoldOptions) -> Result<()> {
+    /// Calls take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn begin_stt_hold(&self, env: Env, options: JsBeginSttHoldOptions) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_begin_stt_hold(options), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_begin_stt_hold(
+        &self,
+        options: JsBeginSttHoldOptions,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
         use node_webrtc_rust_speech::stt_hold::{BeginSttHoldOptions, SttHoldMode};
-        self.inner
-            .begin_stt_hold(BeginSttHoldOptions {
-                mode: match options.mode {
-                    JsSttHoldMode::BufferReplay => SttHoldMode::BufferReplay,
-                    JsSttHoldMode::FirstUtterance => SttHoldMode::FirstUtterance,
-                },
-                max_buffer_ms: options.max_buffer_ms,
-            })
-            .await
-            .map_err(speech_err)
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move {
+            agent
+                .begin_stt_hold(BeginSttHoldOptions {
+                    mode: match options.mode {
+                        JsSttHoldMode::BufferReplay => SttHoldMode::BufferReplay,
+                        JsSttHoldMode::FirstUtterance => SttHoldMode::FirstUtterance,
+                    },
+                    max_buffer_ms: options.max_buffer_ms,
+                })
+                .await
+                .map_err(speech_err)
+        })
     }
 
     /// End the hold after `update_stt`; `replay` decodes held audio through the new STT.
     /// Resolves with how the hold ended (`released_empty` when nothing was replayed).
-    #[napi]
-    pub async fn release_stt_hold(
-        &self,
-        options: JsReleaseSttHoldOptions,
-    ) -> Result<JsSttHoldRelease> {
-        use node_webrtc_rust_speech::stt_hold::ReleaseSttHoldOptions;
-        let released = self
-            .inner
-            .release_stt_hold(ReleaseSttHoldOptions {
-                replay: options.replay,
-            })
-            .await
-            .map_err(speech_err)?;
-        Ok(JsSttHoldRelease {
-            hold_outcome: released.outcome.to_string(),
-            buffered_ms: released.buffered_ms,
-            dropped_ms: released.dropped_ms,
+    /// Starts after the earlier calls of the toggle queue, and holds up none of the later ones:
+    /// await `releaseSttHold` before the next `beginSttHold` or `cancelSttHold`.
+    #[napi(ts_return_type = "Promise<JsSttHoldRelease>")]
+    pub fn release_stt_hold(&self, env: Env, options: JsReleaseSttHoldOptions) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_release_stt_hold(options), |_env, released| {
+            Ok(released)
         })
     }
 
+    fn ordered_release_stt_hold(
+        &self,
+        options: JsReleaseSttHoldOptions,
+    ) -> impl std::future::Future<Output = Result<JsSttHoldRelease>> + Send + 'static {
+        use node_webrtc_rust_speech::stt_hold::ReleaseSttHoldOptions;
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        async move {
+            // Waits for the earlier calls; the release itself (a replay can take seconds) runs
+            // outside the turn.
+            turn.run(async {}).await;
+            let released = agent
+                .release_stt_hold(ReleaseSttHoldOptions {
+                    replay: options.replay,
+                })
+                .await
+                .map_err(speech_err)?;
+            Ok(JsSttHoldRelease {
+                hold_outcome: released.outcome.to_string(),
+                buffered_ms: released.buffered_ms,
+                dropped_ms: released.dropped_ms,
+            })
+        }
+    }
+
     /// Abort the hold: the old STT resumes and receives the buffered audio.
-    #[napi]
-    pub async fn cancel_stt_hold(&self) -> Result<()> {
-        self.inner.cancel_stt_hold().await.map_err(speech_err)
+    /// Calls take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn cancel_stt_hold(&self, env: Env) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_cancel_stt_hold(), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_cancel_stt_hold(
+        &self,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        turn.run(async move { agent.cancel_stt_hold().await.map_err(speech_err) })
     }
 
     /// Re-transcribe the last utterance PCM on the current STT provider (after `update_stt`).
-    #[napi]
-    pub async fn replay_last_utterance(&self) -> Result<()> {
-        self.inner.replay_last_utterance().await.map_err(speech_err)
+    /// Starts after the earlier calls of the toggle queue and holds up none of the later ones.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn replay_last_utterance(&self, env: Env) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_replay_last_utterance(), |env, ()| {
+            env.get_undefined()
+        })
+    }
+
+    fn ordered_replay_last_utterance(
+        &self,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let turn = self.call_order.ticket();
+        let agent = Arc::clone(&self.inner);
+        async move {
+            turn.run(async {}).await;
+            agent.replay_last_utterance().await.map_err(speech_err)
+        }
     }
 }
 
@@ -854,6 +1003,9 @@ mod tests {
             lifecycle: tokio::sync::Mutex::new(()),
             starts_pending: AtomicU64::new(0),
             native_inbound: std::sync::Mutex::new(None),
+            call_order: crate::speech::call_order::CallOrder::default(),
+            shared_reply_order: crate::speech::call_order::CallOrder::default(),
+            tts_config_order: crate::speech::call_order::CallOrder::default(),
             stop_entered_hook: Notify::new(),
             start_waiting_hook: Notify::new(),
         }
@@ -953,6 +1105,375 @@ mod tests {
         assert!(
             js.stopped.load(Ordering::SeqCst),
             "the agent is stopped but `stopped` is false"
+        );
+    }
+
+    /// Spawns `first_spawned` and lets it run until it waits, then spawns `second_spawned`: the
+    /// call made first is spawned last, so only the call order can put it first.
+    async fn run_swapped<A, B>(
+        first_made: A,
+        second_made: B,
+    ) -> (napi::Result<()>, napi::Result<()>)
+    where
+        A: std::future::Future<Output = napi::Result<()>> + Send + 'static,
+        B: std::future::Future<Output = napi::Result<()>> + Send + 'static,
+    {
+        let second = tokio::spawn(second_made);
+        // Runs until `second_made` waits for its predecessor.
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        let first = tokio::spawn(first_made);
+        (first.await.unwrap(), second.await.unwrap())
+    }
+
+    /// `setSharedReplyActive` and `setLanguageIdEnabled` wait for the earlier calls of their queue.
+    #[tokio::test]
+    async fn shared_reply_and_language_id_wait_for_earlier_calls() {
+        async fn waits_for<F>(earlier: crate::speech::call_order::CallTurn, call: F)
+        where
+            F: std::future::Future<Output = napi::Result<()>> + Send + 'static,
+        {
+            let call = tokio::spawn(call);
+            for _ in 0..50 {
+                tokio::task::yield_now().await;
+            }
+            assert!(!call.is_finished(), "the call did not wait for its turn");
+            drop(earlier);
+            call.await.unwrap().unwrap();
+        }
+        let js = mock_agent();
+        let earlier = js.shared_reply_order.ticket();
+        waits_for(earlier, js.ordered_set_shared_reply_active(true)).await;
+        let earlier = js.call_order.ticket();
+        waits_for(earlier, js.ordered_set_language_id_enabled(false)).await;
+    }
+
+    /// A toggle that still waits for its turn does not hold up `setSharedReplyActive`.
+    #[tokio::test]
+    async fn shared_reply_does_not_wait_for_the_other_toggles() {
+        let js = mock_agent();
+        let _waiting_toggle = js.call_order.ticket();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            js.ordered_set_shared_reply_active(true),
+        )
+        .await
+        .expect("setSharedReplyActive waited for another toggle")
+        .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unawaited_stt_toggles_apply_in_call_order() {
+        let js = mock_agent();
+        let f1 = js.ordered_set_stt_enabled(false);
+        let f2 = js.ordered_set_stt_enabled(true);
+        let (r1, r2) = run_swapped(f1, f2).await;
+        r1.unwrap();
+        r2.unwrap();
+        assert!(js.inner.stt_enabled().await, "the second call must win");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unawaited_hold_then_cancel_leaves_no_hold() {
+        use crate::speech::types::JsSttHoldMode;
+        let (js, _hold) = held_agent().await;
+        js.start(None).await.unwrap();
+        let f1 = js.ordered_begin_stt_hold(crate::speech::types::JsBeginSttHoldOptions {
+            mode: JsSttHoldMode::BufferReplay,
+            max_buffer_ms: None,
+        });
+        let f2 = js.ordered_cancel_stt_hold();
+        let (r1, r2) = run_swapped(f1, f2).await;
+        r1.unwrap();
+        r2.unwrap();
+        assert!(
+            js.ordered_cancel_stt_hold().await.is_err(),
+            "no hold is left active"
+        );
+        js.stop().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_call_does_not_block_the_next() {
+        let (js, _hold) = held_agent().await;
+        js.start(None).await.unwrap();
+        let f1 = js.ordered_cancel_stt_hold();
+        let f2 = js.ordered_set_stt_enabled(false);
+        let (r1, r2) = run_swapped(f1, f2).await;
+        assert!(r1.is_err(), "cancel without a hold fails");
+        r2.unwrap();
+        assert!(!js.inner.stt_enabled().await);
+        js.stop().await.unwrap();
+    }
+
+    fn js_stt(language: &str) -> crate::speech::types::JsSttConfig {
+        crate::speech::types::JsSttConfig {
+            provider: crate::speech::types::JsSttVendor::Mock,
+            model: None,
+            model_path: None,
+            language: Some(language.into()),
+            api_key: None,
+            endpoint: None,
+            transport: None,
+        }
+    }
+
+    fn js_tts(voice: &str) -> crate::speech::types::JsTtsConfig {
+        crate::speech::types::JsTtsConfig {
+            provider: crate::speech::types::JsTtsVendor::Mock,
+            model: None,
+            model_path: None,
+            voice: Some(voice.into()),
+            api_key: None,
+            endpoint: None,
+            post_utterance_silence_ms: None,
+            sentence_case: None,
+            transport: None,
+        }
+    }
+
+    /// Records the language of every STT provider the agent creates.
+    struct RecordingFactory {
+        languages: Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    }
+
+    impl node_webrtc_rust_speech::pipeline::VendorFactory for RecordingFactory {
+        fn create_stt(
+            &self,
+            config: &node_webrtc_rust_speech::SttConfig,
+        ) -> node_webrtc_rust_speech::SpeechResult<
+            Box<dyn node_webrtc_rust_speech::pipeline::SttProvider>,
+        > {
+            self.languages.lock().unwrap().push(config.language.clone());
+            node_webrtc_rust_speech::pipeline::VendorFactory::create_stt(
+                &node_webrtc_rust_vendor_mock::MockFactory,
+                config,
+            )
+        }
+        fn create_tts(
+            &self,
+            config: &node_webrtc_rust_speech::config::TtsConfig,
+        ) -> node_webrtc_rust_speech::SpeechResult<Box<dyn node_webrtc_rust_speech::TtsProvider>>
+        {
+            node_webrtc_rust_speech::pipeline::VendorFactory::create_tts(
+                &node_webrtc_rust_vendor_mock::MockFactory,
+                config,
+            )
+        }
+    }
+
+    async fn attach_and_start(js: &super::JsVoiceAgent) {
+        js.inner
+            .attach(
+                Arc::new(|| Ok(None)),
+                Arc::new(|_pcm: bytes::Bytes, _ms: u32| Ok(())),
+            )
+            .await
+            .unwrap();
+        js.start(None).await.unwrap();
+    }
+
+    /// Two unawaited `updateStt` calls: the config of the call made last is the one in use.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unawaited_stt_updates_apply_in_call_order() {
+        use node_webrtc_rust_speech::config::{SttVendor, TtsVendor};
+        let languages = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut registry = node_webrtc_rust_speech::VendorRegistry::new();
+        registry.register_stt(
+            SttVendor::Mock,
+            Arc::new(RecordingFactory {
+                languages: Arc::clone(&languages),
+            }),
+        );
+        registry.register_tts(
+            TtsVendor::Mock,
+            Arc::new(node_webrtc_rust_vendor_mock::MockFactory),
+        );
+        let js = agent_with(Arc::new(registry));
+        attach_and_start(&js).await;
+        languages.lock().unwrap().clear();
+        let f1 = js.ordered_update_stt(js_stt("de"));
+        let f2 = js.ordered_update_stt(js_stt("fr"));
+        let (r1, r2) =
+            tokio::time::timeout(std::time::Duration::from_secs(10), run_swapped(f1, f2))
+                .await
+                .expect("both updates end");
+        r1.unwrap();
+        r2.unwrap();
+        let seen = languages.lock().unwrap().clone();
+        assert_eq!(
+            seen.last().cloned().flatten().as_deref(),
+            Some("fr"),
+            "the config of the last call is the one in use: {seen:?}"
+        );
+        js.stop().await.unwrap();
+    }
+
+    /// An `updateStt` whose provider is slow to start holds up no other call: only the queueing
+    /// is in the turn, the wait for the vendor is not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_stt_update_does_not_hold_up_a_toggle() {
+        let (js, hold) = held_agent().await;
+        js.start(None).await.unwrap();
+        let (entered, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        *hold.lock().unwrap() = Some((Arc::clone(&entered), Arc::clone(&go), false));
+        let update = tokio::spawn(js.ordered_update_stt(js_stt("de")));
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered.notified())
+            .await
+            .expect("the new STT provider starts");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            js.ordered_set_stt_enabled(false),
+        )
+        .await
+        .expect("the toggle waited for the slow STT update")
+        .unwrap();
+        assert!(
+            !update.is_finished(),
+            "the update still waits for the vendor"
+        );
+        go.notify_one();
+        update.await.unwrap().unwrap();
+        js.stop().await.unwrap();
+    }
+
+    /// `releaseSttHold` called after `beginSttHold` runs after it, also when spawned first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn release_waits_for_an_earlier_begin() {
+        use crate::speech::types::{JsReleaseSttHoldOptions, JsSttHoldMode};
+        let (js, _hold) = held_agent().await;
+        js.start(None).await.unwrap();
+        let f1 = js.ordered_begin_stt_hold(crate::speech::types::JsBeginSttHoldOptions {
+            mode: JsSttHoldMode::BufferReplay,
+            max_buffer_ms: None,
+        });
+        let release = js.ordered_release_stt_hold(JsReleaseSttHoldOptions { replay: false });
+        let f2 = async move { release.await.map(|_| ()) };
+        let (r1, r2) = run_swapped(f1, f2).await;
+        r1.unwrap();
+        r2.unwrap();
+        js.stop().await.unwrap();
+    }
+
+    /// Two unawaited `updateTts` calls: the config of the call made last is the one applied.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unawaited_tts_updates_apply_in_call_order() {
+        use node_webrtc_rust_speech::SpeechEventKind;
+        let js = mock_agent();
+        attach_and_start(&js).await;
+        let mut rx = js.inner.subscribe_events();
+        let f1 = js.ordered_update_tts(js_tts("v1"), None);
+        let f2 = js.ordered_update_tts(js_tts("v2"), None);
+        let (r1, r2) = run_swapped(f1, f2).await;
+        r1.unwrap();
+        r2.unwrap();
+        // The next synthesis job applies the pending config.
+        js.inner
+            .send_text_to_tts_with_options(
+                "x",
+                node_webrtc_rust_speech::SendTextToTtsOptions {
+                    non_blocking: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let voice = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = rx.recv().await.expect("event bus open");
+                if event.kind == SpeechEventKind::TtsConfigUpdated {
+                    return event.voice;
+                }
+            }
+        })
+        .await
+        .expect("the config is applied");
+        assert_eq!(voice.as_deref(), Some("v2"));
+        js.stop().await.unwrap();
+    }
+
+    /// `updateTts({ cancelInflight: true })` takes its cut when it is called: a send called after
+    /// it and before the update runs is kept.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn update_tts_cancel_keeps_a_later_send() {
+        use crate::speech::types::JsUpdateTtsOptions;
+        use node_webrtc_rust_speech::SpeechEventKind;
+        let js = mock_agent();
+        attach_and_start(&js).await;
+        let mut rx = js.inner.subscribe_events();
+        // Parks the synthesis worker once it holds the job, so the order of the send and the
+        // update does not depend on which thread is faster.
+        let (parked, go) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let (p, g) = (Arc::clone(&parked), Arc::clone(&go));
+        js.inner.set_tts_pre_synthesis_hook(Some(Arc::new(move |_| {
+            let (p, g) = (Arc::clone(&p), Arc::clone(&g));
+            Box::pin(async move {
+                p.notify_one();
+                g.notified().await;
+            })
+        })));
+        let update = js.ordered_update_tts(
+            js_tts("v1"),
+            Some(JsUpdateTtsOptions {
+                cancel_inflight: Some(true),
+            }),
+        );
+        let ticket = js.inner.reserve_tts_send_for_reply(Some("rc"));
+        js.inner
+            .send_text_to_tts_reserved(
+                ticket,
+                "cc",
+                node_webrtc_rust_speech::SendTextToTtsOptions {
+                    non_blocking: true,
+                    reply_id: Some("rc".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(10), parked.notified())
+            .await
+            .expect("the worker holds the send");
+        update.await.unwrap();
+        go.notify_one();
+        let interrupted = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let event = rx.recv().await.expect("event bus open");
+                if event.kind == SpeechEventKind::AgentReplyEnd
+                    && event.reply_id.as_deref() == Some("rc")
+                {
+                    return event.interrupted;
+                }
+            }
+        })
+        .await
+        .expect("the reply ends");
+        assert_ne!(interrupted, Some(true), "the later send was cancelled");
+        js.stop().await.unwrap();
+    }
+
+    /// `replayLastUtterance` waits for the earlier calls of the toggle queue.
+    #[tokio::test]
+    async fn replay_waits_for_an_earlier_call() {
+        let js = mock_agent();
+        let earlier = js.call_order.ticket();
+        let replay = tokio::spawn(js.ordered_replay_last_utterance());
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !replay.is_finished(),
+            "the replay did not wait for its turn"
+        );
+        drop(earlier);
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), replay)
+            .await
+            .expect("the replay ends")
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "an agent that is not running cannot replay"
         );
     }
 

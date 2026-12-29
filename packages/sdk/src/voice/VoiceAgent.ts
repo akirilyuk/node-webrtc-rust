@@ -600,6 +600,9 @@ export class VoiceAgent {
    * While active, this agent's barge-in gates (VAD barge, STT-partial token rule, playback
    * guard, speaker gate) treat it as this agent speaking, so the listener's `barge_in` is the
    * single interrupt event; the embedder then flushes the speaking agent. A barge clears it.
+   *
+   * Calls of this method keep their order, also when they are not awaited, and do not wait for
+   * other calls.
    */
   async setSharedReplyActive(active: boolean): Promise<void> {
     debugFn(MODULE, 'setSharedReplyActive', String(active))
@@ -630,6 +633,8 @@ export class VoiceAgent {
   /**
    * When `false`, inbound PCM still runs VAD but skips STT and user speech events.
    * TTS playback is unchanged.
+   *
+   * Calls take effect in call order, also when they are not awaited.
    */
   async setSttEnabled(enabled: boolean): Promise<void> {
     debugFn(MODULE, 'setSttEnabled', String(enabled))
@@ -648,6 +653,8 @@ export class VoiceAgent {
    * is loaded, identifies wait for it; if the load fails, each identified utterance emits
    * `language_id_skipped` (`undetermined`) and the next identify retries. Call
    * `await preloadLanguageId({ modelPath })` first to have the model resident before the switch.
+   *
+   * Calls take effect in call order, also when they are not awaited.
    *
    * @param update - `enabled`: `true` to turn language ID on, `false` to turn it off.
    * @throws When enabling and `languageId.modelPath` is not set in the agent config.
@@ -676,6 +683,10 @@ export class VoiceAgent {
    *
    * Does not run automatically on `user_language` — your application decides when to call this.
    *
+   * Calls take effect in call order, also when they are not awaited. When idle, the promise
+   * resolves once the new STT is in use; during an utterance it resolves once the config is
+   * queued. Later calls do not wait for the vendor before they start.
+   *
    * @see {@link replayLastUtterance} to re-decode the utterance that triggered a switch
    * @see [VOICE-API.md](../../VOICE-API.md#mid-session-stttts-language-and-model-switch)
    */
@@ -689,6 +700,10 @@ export class VoiceAgent {
    * When `cancelInflight` is true, cancels in-flight synthesis and flushes playback before
    * swapping vendors (same flush path as barge-in). Emits `tts_config_updated` with `voice`,
    * `modelPath`, and `endpoint`.
+   *
+   * Calls take effect in call order, also when they are not awaited. `cancelInflight` cancels
+   * the {@link sendTextToTTS} calls made before this call. Sends made after the call stay
+   * queued; one whose synthesis has already started when the update runs is still cut off.
    *
    * @see [VOICE-API.md](../../VOICE-API.md#mid-session-stttts-language-and-model-switch)
    */
@@ -713,6 +728,7 @@ export class VoiceAgent {
    * - `first_utterance`: only the triggering utterance is kept; later speech is dropped.
    *
    * Emits `stt_hold_started` (`holdMode`, `bufferedMs`). Rejects when a hold is already active.
+   * Calls take effect in call order, also when they are not awaited.
    * Pair with {@link releaseSttHold} (after {@link updateStt}) or {@link cancelSttHold}.
    *
    * @see [VOICE-API.md](../../VOICE-API.md#stt-hold-slow-stt-swap)
@@ -746,6 +762,9 @@ export class VoiceAgent {
    * utterance closed takes over that utterance's audio, so this means there was no audio to
    * replay). Read it from the result, not from the `stt_hold_ended` event, which reaches the
    * host on a separate path.
+   *
+   * Starts after the earlier calls and holds up none of the later ones: await it before the
+   * next {@link beginSttHold} or {@link cancelSttHold}.
    */
   async releaseSttHold(options: ReleaseSttHoldOptions): Promise<SttHoldRelease> {
     const released = await this.native.releaseSttHold({ replay: options.replay })
@@ -759,7 +778,7 @@ export class VoiceAgent {
   /**
    * Abort the hold (switch failed): the old STT resumes and receives the buffered audio in order;
    * a still-queued {@link updateStt} config is discarded. Emits `stt_hold_ended` with
-   * `holdOutcome: 'cancelled'`.
+   * `holdOutcome: 'cancelled'`. Calls take effect in call order, also when they are not awaited.
    */
   async cancelSttHold(): Promise<void> {
     await this.native.cancelSttHold()
@@ -779,6 +798,8 @@ export class VoiceAgent {
    *
    * Headless mock check: `npm run start:replay-last-utterance` in
    * `example-voice-agent-local-sherpa-multi-client`.
+   *
+   * Starts after the earlier calls and holds up none of the later ones.
    *
    * @see [VOICE-API.md](../../VOICE-API.md#replaylastutterance)
    */

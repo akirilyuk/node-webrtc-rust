@@ -1,13 +1,15 @@
 //! ConferenceRoom NAPI bindings.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::task::{Context, Poll, Waker};
 
 use napi::bindgen_prelude::*;
 use napi::threadsafe_function::ThreadSafeCallContext;
-use napi::JsFunction;
+use napi::{JsFunction, JsObject};
 use napi_derive::napi;
 use node_webrtc_rust_conference::{Room, SignalingMessage};
-use tokio::sync::{mpsc, Mutex};
+use tokio::sync::{mpsc, Mutex, OwnedMutexGuard};
 
 use crate::conference::events::{create_event_callback, wire_event_channel};
 use crate::conference::types::{
@@ -76,106 +78,183 @@ impl JsConferenceRoom {
     }
 }
 
+/// Takes the place at the room lock now, on the calling thread, and returns the future that
+/// waits for the guard. Tokio's mutex hands the lock out in the order of the first poll, so
+/// calls on one room run in call order even when the caller does not await them. The calls were
+/// serialised by this lock before, so nothing new can block.
+fn enqueue_lock(
+    room: &Arc<Mutex<Room>>,
+) -> impl std::future::Future<Output = OwnedMutexGuard<Room>> + Send + 'static {
+    let mut lock = Box::pin(Arc::clone(room).lock_owned());
+    let mut cx = Context::from_waker(Waker::noop());
+    // A pending first poll keeps the place in the queue; the real waker is set by the next poll.
+    let ready = match lock.as_mut().poll(&mut cx) {
+        Poll::Ready(guard) => Some(guard),
+        Poll::Pending => None,
+    };
+    async move {
+        match ready {
+            Some(guard) => guard,
+            None => lock.await,
+        }
+    }
+}
+
 #[napi]
 impl JsConferenceRoom {
     /// Returns participant summaries for admin/list APIs.
-    #[napi]
-    pub async fn list_participants(&self) -> Result<Vec<JsParticipantInfo>> {
-        let room = self.inner.lock().await;
-        Ok(room
-            .list_participants()
-            .into_iter()
-            .map(JsParticipantInfo::from)
-            .collect())
+    /// Calls on one room take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<Array<JsParticipantInfo>>")]
+    pub fn list_participants(&self, env: Env) -> Result<JsObject> {
+        let lock = enqueue_lock(&self.inner);
+        env.execute_tokio_future(
+            async move {
+                let room = lock.await;
+                Ok(room
+                    .list_participants()
+                    .into_iter()
+                    .map(JsParticipantInfo::from)
+                    .collect::<Vec<_>>())
+            },
+            |_env, participants| Ok(participants),
+        )
     }
 
     /// Mutes a participant globally or for one listener.
-    #[napi]
-    pub async fn mute_participant(&self, target_id: String, options: JsMuteOptions) -> Result<()> {
-        self.inner
-            .lock()
-            .await
-            .mute_participant(
-                &target_id,
-                options.scope.into(),
-                options.listener_id.as_deref(),
-            )
-            .await
-            .map_err(conference_err)
+    /// Calls on one room take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn mute_participant(
+        &self,
+        env: Env,
+        target_id: String,
+        options: JsMuteOptions,
+    ) -> Result<JsObject> {
+        let lock = enqueue_lock(&self.inner);
+        env.execute_tokio_future(
+            async move {
+                lock.await
+                    .mute_participant(
+                        &target_id,
+                        options.scope.into(),
+                        options.listener_id.as_deref(),
+                    )
+                    .await
+                    .map_err(conference_err)
+            },
+            |env, ()| env.get_undefined(),
+        )
     }
 
     /// Unmutes a participant globally or for one listener.
-    #[napi]
-    pub async fn unmute_participant(
+    /// Calls on one room take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn unmute_participant(
         &self,
+        env: Env,
         target_id: String,
         options: JsMuteOptions,
-    ) -> Result<()> {
-        self.inner
-            .lock()
-            .await
-            .unmute_participant(
-                &target_id,
-                options.scope.into(),
-                options.listener_id.as_deref(),
-            )
-            .await
-            .map_err(conference_err)
+    ) -> Result<JsObject> {
+        let lock = enqueue_lock(&self.inner);
+        env.execute_tokio_future(
+            async move {
+                lock.await
+                    .unmute_participant(
+                        &target_id,
+                        options.scope.into(),
+                        options.listener_id.as_deref(),
+                    )
+                    .await
+                    .map_err(conference_err)
+            },
+            |env, ()| env.get_undefined(),
+        )
     }
 
     /// Enables or disables room-wide mixing.
-    #[napi]
-    pub async fn set_mixing_enabled(&self, enabled: bool) -> Result<()> {
-        self.inner.lock().await.set_mixing_enabled(enabled).await;
-        Ok(())
-    }
-
-    /// Returns whether room-wide mixing is enabled.
-    #[napi]
-    pub async fn is_mixing_enabled(&self) -> Result<bool> {
-        Ok(self.inner.lock().await.mixing_enabled().await)
-    }
-
-    /// Removes a participant with an optional kick reason.
-    #[napi]
-    pub async fn kick_participant(
-        &self,
-        participant_id: String,
-        reason: Option<String>,
-    ) -> Result<()> {
-        self.inner
-            .lock()
-            .await
-            .kick_participant(&participant_id, reason.as_deref())
-            .await
-            .map_err(conference_err)
-    }
-
-    /// Routes a JSON signaling payload through the room.
-    #[napi]
-    pub async fn handle_signaling_message(&self, json: String) -> Result<String> {
-        let msg = SignalingMessage::from_json(&json).map_err(conference_err)?;
-        let responses = self
-            .inner
-            .lock()
-            .await
-            .handle_signaling(msg)
-            .await
-            .map_err(conference_err)?;
-        serde_json::to_string(&responses).map_err(|err| {
-            Error::from_reason(format!("failed to serialize signaling response: {err}"))
+    /// Calls on one room take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn set_mixing_enabled(&self, env: Env, enabled: bool) -> Result<JsObject> {
+        env.execute_tokio_future(self.ordered_set_mixing_enabled(enabled), |env, ()| {
+            env.get_undefined()
         })
     }
 
-    /// Closes all participants and clears room state.
-    #[napi]
-    pub async fn close(&self) -> Result<()> {
-        self.inner
-            .lock()
-            .await
-            .close()
-            .await
+    fn ordered_set_mixing_enabled(
+        &self,
+        enabled: bool,
+    ) -> impl std::future::Future<Output = Result<()>> + Send + 'static {
+        let lock = enqueue_lock(&self.inner);
+        async move {
+            lock.await.set_mixing_enabled(enabled).await;
+            Ok(())
+        }
+    }
+
+    /// Returns whether room-wide mixing is enabled.
+    /// Calls on one room take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<boolean>")]
+    pub fn is_mixing_enabled(&self, env: Env) -> Result<JsObject> {
+        let lock = enqueue_lock(&self.inner);
+        env.execute_tokio_future(
+            async move { Ok(lock.await.mixing_enabled().await) },
+            |_env, enabled| Ok(enabled),
+        )
+    }
+
+    /// Removes a participant with an optional kick reason.
+    /// Calls on one room take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn kick_participant(
+        &self,
+        env: Env,
+        participant_id: String,
+        reason: Option<String>,
+    ) -> Result<JsObject> {
+        let lock = enqueue_lock(&self.inner);
+        env.execute_tokio_future(
+            async move {
+                lock.await
+                    .kick_participant(&participant_id, reason.as_deref())
+                    .await
+                    .map_err(conference_err)
+            },
+            |env, ()| env.get_undefined(),
+        )
+    }
+
+    /// Routes a JSON signaling payload through the room.
+    /// Calls on one room take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<string>")]
+    pub fn handle_signaling_message(&self, env: Env, json: String) -> Result<JsObject> {
+        // Invalid JSON rejects at once and takes no place in the queue.
+        let queued = SignalingMessage::from_json(&json)
             .map_err(conference_err)
+            .map(|msg| (msg, enqueue_lock(&self.inner)));
+        env.execute_tokio_future(
+            async move {
+                let (msg, lock) = queued?;
+                let responses = lock
+                    .await
+                    .handle_signaling(msg)
+                    .await
+                    .map_err(conference_err)?;
+                serde_json::to_string(&responses).map_err(|err| {
+                    Error::from_reason(format!("failed to serialize signaling response: {err}"))
+                })
+            },
+            |_env, response| Ok(response),
+        )
+    }
+
+    /// Closes all participants and clears room state.
+    /// Calls on one room take effect in call order, also when they are not awaited.
+    #[napi(ts_return_type = "Promise<void>")]
+    pub fn close(&self, env: Env) -> Result<JsObject> {
+        let lock = enqueue_lock(&self.inner);
+        env.execute_tokio_future(
+            async move { lock.await.close().await.map_err(conference_err) },
+            |env, ()| env.get_undefined(),
+        )
     }
 
     /// Registers a callback for participant joined events.
@@ -321,5 +400,42 @@ impl JsConferenceRoom {
         )?;
         wire_event_channel(rx, tsfn);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use node_webrtc_rust_conference::RoomConfig;
+
+    fn room() -> (JsConferenceRoom, Arc<Mutex<Room>>) {
+        let inner = Arc::new(Mutex::new(Room::new("order", RoomConfig::default())));
+        (
+            JsConferenceRoom::new("order".into(), Arc::clone(&inner)),
+            inner,
+        )
+    }
+
+    /// The room lock is held by the test while both calls are made and polled once, the second
+    /// call first. The call made first must still run first.
+    #[tokio::test]
+    async fn unawaited_mixing_toggles_apply_in_call_order() {
+        let (js, inner) = room();
+        let held = inner.lock().await;
+        let f1 = js.ordered_set_mixing_enabled(false);
+        let f2 = js.ordered_set_mixing_enabled(true);
+        let (mut f1, mut f2) = (Box::pin(f1), Box::pin(f2));
+        let mut cx = Context::from_waker(Waker::noop());
+        // The polls run in the wrong order: only the call order can put `f1` first.
+        assert!(f2.as_mut().poll(&mut cx).is_pending());
+        assert!(f1.as_mut().poll(&mut cx).is_pending());
+        drop(held);
+        let (r1, r2) = tokio::join!(f1, f2);
+        r1.unwrap();
+        r2.unwrap();
+        assert!(
+            inner.lock().await.mixing_enabled().await,
+            "the second call must win"
+        );
     }
 }

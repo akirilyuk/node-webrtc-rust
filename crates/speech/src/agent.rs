@@ -98,6 +98,40 @@ const STOP_STEP_WAIT_MS: u64 = 2_000;
 /// next suspension, normally within microseconds).
 const STOP_PUMP_WAIT_MS: u64 = 500;
 
+/// The STT result pump of one session.
+struct SttPump {
+    join: tokio::task::JoinHandle<()>,
+    /// Set when the pump no longer belongs to a running session: by `stop()` once a poll has
+    /// outlived the wait for it, and when `start` replaces a pump. A poll that still runs then
+    /// drops its result instead of applying it to the next session. A result applied while
+    /// `stop()` waits is kept. Read under the `inner` lock.
+    ended: Arc<AtomicBool>,
+}
+
+impl SttPump {
+    /// Aborts a pump that is replaced: whatever it still holds is dropped.
+    fn abort(&self) {
+        self.ended.store(true, Ordering::SeqCst);
+        self.join.abort();
+    }
+}
+
+/// An STT config update between [`VoiceAgent::begin_update_stt_config`] and
+/// [`VoiceAgent::finish_update_stt_config`]: the actor's answer to the swap, `None` when there is
+/// nothing to wait for.
+#[doc(hidden)]
+#[must_use = "pass it to finish_update_stt_config"]
+pub struct PendingSttSwap(Option<oneshot::Receiver<SpeechResult<()>>>);
+
+/// One TTS drain worker.
+struct TtsDrainWorker {
+    join: tokio::task::JoinHandle<()>,
+    /// Set by `stop()` when the worker did not end within its bound: it may leave the PCM writer
+    /// inside the next session, where it must do nothing. Written and read under the `inner`
+    /// lock.
+    retired: Arc<AtomicBool>,
+}
+
 /// Decrements `tts_worker_tasks_alive` on task exit (including abort).
 struct TtsWorkerAliveGuard(Arc<AtomicUsize>);
 
@@ -740,8 +774,12 @@ pub struct VoiceAgent {
     stt_provider: std::sync::Mutex<Option<Box<dyn SttProvider>>>,
     /// The per-agent STT actor, spawned by `start`. It is the only caller of the provider.
     stt_actor: std::sync::Mutex<Option<Arc<SttActorHandle>>>,
+    /// Raised with every `config.stt` an update wrote while there was no actor, under the `inner`
+    /// lock. `stop()` compares it, so a config the ended session applied does not replace one that
+    /// was set while it waited.
+    stt_config_updates_without_actor: AtomicU64,
     /// Applies the actor's results to utterance records (holds only a `Weak<VoiceAgent>`).
-    stt_pump: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    stt_pump: std::sync::Mutex<Option<SttPump>>,
     /// Serialises one whole `process_inbound_pcm` call, one pumped STT result, one C1/C2 ticker
     /// check and the state-changing parts of host APIs. Lock order: step, then `inner`.
     utterance_step: Mutex<()>,
@@ -791,7 +829,7 @@ pub struct VoiceAgent {
     /// the provider itself before synthesis.
     tts_configured: AtomicBool,
     tts_drain_wake: Arc<Notify>,
-    tts_drain_worker: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    tts_drain_worker: Arc<Mutex<Option<TtsDrainWorker>>>,
     tts_synthesis_queue: Arc<Mutex<VecDeque<TtsSynthesisJob>>>,
     /// The job the synthesis worker has dequeued but not started yet (it is awaiting the
     /// pre-synthesis hook or the LID wait). Only read or written while holding
@@ -1027,6 +1065,7 @@ impl VoiceAgent {
             })),
             stt_provider: std::sync::Mutex::new(stt),
             stt_actor: std::sync::Mutex::new(None),
+            stt_config_updates_without_actor: AtomicU64::new(0),
             stt_pump: std::sync::Mutex::new(None),
             utterance_step: Mutex::new(()),
             stt_ready_wait_override_ms: AtomicU64::new(0),
@@ -1248,28 +1287,77 @@ impl VoiceAgent {
 
     /// Queue a new STT vendor config; applies after the current utterance finalizes (or immediately when idle).
     pub async fn update_stt_config(&self, config: SttConfig) -> SpeechResult<()> {
+        let swap = self.begin_update_stt_config(config).await?;
+        self.finish_update_stt_config(swap).await
+    }
+
+    /// First half of [`update_stt_config`](Self::update_stt_config): queues the config and, when no
+    /// utterance is in progress, sends the swap to the STT actor (or swaps the provider of an agent
+    /// that is not started). Never waits for a vendor.
+    #[doc(hidden)]
+    pub async fn begin_update_stt_config(&self, config: SttConfig) -> SpeechResult<PendingSttSwap> {
         let apply_now = {
             let mut inner = self.inner.lock().await;
             inner.pending_stt_config = Some(config);
             !Self::utterance_in_progress(&inner)
         };
         if apply_now {
-            self.apply_pending_stt_config_if_any().await?;
+            self.begin_pending_stt_swap().await
+        } else {
+            Ok(PendingSttSwap(None))
         }
+    }
+
+    /// Second half of [`update_stt_config`](Self::update_stt_config): waits (bounded) until the
+    /// actor has swapped the provider and the result was emitted.
+    #[doc(hidden)]
+    pub async fn finish_update_stt_config(&self, swap: PendingSttSwap) -> SpeechResult<()> {
+        let PendingSttSwap(Some(swap_rx)) = swap else {
+            return Ok(());
+        };
+        match tokio::time::timeout(std::time::Duration::from_millis(30_000), swap_rx).await {
+            Ok(Ok(result)) => result?,
+            Ok(Err(_)) => {
+                return Err(SpeechError::Stt(
+                    "stt actor stopped before the config swap finished".into(),
+                ))
+            }
+            Err(_) => return Err(SpeechError::Stt("stt config swap timed out".into())),
+        }
+        // `stt_config_updated` is emitted by the result pump; wait until it ran.
+        let _ = self
+            .wait_stt_idle(std::time::Duration::from_millis(5_000))
+            .await;
         Ok(())
     }
 
-    /// Queue a new TTS vendor config; applies before the next synthesis job.
+    /// Queue a new TTS vendor config; applies before the next synthesis job. With
+    /// `cancel_inflight`, every send called before this call is cancelled.
     pub async fn update_tts_config(
         &self,
         config: TtsConfig,
         options: UpdateTtsConfigOptions,
     ) -> SpeechResult<()> {
-        if options.cancel_inflight {
-            self.cancel_pending_tts_synthesis().await;
-            self.flush_tts().await?;
-        }
+        let cut = options.cancel_inflight.then(|| self.begin_flush_tts());
+        self.update_tts_config_from(config, cut).await
+    }
+
+    /// [`update_tts_config`](Self::update_tts_config) with a flush cut taken earlier with
+    /// [`begin_flush_tts`](Self::begin_flush_tts) (`None`: nothing is cancelled). Sends called
+    /// after the cut was taken stay queued; one whose synthesis has already started when this
+    /// runs is still cut off.
+    pub async fn update_tts_config_from(
+        &self,
+        config: TtsConfig,
+        cut: Option<TtsFlushCut>,
+    ) -> SpeechResult<()> {
         self.inner.lock().await.pending_tts_config = Some(config);
+        if let Some(cut) = cut {
+            // Unlike `flush_tts_from`, the queued replies end before the one that plays.
+            let dropped = self.cancel_pending_tts_synthesis_collect_before(cut).await;
+            self.emit_dropped_reply_ends(dropped);
+            self.flush_tts_playback().await;
+        }
         Ok(())
     }
 
@@ -1811,42 +1899,34 @@ impl VoiceAgent {
 
     /// Applies a queued STT config and waits (bounded) until the actor swapped the provider.
     async fn apply_pending_stt_config_if_any(&self) -> SpeechResult<()> {
+        let swap = self.begin_pending_stt_swap().await?;
+        self.finish_update_stt_config(swap).await
+    }
+
+    /// Sends a queued STT config to the actor, or swaps the provider when the agent has no actor.
+    async fn begin_pending_stt_swap(&self) -> SpeechResult<PendingSttSwap> {
         if self.actor().is_none() {
             // Not started yet: swap the provider the actor will receive at `start`.
             let config = self.inner.lock().await.pending_stt_config.take();
             let Some(config) = config else {
-                return Ok(());
+                return Ok(PendingSttSwap(None));
             };
             let session_ctx = self.inner.lock().await.otel.session_context.clone();
             let new_stt = self.registry.create_stt(&config)?;
             new_stt.bind_session_context(&session_ctx);
             *self.stt_provider.lock().unwrap_or_else(|e| e.into_inner()) = Some(new_stt);
-            self.inner.lock().await.config.stt = Some(config.clone());
-            self.emit(SpeechEvent::stt_config_updated(&config));
-            return Ok(());
-        }
-        let swap_rx = {
-            let _step = self.utterance_step.lock().await;
-            let mut inner = self.inner.lock().await;
-            self.send_pending_swap(&mut inner)
-        };
-        let Some(swap_rx) = swap_rx else {
-            return Ok(());
-        };
-        match tokio::time::timeout(std::time::Duration::from_millis(30_000), swap_rx).await {
-            Ok(Ok(result)) => result?,
-            Ok(Err(_)) => {
-                return Err(SpeechError::Stt(
-                    "stt actor stopped before the config swap finished".into(),
-                ))
+            {
+                let mut inner = self.inner.lock().await;
+                inner.config.stt = Some(config.clone());
+                self.stt_config_updates_without_actor
+                    .fetch_add(1, Ordering::SeqCst);
             }
-            Err(_) => return Err(SpeechError::Stt("stt config swap timed out".into())),
+            self.emit(SpeechEvent::stt_config_updated(&config));
+            return Ok(PendingSttSwap(None));
         }
-        // `stt_config_updated` is emitted by the result pump; wait until it ran.
-        let _ = self
-            .wait_stt_idle(std::time::Duration::from_millis(5_000))
-            .await;
-        Ok(())
+        let _step = self.utterance_step.lock().await;
+        let mut inner = self.inner.lock().await;
+        Ok(PendingSttSwap(self.send_pending_swap(&mut inner)))
     }
 
     /// Waits until every STT command sent before this call was processed by the STT actor and
@@ -2425,7 +2505,9 @@ impl VoiceAgent {
         // and it ends when the actor (which ends when the agent's handle is dropped) closes the
         // result channel.
         let weak = self.weak_self.clone();
-        let pump = tokio::spawn(async move {
+        let ended = Arc::new(AtomicBool::new(false));
+        let pump_ended = Arc::clone(&ended);
+        let join = tokio::spawn(async move {
             let mut results = results;
             while let Some(result) = results.recv().await {
                 let Some(agent) = weak.upgrade() else {
@@ -2439,14 +2521,14 @@ impl VoiceAgent {
                 if let Some(hook) = hook {
                     hook();
                 }
-                agent.handle_stt_result(result).await;
+                agent.handle_stt_result(result, &pump_ended).await;
             }
         });
         if let Some(previous) = self
             .stt_pump
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .replace(pump)
+            .replace(SttPump { join, ended })
         {
             previous.abort();
         }
@@ -2485,11 +2567,14 @@ impl VoiceAgent {
         if let Some(hook) = hook {
             hook().await;
         }
+        // Read before the actor is taken: an update that finds no actor raises it after this.
+        let updates_before = self.stt_config_updates_without_actor.load(Ordering::SeqCst);
         let actor = self
             .stt_actor
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        let actor_status = actor.as_ref().map(|actor| Arc::clone(&actor.status));
         if let Some(actor) = actor {
             let (done, stopped) = oneshot::channel();
             if actor.send(SttCommand::Stop { done })
@@ -2510,18 +2595,42 @@ impl VoiceAgent {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
+        let mut outlived = None;
         if let Some(pump) = pump {
-            pump.abort();
+            pump.join.abort();
             // The abort does not interrupt a poll that is already running: wait until it ended, so
-            // the result it holds is not applied to the state `stop` resets next.
-            if tokio::time::timeout(std::time::Duration::from_millis(STOP_PUMP_WAIT_MS), pump)
-                .await
-                .is_err()
+            // the result it holds is applied before `stop` resets the state. Only a poll that
+            // outlives this wait drops its result (`SttPump::ended`, set below).
+            if tokio::time::timeout(
+                std::time::Duration::from_millis(STOP_PUMP_WAIT_MS),
+                pump.join,
+            )
+            .await
+            .is_err()
             {
                 eprintln!("[speech] stt result pump did not end within {STOP_PUMP_WAIT_MS} ms");
+                outlived = Some(pump.ended);
             }
         }
-        self.inner.lock().await.closing.clear();
+        let mut inner = self.inner.lock().await;
+        if let Some(ended) = outlived {
+            ended.store(true, Ordering::SeqCst);
+        }
+        // The swap the session applied last, also when the pump did not handle its result: the next
+        // session starts with its config, unless a newer one was set since the actor was taken.
+        let applied = actor_status.and_then(|status| {
+            status
+                .applied_config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+        });
+        let updated_since =
+            self.stt_config_updates_without_actor.load(Ordering::SeqCst) != updates_before;
+        if let (Some(config), false) = (applied, updated_since) {
+            inner.config.stt = Some(config);
+        }
+        inner.closing.clear();
     }
 
     async fn ensure_tts_drain_worker(&self) {
@@ -2633,7 +2742,10 @@ impl VoiceAgent {
         self.tts_workers_shutdown_wake.notify_waiters();
 
         let synth = self.tts_synthesis_worker.lock().await.take();
-        let drain = self.tts_drain_worker.lock().await.take();
+        let (drain, drain_retired) = match self.tts_drain_worker.lock().await.take() {
+            Some(worker) => (Some(worker.join), Some(worker.retired)),
+            None => (None, None),
+        };
         // Join in parallel so drain pacing cannot stall synthesis join (and vice versa).
         let (synth_join, drain_join) = tokio::join!(
             Self::join_tts_worker_bounded(synth, "synthesis", &self.tts_shutdown_unhealthy),
@@ -2642,7 +2754,13 @@ impl VoiceAgent {
         if !synth_join || !drain_join {
             // An aborted worker cannot end the playback it was in: clear the speaking state
             // here, so the next session does not start with the agent speaking.
-            Self::end_agent_speaking_inner(&self.inner, false).await;
+            let mut inner = self.inner.lock().await;
+            if !drain_join {
+                if let Some(retired) = drain_retired {
+                    retired.store(true, Ordering::SeqCst);
+                }
+            }
+            Self::end_agent_speaking_locked(&mut inner, false);
         }
 
         {
@@ -3265,7 +3383,7 @@ impl VoiceAgent {
         tts: &Arc<Mutex<Option<Box<dyn TtsProvider>>>>,
         tts_buffer: &TtsBuffer,
         tts_drain_wake: &Arc<Notify>,
-        tts_drain_worker: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+        tts_drain_worker: &Arc<Mutex<Option<TtsDrainWorker>>>,
         inner: &Arc<Mutex<AgentInner>>,
         event_bus: &SpeechEventBus,
         synthesis_epoch: &Arc<AtomicU64>,
@@ -3341,7 +3459,7 @@ impl VoiceAgent {
         tts: &Arc<Mutex<Option<Box<dyn TtsProvider>>>>,
         tts_buffer: &TtsBuffer,
         tts_drain_wake: &Arc<Notify>,
-        tts_drain_worker: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+        tts_drain_worker: &Arc<Mutex<Option<TtsDrainWorker>>>,
         inner: &Arc<Mutex<AgentInner>>,
         event_bus: &SpeechEventBus,
         synthesis_epoch: &Arc<AtomicU64>,
@@ -3468,7 +3586,7 @@ impl VoiceAgent {
         tts: &Arc<Mutex<Option<Box<dyn TtsProvider>>>>,
         tts_buffer: &TtsBuffer,
         tts_drain_wake: &Arc<Notify>,
-        tts_drain_worker: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+        tts_drain_worker: &Arc<Mutex<Option<TtsDrainWorker>>>,
         inner: &Arc<Mutex<AgentInner>>,
         event_bus: &SpeechEventBus,
         synthesis_epoch: &Arc<AtomicU64>,
@@ -3835,7 +3953,7 @@ impl VoiceAgent {
 
     #[allow(clippy::too_many_arguments)] // shared handles of the TTS worker, kept as plain params (hot path)
     async fn ensure_tts_drain_worker_shared(
-        slot: &Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+        slot: &Arc<Mutex<Option<TtsDrainWorker>>>,
         wake: &Arc<Notify>,
         tts_buffer: &TtsBuffer,
         inner: &Arc<Mutex<AgentInner>>,
@@ -3864,7 +3982,10 @@ impl VoiceAgent {
         let weak_self = weak_self.clone();
         let tts_synthesis_busy = Arc::clone(tts_synthesis_busy);
         let tts_synthesis_queue = Arc::clone(tts_synthesis_queue);
-        *guard = Some(tokio::spawn(async move {
+        let retired = Arc::new(AtomicBool::new(false));
+        let worker_retired = Arc::clone(&retired);
+        let join = tokio::spawn(async move {
+            let retired = worker_retired;
             let _alive_guard = TtsWorkerAliveGuard::enter(&alive);
             loop {
                 tokio::select! {
@@ -3878,7 +3999,10 @@ impl VoiceAgent {
                         }
                     } => {}
                 }
-                if shutdown.load(Ordering::SeqCst) || weak_self.strong_count() == 0 {
+                if shutdown.load(Ordering::SeqCst)
+                    || retired.load(Ordering::SeqCst)
+                    || weak_self.strong_count() == 0
+                {
                     break;
                 }
                 if let Err(error) = VoiceAgent::run_tts_drain(
@@ -3888,6 +4012,7 @@ impl VoiceAgent {
                     &weak_self,
                     &tts_synthesis_busy,
                     &tts_synthesis_queue,
+                    &retired,
                 )
                 .await
                 {
@@ -3898,28 +4023,37 @@ impl VoiceAgent {
                         &inner,
                         &event_bus,
                         message,
+                        Some(&retired),
                     )
                     .await;
                 }
-                if shutdown.load(Ordering::SeqCst) {
+                if shutdown.load(Ordering::SeqCst) || retired.load(Ordering::SeqCst) {
                     break;
                 }
             }
-        }));
+        });
+        *guard = Some(TtsDrainWorker { join, retired });
     }
 
     /// Flush buffered TTS, reset speaking state, emit error (+ speaking_end when needed), and
     /// publish a failure generation so blocking waiters observe the original error.
+    /// `retired`: flag of the drain worker whose write failed; once it is set, that playback
+    /// belongs to an ended session and nothing is done.
     async fn abort_tts_playback_failure(
         tts_buffer: &TtsBuffer,
         inner: &Arc<Mutex<AgentInner>>,
         event_bus: &SpeechEventBus,
         message: impl Into<String>,
+        retired: Option<&AtomicBool>,
     ) {
         let message = message.into();
         // Record failure before clearing idle flags so waiters never treat abort as success.
         let emit_speaking_end = {
             let mut guard = inner.lock().await;
+            if retired.is_some_and(|retired| retired.load(Ordering::SeqCst)) {
+                voice_debug("TTS drain error of an ended session dropped");
+                return;
+            }
             guard.tts_playback_failure_gen = guard.tts_playback_failure_gen.wrapping_add(1);
             guard.tts_playback_last_error = Some(message.clone());
             let was_speaking = guard.agent_speaking;
@@ -3978,7 +4112,7 @@ impl VoiceAgent {
             }
             if Instant::now() >= deadline {
                 let message = "timed out waiting for TTS job playback";
-                Self::abort_tts_playback_failure(tts_buffer, inner, event_bus, message).await;
+                Self::abort_tts_playback_failure(tts_buffer, inner, event_bus, message, None).await;
                 return Err(SpeechError::Internal(message.into()));
             }
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -4100,6 +4234,13 @@ impl VoiceAgent {
     /// [`begin_flush_tts`](Self::begin_flush_tts).
     pub async fn flush_tts_from(&self, cut: TtsFlushCut) -> SpeechResult<()> {
         let dropped = self.cancel_pending_tts_synthesis_collect_before(cut).await;
+        self.flush_tts_playback().await;
+        self.emit_dropped_reply_ends(dropped);
+        Ok(())
+    }
+
+    /// Flushes the buffered audio and ends the playback of a [`flush_tts_from`](Self::flush_tts_from).
+    async fn flush_tts_playback(&self) {
         let barge_in = {
             let inner = self.inner.lock().await;
             inner.config.vad.barge_in.clone()
@@ -4117,8 +4258,6 @@ impl VoiceAgent {
                 self.emit(SpeechEvent::agent_speaking_end());
             }
         }
-        self.emit_dropped_reply_ends(dropped);
-        Ok(())
     }
 
     /// Non-blocking poll for stream-mode event delivery (NAPI / TS `speechEvents()`).
@@ -7701,7 +7840,7 @@ impl VoiceAgent {
     }
 
     /// The Live record whose terminal event `result` will emit, if any.
-    async fn terminal_key_of(&self, result: &SttResult) -> Option<u64> {
+    async fn terminal_key_of(&self, result: &SttResult, ended: &AtomicBool) -> Option<u64> {
         match result {
             SttResult::Transcript {
                 key,
@@ -7709,6 +7848,9 @@ impl VoiceAgent {
                 ..
             } => {
                 let mut inner = self.inner.lock().await;
+                if ended.load(Ordering::SeqCst) {
+                    return None;
+                }
                 let key = Self::resolve_transcript_target(&mut inner, *key).ok()?;
                 inner
                     .stt_record_ref(key)
@@ -7727,11 +7869,12 @@ impl VoiceAgent {
         }
     }
 
-    /// Applies one result of the STT actor, in the order the actor produced the results.
-    async fn handle_stt_result(&self, result: SttResult) {
+    /// Applies one result of the STT actor, in the order the actor produced the results. `ended`
+    /// is the flag of the pump that took it (see [`SttPump`]).
+    async fn handle_stt_result(&self, result: SttResult, ended: &AtomicBool) {
         // A result that ends an utterance first waits for that utterance's LID gate, without
         // the step lock: the inbound path never waits for LID because of a slow vendor.
-        if let Some(key) = self.terminal_key_of(&result).await {
+        if let Some(key) = self.terminal_key_of(&result, ended).await {
             self.prepare_lid_before_close(key).await;
         }
         let _step = self.utterance_step.lock().await;
@@ -7740,20 +7883,41 @@ impl VoiceAgent {
                 key,
                 gen,
                 transcript,
-            } => self.apply_transcript_result(key, gen, transcript).await,
+            } => {
+                self.apply_transcript_result(key, gen, transcript, ended)
+                    .await
+            }
             SttResult::FinalizeDone { key, timed_out, .. } => {
                 self.apply_finalize_done(key, timed_out).await
             }
             SttResult::VendorError { message, .. } => {
-                if !self.inner.lock().await.stt_enabled {
-                    return;
+                {
+                    let inner = self.inner.lock().await;
+                    if ended.load(Ordering::SeqCst) {
+                        voice_debug("STT vendor error of an ended session dropped");
+                        return;
+                    }
+                    if !inner.stt_enabled {
+                        return;
+                    }
                 }
                 eprintln!("[voice] STT vendor error: {message}");
                 self.emit(SpeechEvent::error(format!("stt: {message}")));
             }
             SttResult::SwapApplied { config, result } => match result {
                 Ok(()) => {
-                    self.inner.lock().await.config.stt = Some(config.clone());
+                    {
+                        let mut inner = self.inner.lock().await;
+                        if ended.load(Ordering::SeqCst) {
+                            voice_debug("STT config swap of an ended session dropped");
+                            return;
+                        }
+                        // Without an actor `stop()` runs and sets this config itself, unless a
+                        // newer one was set meanwhile.
+                        if self.actor().is_some() {
+                            inner.config.stt = Some(config.clone());
+                        }
+                    }
                     self.emit(SpeechEvent::stt_config_updated(&config));
                 }
                 Err(error) => eprintln!("[speech] stt config swap failed: {error}"),
@@ -7764,11 +7928,21 @@ impl VoiceAgent {
         }
     }
 
-    async fn apply_transcript_result(&self, key: Option<u64>, gen: u64, transcript: SttTranscript) {
+    async fn apply_transcript_result(
+        &self,
+        key: Option<u64>,
+        gen: u64,
+        transcript: SttTranscript,
+        ended: &AtomicBool,
+    ) {
         let is_final = matches!(transcript, SttTranscript::Final(_));
         let kind = if is_final { "final" } else { "partial" };
         let target = {
             let mut inner = self.inner.lock().await;
+            if ended.load(Ordering::SeqCst) {
+                voice_debug(format!("STT {kind} of an ended session dropped"));
+                return;
+            }
             // STT disabled: results are ignored until it is enabled again.
             if !inner.stt_enabled {
                 return;
@@ -7988,9 +8162,13 @@ impl VoiceAgent {
         weak_self: &Weak<VoiceAgent>,
         _tts_synthesis_busy: &Arc<AtomicBool>,
         tts_synthesis_queue: &Arc<Mutex<VecDeque<TtsSynthesisJob>>>,
+        retired: &AtomicBool,
     ) -> SpeechResult<()> {
         let (writer, tts_out_tap) = {
             let guard = inner.lock().await;
+            if retired.load(Ordering::SeqCst) {
+                return Ok(());
+            }
             (
                 guard.pcm_writer.clone().ok_or(SpeechError::NotAttached)?,
                 guard.tts_out_tap.clone(),
@@ -8045,6 +8223,7 @@ impl VoiceAgent {
                 frames,
                 None,
                 tts_out_tap.as_ref(),
+                retired,
             )
             .await?
             {
@@ -8075,6 +8254,7 @@ impl VoiceAgent {
                 vec![(frame, duration_ms)],
                 Some(real_bytes),
                 tts_out_tap.as_ref(),
+                retired,
             )
             .await?
             {
@@ -8087,11 +8267,17 @@ impl VoiceAgent {
         drop(drain_hold);
         // A reply marked complete after its last frame was written ends here.
         if tts_buffer.current_generation().await == drain_generation {
-            Self::emit_reply_transitions(event_bus, tts_buffer.consume_played(0).await);
+            Self::emit_reply_transitions(
+                event_bus,
+                tts_buffer.consume_played(0, drain_generation).await,
+            );
         }
 
         if played_any && agent_start_emitted && !tts_buffer.is_producing().await {
-            if Self::end_agent_speaking_inner(inner, true).await {
+            let Some(ended) = Self::end_agent_speaking_of_worker(inner, retired, true).await else {
+                return Ok(());
+            };
+            if ended {
                 voice_debug("agent_speaking=false (TTS drained)");
                 event_bus.emit(SpeechEvent::agent_speaking_end());
             } else {
@@ -8121,6 +8307,7 @@ impl VoiceAgent {
                     silence_ms,
                     &mut pace,
                     tts_synthesis_queue,
+                    retired,
                 )
                 .await?;
             }
@@ -8143,6 +8330,7 @@ impl VoiceAgent {
         frames: Vec<(Bytes, u32)>,
         last_frame_real_bytes: Option<usize>,
         tts_out_tap: Option<&Arc<std::sync::Mutex<TtsOutTap>>>,
+        retired: &AtomicBool,
     ) -> SpeechResult<TtsDrainWrite> {
         let frame_count = frames.len();
         for (index, (frame, duration_ms)) in frames.into_iter().enumerate() {
@@ -8155,6 +8343,9 @@ impl VoiceAgent {
             if !*agent_start_emitted {
                 let (first_audio_ms, first_chunk_ms, sentence_case_adjusted) = {
                     let mut guard = inner.lock().await;
+                    if retired.load(Ordering::SeqCst) {
+                        return Ok(TtsDrainWrite::Stopped);
+                    }
                     let timing = guard.pending_first_audio.take();
                     let first_audio_ms = timing.map(|t| Self::elapsed_ms_u32(t.requested_at));
                     if let Some(ms) = first_audio_ms {
@@ -8209,12 +8400,19 @@ impl VoiceAgent {
 
             if tts_buffer.current_generation().await != drain_generation {
                 voice_debug("TTS drain stopped (barge-in flush)");
-                if Self::end_agent_speaking_inner(inner, false).await {
+                let Some(ended) = Self::end_agent_speaking_of_worker(inner, retired, false).await
+                else {
+                    return Ok(TtsDrainWrite::Stopped);
+                };
+                if ended {
                     event_bus.emit(SpeechEvent::agent_speaking_end());
                 }
                 if let Some(tap) = tts_out_tap {
                     tap.lock().unwrap_or_else(|e| e.into_inner()).finish(true);
                 }
+                return Ok(TtsDrainWrite::Stopped);
+            }
+            if Self::drain_worker_retired(inner, retired).await {
                 return Ok(TtsDrainWrite::Stopped);
             }
             let ledger_bytes = match last_frame_real_bytes {
@@ -8227,7 +8425,9 @@ impl VoiceAgent {
             writer(frame, duration_ms)?;
             Self::emit_reply_transitions(
                 event_bus,
-                tts_buffer.consume_played(ledger_bytes as u64).await,
+                tts_buffer
+                    .consume_played(ledger_bytes as u64, drain_generation)
+                    .await,
             );
             if !Self::pace_tts_drain_frame_while_running(
                 tts_buffer,
@@ -8244,7 +8444,11 @@ impl VoiceAgent {
                     return Ok(TtsDrainWrite::Stopped);
                 }
                 voice_debug("TTS drain stopped during frame pacing (barge-in flush / stop)");
-                if Self::end_agent_speaking_inner(inner, false).await {
+                let Some(ended) = Self::end_agent_speaking_of_worker(inner, retired, false).await
+                else {
+                    return Ok(TtsDrainWrite::Stopped);
+                };
+                if ended {
                     event_bus.emit(SpeechEvent::agent_speaking_end());
                 }
                 if let Some(tap) = tts_out_tap {
@@ -8266,6 +8470,7 @@ impl VoiceAgent {
         silence_ms: u32,
         pace: &mut TtsDrainPaceState,
         tts_synthesis_queue: &Arc<Mutex<VecDeque<TtsSynthesisJob>>>,
+        retired: &AtomicBool,
     ) -> SpeechResult<()> {
         let frame_count = silence_ms.div_ceil(20);
         let silent = Bytes::from(vec![0_u8; STEREO_FRAME_20MS_BYTES]);
@@ -8294,6 +8499,9 @@ impl VoiceAgent {
             // write, so there is no catch-up burst.
             if Self::next_tts_work_pending(tts_buffer, tts_synthesis_queue).await {
                 voice_debug("post-TTS silence stopped (next utterance queued)");
+                return Ok(());
+            }
+            if Self::drain_worker_retired(inner, retired).await {
                 return Ok(());
             }
             writer(silent.clone(), 20)?;
@@ -8329,17 +8537,46 @@ impl VoiceAgent {
         inner: &Arc<Mutex<AgentInner>>,
         arm_stt_hold_after_playback: bool,
     ) -> bool {
-        let mut guard = inner.lock().await;
-        let was_speaking = guard.agent_speaking;
-        Self::clear_pending_first_audio(&mut guard);
-        guard.agent_speaking = false;
-        guard.agent_speaking_since = None;
-        guard.barge_awaiting_stt_partial = false;
-        guard.stt_barge_fired_this_agent_playback = false;
+        Self::end_agent_speaking_locked(&mut *inner.lock().await, arm_stt_hold_after_playback)
+    }
+
+    fn end_agent_speaking_locked(
+        inner: &mut AgentInner,
+        arm_stt_hold_after_playback: bool,
+    ) -> bool {
+        let was_speaking = inner.agent_speaking;
+        Self::clear_pending_first_audio(inner);
+        inner.agent_speaking = false;
+        inner.agent_speaking_since = None;
+        inner.barge_awaiting_stt_partial = false;
+        inner.stt_barge_fired_this_agent_playback = false;
         if arm_stt_hold_after_playback {
-            Self::arm_stt_hold_if_idle(&mut guard);
+            Self::arm_stt_hold_if_idle(inner);
         }
         was_speaking
+    }
+
+    /// Like [`end_agent_speaking_inner`](Self::end_agent_speaking_inner), called by a drain worker
+    /// for its own playback. `None`, and nothing changed, when the worker is retired.
+    async fn end_agent_speaking_of_worker(
+        inner: &Arc<Mutex<AgentInner>>,
+        retired: &AtomicBool,
+        arm_stt_hold_after_playback: bool,
+    ) -> Option<bool> {
+        let mut guard = inner.lock().await;
+        if retired.load(Ordering::SeqCst) {
+            voice_debug("TTS drain worker of an ended session stopped");
+            return None;
+        }
+        Some(Self::end_agent_speaking_locked(
+            &mut guard,
+            arm_stt_hold_after_playback,
+        ))
+    }
+
+    async fn drain_worker_retired(inner: &Arc<Mutex<AgentInner>>, retired: &AtomicBool) -> bool {
+        let _inner = inner.lock().await;
+        retired.load(Ordering::SeqCst)
     }
 
     /// Real-time pacing between PCM frames; returns false when flushed (barge-in) or stopped.

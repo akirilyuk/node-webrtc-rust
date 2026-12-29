@@ -747,21 +747,45 @@ export interface JsUpdateTtsOptions {
 export declare function version(): string
 /** One conference room with participant and mixing controls. */
 export declare class JsConferenceRoom {
-  /** Returns participant summaries for admin/list APIs. */
+  /**
+   * Returns participant summaries for admin/list APIs.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   listParticipants(): Promise<Array<JsParticipantInfo>>
-  /** Mutes a participant globally or for one listener. */
+  /**
+   * Mutes a participant globally or for one listener.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   muteParticipant(targetId: string, options: JsMuteOptions): Promise<void>
-  /** Unmutes a participant globally or for one listener. */
+  /**
+   * Unmutes a participant globally or for one listener.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   unmuteParticipant(targetId: string, options: JsMuteOptions): Promise<void>
-  /** Enables or disables room-wide mixing. */
+  /**
+   * Enables or disables room-wide mixing.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   setMixingEnabled(enabled: boolean): Promise<void>
-  /** Returns whether room-wide mixing is enabled. */
+  /**
+   * Returns whether room-wide mixing is enabled.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   isMixingEnabled(): Promise<boolean>
-  /** Removes a participant with an optional kick reason. */
+  /**
+   * Removes a participant with an optional kick reason.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   kickParticipant(participantId: string, reason?: string | undefined | null): Promise<void>
-  /** Routes a JSON signaling payload through the room. */
+  /**
+   * Routes a JSON signaling payload through the room.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   handleSignalingMessage(json: string): Promise<string>
-  /** Closes all participants and clears room state. */
+  /**
+   * Closes all participants and clears room state.
+   * Calls on one room take effect in call order, also when they are not awaited.
+   */
   close(): Promise<void>
   /** Registers a callback for participant joined events. */
   setOnParticipantJoined(callback: (...args: any[]) => any): void
@@ -1115,6 +1139,7 @@ export declare class JsVoiceAgent {
   /**
    * Multi-party listener: another agent's reply is (or is no longer) playing to this client;
    * barge-in gates treat it as this agent speaking.
+   * Calls of this method keep their order, also when not awaited, and do not wait for others.
    */
   setSharedReplyActive(active: boolean): Promise<void>
   /**
@@ -1134,11 +1159,15 @@ export declare class JsVoiceAgent {
   setOnSpeechEvent(callback: (...args: any[]) => any): void
   /** Processes one inbound PCM frame (48 kHz stereo) through VAD/STT. */
   processInboundPcm(data: Buffer, durationMs: number): Promise<void>
-  /** When `false`, inbound PCM still runs VAD but skips STT and user speech events. */
+  /**
+   * When `false`, inbound PCM still runs VAD but skips STT and user speech events.
+   * Calls take effect in call order, also when they are not awaited.
+   */
   setSttEnabled(enabled: boolean): Promise<void>
   /**
    * Switch spoken-language ID on or off for later utterances. Enabling needs
    * `languageId.modelPath` in the agent config.
+   * Calls take effect in call order, also when they are not awaited.
    */
   setLanguageIdEnabled(enabled: boolean): Promise<void>
   sttEnabled(): Promise<boolean>
@@ -1147,19 +1176,40 @@ export declare class JsVoiceAgent {
    * included). `user_utterance_split.fromStartMs` is on this clock.
    */
   inboundMediaMs(): Promise<number>
-  /** Apply a new STT config after the current utterance finalizes (or immediately when idle). */
+  /**
+   * Apply a new STT config after the current utterance finalizes (or immediately when idle).
+   * Calls take effect in call order, also when they are not awaited. When idle, the promise
+   * resolves once the new STT is in use; during an utterance it resolves once the config is
+   * queued. Later calls do not wait for the vendor before they start.
+   */
   updateStt(config: JsSttConfig): Promise<void>
-  /** Apply a new TTS config before the next synthesis job. */
+  /**
+   * Apply a new TTS config before the next synthesis job.
+   * Calls take effect in call order, also when they are not awaited. With `cancelInflight`,
+   * the sends called before this call are cancelled. Sends made after the call stay queued;
+   * one whose synthesis has already started when the update runs is still cut off.
+   */
   updateTts(config: JsTtsConfig, options?: JsUpdateTtsOptions | undefined | null): Promise<void>
-  /** Start a host STT hold: stop feeding/polling the current STT and buffer user PCM. */
+  /**
+   * Start a host STT hold: stop feeding/polling the current STT and buffer user PCM.
+   * Calls take effect in call order, also when they are not awaited.
+   */
   beginSttHold(options: JsBeginSttHoldOptions): Promise<void>
   /**
    * End the hold after `update_stt`; `replay` decodes held audio through the new STT.
    * Resolves with how the hold ended (`released_empty` when nothing was replayed).
+   * Starts after the earlier calls of the toggle queue, and holds up none of the later ones:
+   * await `releaseSttHold` before the next `beginSttHold` or `cancelSttHold`.
    */
   releaseSttHold(options: JsReleaseSttHoldOptions): Promise<JsSttHoldRelease>
-  /** Abort the hold: the old STT resumes and receives the buffered audio. */
+  /**
+   * Abort the hold: the old STT resumes and receives the buffered audio.
+   * Calls take effect in call order, also when they are not awaited.
+   */
   cancelSttHold(): Promise<void>
-  /** Re-transcribe the last utterance PCM on the current STT provider (after `update_stt`). */
+  /**
+   * Re-transcribe the last utterance PCM on the current STT provider (after `update_stt`).
+   * Starts after the earlier calls of the toggle queue and holds up none of the later ones.
+   */
   replayLastUtterance(): Promise<void>
 }

@@ -1,7 +1,7 @@
 //! Outbound TTS PCM buffer with flush support for barge-in.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -60,28 +60,37 @@ fn played_ms(played_bytes: u64) -> u32 {
 #[derive(Clone, Default)]
 pub struct TtsBuffer {
     inner: Arc<Mutex<TtsBufferInner>>,
-    /// True from the moment a chunk is handed to the drain worker through a [`TtsDrainHold`]
-    /// until that drain pass has finished writing it. Without it, `speaking` is false in the gap
+    /// Id of the [`TtsDrainHold`] that handed the last chunk to the drain worker, until that drain
+    /// pass has finished writing it; 0 = none. Without it, `speaking` is false in the gap
     /// between "last chunk popped" and "first frame written", so idle checks (blocking send,
     /// `wait_tts_playback_idle`) can return before any PCM is written.
-    held: Arc<AtomicBool>,
+    held: Arc<AtomicU64>,
+    /// Id of the last hold; ids start at 1.
+    last_hold_id: Arc<AtomicU64>,
 }
 
 /// One drain pass. Chunks popped through it count as in flight until it is dropped, so the
 /// hold cannot outlive the pass that owns the chunks (a plain [`TtsBuffer::pop_chunk`] never
-/// sets it).
-pub struct TtsDrainHold(TtsBuffer);
+/// sets it). Dropping it releases only its own mark: a pass that outlived a flush does not release
+/// the chunk of a newer one.
+pub struct TtsDrainHold {
+    buffer: TtsBuffer,
+    id: u64,
+}
 
 impl TtsDrainHold {
     /// Pop the next chunk and keep the buffer "speaking" until this guard is dropped.
     pub async fn pop_chunk(&self) -> Option<TtsAudioChunk> {
-        self.0.pop_chunk_marking(true).await
+        self.buffer.pop_chunk_marking(Some(self.id)).await
     }
 }
 
 impl Drop for TtsDrainHold {
     fn drop(&mut self) {
-        self.0.held.store(false, Ordering::SeqCst);
+        let _ = self
+            .buffer
+            .held
+            .compare_exchange(self.id, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
 }
 
@@ -196,8 +205,13 @@ impl TtsBuffer {
     /// reply and the head of the next is split between them. Bytes beyond the tagged entries
     /// (untagged audio) are ignored. An entry ends only when it is complete and fully played, so
     /// a progressive underrun never ends a reply early. `0` only reports finished replies.
-    pub async fn consume_played(&self, bytes: u64) -> Vec<ReplyTransition> {
+    /// `drain_generation` is the generation the drain pass started with: after a flush its bytes
+    /// belong to a reply that is gone, and nothing is booked or reported.
+    pub async fn consume_played(&self, bytes: u64, drain_generation: u64) -> Vec<ReplyTransition> {
         let mut inner = self.inner.lock().await;
+        if inner.generation != drain_generation {
+            return Vec::new();
+        }
         let mut remaining = bytes;
         let mut out = Vec::new();
         while let Some(head) = inner.reply_ledger.front_mut() {
@@ -282,7 +296,7 @@ impl TtsBuffer {
         inner.flushed_replies.extend(dropped);
         inner.speaking = false;
         inner.producing = false;
-        self.held.store(false, Ordering::SeqCst);
+        self.held.store(0, Ordering::SeqCst);
         inner.generation = inner.generation.wrapping_add(1);
         inner.flushed_generation = inner.generation;
         inner.generation
@@ -301,10 +315,10 @@ impl TtsBuffer {
     }
 
     pub async fn pop_chunk(&self) -> Option<TtsAudioChunk> {
-        self.pop_chunk_marking(false).await
+        self.pop_chunk_marking(None).await
     }
 
-    async fn pop_chunk_marking(&self, hold: bool) -> Option<TtsAudioChunk> {
+    async fn pop_chunk_marking(&self, hold: Option<u64>) -> Option<TtsAudioChunk> {
         let mut inner = self.inner.lock().await;
         let chunk = inner.queue.pop_front();
         // Clear `speaking` only when the drain worker finds nothing left to pop. Clearing it
@@ -315,8 +329,8 @@ impl TtsBuffer {
             inner.speaking = false;
         }
         // Set under the buffer lock so `is_speaking` never sees the chunk in neither place.
-        if hold && chunk.is_some() {
-            self.held.store(true, Ordering::SeqCst);
+        if let (Some(id), true) = (hold, chunk.is_some()) {
+            self.held.store(id, Ordering::SeqCst);
         }
         chunk
     }
@@ -324,14 +338,17 @@ impl TtsBuffer {
     /// Guard for one drain pass: chunks popped through it count as in flight even when the
     /// queue is empty and nothing is producing. Dropping it releases them.
     pub fn drain_hold(&self) -> TtsDrainHold {
-        TtsDrainHold(self.clone())
+        TtsDrainHold {
+            buffer: self.clone(),
+            id: self.last_hold_id.fetch_add(1, Ordering::SeqCst) + 1,
+        }
     }
 
     /// True when PCM is queued, synthesis is still producing chunks, **or** the drain worker
     /// holds a popped chunk it has not finished writing.
     pub async fn is_speaking(&self) -> bool {
         let inner = self.inner.lock().await;
-        inner.speaking || inner.producing || self.held.load(Ordering::SeqCst)
+        inner.speaking || inner.producing || self.held.load(Ordering::SeqCst) != 0
     }
 
     pub async fn pending_count(&self) -> usize {
@@ -407,6 +424,63 @@ mod tests {
         assert!(!buf.is_speaking().await);
     }
 
+    /// A drain pass that outlived a flush ends while a newer pass holds a chunk.
+    #[tokio::test]
+    async fn stale_hold_does_not_release_the_chunk_of_a_newer_hold() {
+        let buf = TtsBuffer::new();
+        buf.enqueue(vec![chunk(20)]).await;
+        let a = buf.drain_hold();
+        assert!(a.pop_chunk().await.is_some());
+        buf.flush().await;
+        buf.enqueue(vec![chunk(20)]).await;
+        let b = buf.drain_hold();
+        assert!(b.pop_chunk().await.is_some());
+        drop(a);
+        assert!(
+            buf.is_speaking().await,
+            "the newer pass still holds a chunk"
+        );
+        assert!(b.pop_chunk().await.is_none());
+        drop(b);
+        assert!(!buf.is_speaking().await);
+    }
+
+    /// Like above, once synthesis has ended: only the newer hold keeps the buffer speaking.
+    #[tokio::test]
+    async fn stale_hold_does_not_release_a_newer_hold_after_producing_ended() {
+        let buf = TtsBuffer::new();
+        buf.enqueue(vec![chunk(20)]).await;
+        let a = buf.drain_hold();
+        assert!(a.pop_chunk().await.is_some());
+        buf.flush().await;
+        buf.set_producing(true).await;
+        buf.enqueue(vec![chunk(20)]).await;
+        let b = buf.drain_hold();
+        assert!(b.pop_chunk().await.is_some());
+        buf.set_producing(false).await;
+        drop(a);
+        assert!(
+            buf.is_speaking().await,
+            "the newer pass still holds a chunk"
+        );
+        drop(b);
+        assert!(!buf.is_speaking().await);
+    }
+
+    /// A drain pass whose write was in flight during a flush books its frame after the next
+    /// reply was queued.
+    #[tokio::test]
+    async fn played_bytes_of_a_flushed_pass_are_not_booked_to_the_next_reply() {
+        let buf = TtsBuffer::new();
+        let a: Arc<str> = Arc::from("a");
+        let b: Arc<str> = Arc::from("b");
+        buf.enqueue_tagged(tagged(7680), Some((&a, None))).await;
+        let flushed_pass = buf.current_generation().await;
+        buf.flush().await;
+        buf.enqueue_tagged(tagged(7680), Some((&b, None))).await;
+        assert_eq!(buf.consume_played(3840, flushed_pass).await, vec![]);
+    }
+
     #[tokio::test]
     async fn flush_clears_producing() {
         let buf = TtsBuffer::new();
@@ -447,7 +521,7 @@ mod tests {
         buf.mark_reply_complete("b").await;
         // Two 3840-byte frames: the first is all of A's head, the second holds A's tail
         // (1160 bytes) and B's head (2680 bytes).
-        let first = buf.consume_played(3840).await;
+        let first = buf.consume_played(3840, 0).await;
         assert_eq!(
             first,
             vec![ReplyTransition::Started {
@@ -455,7 +529,7 @@ mod tests {
                 first_chunk_ms: Some(10)
             }]
         );
-        let second = buf.consume_played(3840).await;
+        let second = buf.consume_played(3840, 0).await;
         assert_eq!(
             second,
             vec![
@@ -482,12 +556,12 @@ mod tests {
         let buf = TtsBuffer::new();
         let a: Arc<str> = Arc::from("a");
         buf.enqueue_tagged(tagged(3840), Some((&a, None))).await;
-        let t = buf.consume_played(3840).await;
+        let t = buf.consume_played(3840, 0).await;
         assert_eq!(t.len(), 1, "start only while the reply is still producing");
         buf.enqueue_tagged(tagged(3840), Some((&a, None))).await;
-        assert!(buf.consume_played(3840).await.is_empty());
+        assert!(buf.consume_played(3840, 0).await.is_empty());
         buf.mark_reply_complete("a").await;
-        let end = buf.consume_played(0).await;
+        let end = buf.consume_played(0, 0).await;
         assert_eq!(
             end,
             vec![ReplyTransition::Ended {
@@ -502,7 +576,7 @@ mod tests {
     async fn untagged_audio_creates_no_ledger_entry() {
         let buf = TtsBuffer::new();
         buf.push_raw_pcm(Bytes::from(vec![0_u8; 3840]), 20).await;
-        assert!(buf.consume_played(3840).await.is_empty());
+        assert!(buf.consume_played(3840, 0).await.is_empty());
         assert!(buf.take_flushed_replies().await.is_empty());
     }
 
@@ -513,7 +587,7 @@ mod tests {
         let b: Arc<str> = Arc::from("b");
         buf.enqueue_tagged(tagged(19_200), Some((&a, None))).await;
         buf.enqueue_tagged(tagged(3840), Some((&b, None))).await;
-        let _ = buf.consume_played(9_600).await;
+        let _ = buf.consume_played(9_600, 0).await;
         buf.flush().await;
         let flushed = buf.take_flushed_replies().await;
         assert_eq!(
@@ -534,7 +608,7 @@ mod tests {
             ]
         );
         assert!(buf.take_flushed_replies().await.is_empty());
-        assert!(buf.consume_played(3840).await.is_empty());
+        assert!(buf.consume_played(3840, 1).await.is_empty());
     }
 
     #[tokio::test]
@@ -543,7 +617,7 @@ mod tests {
         let a: Arc<str> = Arc::from("a");
         buf.enqueue_tagged(tagged(38_400), Some((&a, None))).await;
         buf.enqueue_tagged(tagged(38_400), Some((&a, None))).await;
-        let _ = buf.consume_played(19_200).await;
+        let _ = buf.consume_played(19_200, 0).await;
         buf.flush().await;
         assert_eq!(
             buf.take_flushed_replies().await,
@@ -563,7 +637,7 @@ mod tests {
         buf.enqueue_tagged(tagged(38_400), Some((&a, None))).await;
         buf.enqueue_tagged(tagged(38_400), Some((&a, None))).await;
         buf.mark_reply_complete("a").await;
-        let _ = buf.consume_played(19_200).await;
+        let _ = buf.consume_played(19_200, 0).await;
         buf.flush().await;
         assert_eq!(
             buf.take_flushed_replies().await,
@@ -582,7 +656,7 @@ mod tests {
         let a: Arc<str> = Arc::from("a");
         buf.enqueue_tagged(tagged(38_400), Some((&a, None))).await;
         buf.mark_reply_complete("a").await;
-        let t = buf.consume_played(38_400).await;
+        let t = buf.consume_played(38_400, 0).await;
         assert_eq!(
             t.last(),
             Some(&ReplyTransition::Ended {

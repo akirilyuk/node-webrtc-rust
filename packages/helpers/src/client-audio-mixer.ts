@@ -382,6 +382,16 @@ type PeerMixState = {
   queueWasNonEmptyLastTick: boolean
   /** Consecutive active-window skips without a write. */
   consecutiveTtsSkips: number
+  /**
+   * Slots the current reply lost to stalls and to an empty queue; paid back with at most one
+   * extra frame per tick. An owed slot was never written, so frames written stay within the
+   * elapsed slots.
+   */
+  owedTtsSlots: number
+  /** A frame of the current reply was written and the stream has not ended since. */
+  ttsReplyOpen: boolean
+  /** A stall kept the reply active since its last frame; the next empty stall tick does not. */
+  ttsStallGraceUsed: boolean
   /** The native Rust pump owns this peer's outbound; the JS pump and `ttsQueue` stay unused. */
   nativePump: boolean
   /**
@@ -513,12 +523,18 @@ export class ClientAudioMixer {
       lastSidecarEnqueueAt: null,
       queueWasNonEmptyLastTick: false,
       consecutiveTtsSkips: 0,
+      owedTtsSlots: 0,
+      ttsReplyOpen: false,
+      ttsStallGraceUsed: false,
       nativePump: false,
     }
   }
 
-  private rebasePumpClock(state: PeerMixState, now = performance.now()): void {
-    state.pumpT0 = now - state.pumpWritten * PCM_FRAME_DURATION_MS
+  /** The current reply ended or was discarded: nothing is owed to the next one. */
+  private forgetTtsReply(state: PeerMixState): void {
+    state.owedTtsSlots = 0
+    state.ttsReplyOpen = false
+    state.ttsStallGraceUsed = false
   }
 
   registerPeer(peerId: string): void {
@@ -730,6 +746,7 @@ export class ClientAudioMixer {
     state.pumpT0 = performance.now()
     state.pumpWritten = 0
     state.consecutiveTtsSkips = 0
+    this.forgetTtsReply(state)
     state.pumpInterval = setInterval(() => {
       void this.enqueuePumpMixFrame(peerId, out).catch(() => undefined)
     }, PCM_FRAME_DURATION_MS)
@@ -975,6 +992,7 @@ export class ClientAudioMixer {
     state.pumpT0 = performance.now()
     state.pumpWritten = 0
     state.consecutiveTtsSkips = 0
+    this.forgetTtsReply(state)
     state.pumpInterval = setInterval(() => {
       void this.enqueuePumpMixFrame(peerId, pcOutbound).catch(() => undefined)
     }, PCM_FRAME_DURATION_MS)
@@ -1164,6 +1182,7 @@ export class ClientAudioMixer {
     const n = state.ttsQueue.length
     state.ttsQueue = []
     state.queueWasNonEmptyLastTick = false
+    this.forgetTtsReply(state)
     return n
   }
 
@@ -1189,6 +1208,20 @@ export class ClientAudioMixer {
     await out.writeSample(frame, PCM_FRAME_DURATION_MS)
   }
 
+  /**
+   * A late reply frame on top of the due slots, written without a mix render. The regular
+   * renders catch up on the other talkers by themselves (merged, or counted as skipped); once
+   * they have, one more render in the same slot finds no new tick and repeats the talkers' last
+   * one (listenerRepeated).
+   */
+  private async writeTtsOnly(
+    peerId: string,
+    out: MixPumpOutboundTrack,
+    tts: Buffer,
+  ): Promise<void> {
+    await out.writeSample(this.graph.panTtsFrame(tts, peerId), PCM_FRAME_DURATION_MS)
+  }
+
   /** @internal One burst frame (mute/pose flush) — bypasses wall-clock due slots. */
   private async writeBurstMixFrame(peerId: string): Promise<void> {
     const state = this.peers.get(peerId)
@@ -1209,16 +1242,30 @@ export class ClientAudioMixer {
     let due = Math.floor((now - state.pumpT0) / PCM_FRAME_DURATION_MS) - state.pumpWritten
     if (due <= 0) return
 
-    const originalDue = due
     // A stall: skip the oldest slots (their mix ticks are counted by the graph as
     // listenerSkipped) and write the newest PUMP_MAX_FRAMES_PER_TICK, never a burst.
+    // `pumpWritten` counts the skipped slots, so `pumpT0` stays and later slots keep the 20 ms
+    // grid; moving it to `now` would lose the part of a slot that has already passed.
     // Lockstep: native PumpScheduler.plan_tick, mixer OutboundPacer.
+    let replyActiveBeforeStall = false
     if (due > PUMP_MAX_FRAMES_PER_TICK) {
-      state.pumpWritten += due - PUMP_MAX_FRAMES_PER_TICK
+      const givenUp = due - PUMP_MAX_FRAMES_PER_TICK
+      if (state.ttsReplyOpen || (this.isTtsStreamActive(state, now) && state.ttsQueue.length > 0)) {
+        state.owedTtsSlots += givenUp
+      }
+      // The stall may have held up the TTS drain too, so the queue can still be empty and the
+      // last enqueue old: a reply that was playing before the stall is still active.
+      // For one empty stall tick only, so that an ended reply also closes under back-to-back
+      // stalls. A reply whose drain misses two stall ticks in a row loses its debt.
+      replyActiveBeforeStall = state.ttsReplyOpen && !state.ttsStallGraceUsed
+      if (replyActiveBeforeStall) state.ttsStallGraceUsed = true
+      state.pumpWritten += givenUp
       due = PUMP_MAX_FRAMES_PER_TICK
     }
     const slotBudget = Math.min(due, PUMP_MAX_FRAMES_PER_TICK)
     let slotsAttempted = 0
+    let framesWritten = 0
+    let ttsPlayed = false
 
     while (slotsAttempted < slotBudget && due > 0) {
       const tts = this.tryDequeueTts(state)
@@ -1226,6 +1273,10 @@ export class ClientAudioMixer {
       // slot's time, so the graph plays the next frame instead of repeating the last.
       const slotMs = state.pumpT0 + (state.pumpWritten + 1) * PCM_FRAME_DURATION_MS
       if (tts != null) {
+        state.ttsReplyOpen = true
+        state.ttsStallGraceUsed = false
+        ttsPlayed = true
+        framesWritten += 1
         await this.writeMixTick(peerId, out, tts, slotMs)
         state.pumpWritten += 1
         state.consecutiveTtsSkips = 0
@@ -1235,16 +1286,18 @@ export class ClientAudioMixer {
       }
 
       if (
-        this.isTtsStreamActive(state, now) &&
+        (replyActiveBeforeStall || this.isTtsStreamActive(state, now)) &&
         state.consecutiveTtsSkips < TTS_MAX_CONSECUTIVE_SKIPS
       ) {
         state.consecutiveTtsSkips += 1
+        if (state.ttsReplyOpen) state.owedTtsSlots += 1
         state.pumpWritten += 1
         due -= 1
         slotsAttempted += 1
         continue
       }
 
+      framesWritten += 1
       await this.writeMixTick(peerId, out, this.silenceFrame, slotMs)
       state.pumpWritten += 1
       state.consecutiveTtsSkips = 0
@@ -1252,11 +1305,19 @@ export class ClientAudioMixer {
       slotsAttempted += 1
     }
 
-    state.queueWasNonEmptyLastTick = state.ttsQueue.length > 0
-
-    if (originalDue > PUMP_MAX_FRAMES_PER_TICK) {
-      this.rebasePumpClock(state, now)
+    if (state.owedTtsSlots > 0 && framesWritten < PUMP_MAX_FRAMES_PER_TICK) {
+      const tts = this.tryDequeueTts(state)
+      if (tts != null) {
+        state.owedTtsSlots -= 1
+        ttsPlayed = true
+        await this.writeTtsOnly(peerId, out, tts)
+      }
     }
+
+    const ttsActive = replyActiveBeforeStall || this.isTtsStreamActive(state, now)
+    state.queueWasNonEmptyLastTick = state.ttsQueue.length > 0
+    // A reply that just played a frame has not ended, also when the queue is empty again.
+    if (!ttsActive && !state.queueWasNonEmptyLastTick && !ttsPlayed) this.forgetTtsReply(state)
   }
 
   /**

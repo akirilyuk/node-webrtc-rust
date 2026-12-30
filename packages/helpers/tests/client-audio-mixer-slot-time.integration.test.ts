@@ -93,4 +93,75 @@ describe.skipIf(!nativeAvailable())('ClientAudioMixer pump renders at its slot t
     expect(audible().length).toBeGreaterThanOrEqual(6)
     expectConsecutive(audible())
   })
+
+  it.each([95, 180, 215, 580])(
+    'a talker is heard once while a reply is paid back after a stall of %i ms',
+    async (stallMs) => {
+      const total = 120
+      const graph = new AudioMixGraph()
+      const m = new ClientAudioMixer({ graph })
+      m.registerPeer('talker')
+      m.registerPeer('payee')
+      m.registerPeer('driver')
+      graph.setListenerSources('payee', ['talker'])
+      graph.setListenerSources('driver', ['talker'])
+      let tee: (...args: unknown[]) => void = () => undefined
+      m.wireTtsSidecar('payee', {
+        setWriteSampleTee: (cb: ((...args: unknown[]) => void) | null) => {
+          if (cb) tee = cb
+        },
+      } as never)
+      const amp = (k: number) => 1_000 + 10 * k
+      const table = new Map<number, number>()
+      for (let k = 0; k < total; k++) {
+        table.set(graph.panTtsFrame(constantFrame(amp(k)), 'payee').readInt16LE(0), k)
+      }
+      // Marker at the start and the end of each frame: a merged frame carries two ticks.
+      const heardTicks: number[] = []
+      let writes = 0
+      const o = {
+        writeSample: vi.fn(async (data: Uint8Array | Buffer) => {
+          writes += 1
+          const b = Buffer.from(data)
+          const ids = [b.readInt16LE(0), b.readInt16LE(b.length - 2)]
+            .map((v) => table.get(v))
+            .filter((v): v is number => v !== undefined)
+          heardTicks.push(...new Set(ids))
+        }),
+      }
+      const render = vi.spyOn(graph, 'renderOutput')
+      let driverRenders = 0
+      const start = performance.now()
+      let nextTick = 20
+      for (let wall = 1; wall <= 20 * (total + 5); wall++) {
+        vi.advanceTimersByTime(1)
+        if (wall % 20 === 13) {
+          const k = Math.floor(wall / 20)
+          if (k < total) graph.pushFrame('talker', constantFrame(amp(k)))
+          // The reply's PCM is silence, so the output carries only the talker.
+          tee(constantFrame(0), PCM_FRAME_DURATION_MS)
+        }
+        // A listener on time keeps the media clock running during the stall.
+        if (wall % 20 === 17) {
+          graph.renderOutput('driver', start + wall)
+          driverRenders += 1
+        }
+        if (wall !== nextTick) continue
+        // One tick comes `stallMs` late.
+        nextTick += wall === 780 ? 20 + stallMs : 20
+        await m.pumpMixFrame('payee', o)
+      }
+      const stats = graph.mixStats('talker')!
+      const info = JSON.stringify({ stats, heardTicks })
+      const extra = writes - (render.mock.calls.length - driverRenders)
+      expect(extra, info).toBe(Math.floor((20 + stallMs) / 20) - 4)
+      // Up to the last frame; after it the queue conceals (a counted repeat).
+      const flat = heardTicks.slice(0, heardTicks.indexOf(total - 1) + 1)
+      expect(flat.length, info).toBeGreaterThan(0)
+      for (let i = 1; i < flat.length; i++) expect(flat[i]!, info).toBeGreaterThan(flat[i - 1]!)
+      expect(stats.listenerRepeated, info).toBe(0)
+      expect(flat.at(-1)! - flat[0]! + 1 - flat.length, info).toBe(stats.listenerSkipped)
+      expect(stats.listenerSkipped > 0, info).toBe(stallMs === 580)
+    },
+  )
 })

@@ -246,7 +246,7 @@ flowchart TB
   end
 ```
 
-- **Mix pump.** `ClientAudioMixer` starts one Rust task per listener with the same scheduling as the JS pump: one frame per 20 ms slot, at most 4 frames per wake-up, a clock rebase when it falls behind, no bursts to the network. The TTS queue is unbounded. A backlog plays late but complete, and a throttled `[mix] tts backlog` line reports it. JS keeps start/stop/pause/resume/burst/discard and a once-a-second stats poll.
+- **Mix pump.** `ClientAudioMixer` starts one Rust task per listener with the same scheduling as the JS pump: one frame per 20 ms slot, at most 4 frames per wake-up, a clock that keeps its 20 ms grid after a stall, at most one extra reply frame per wake-up until a late reply has caught up, no bursts to the network. The TTS queue is unbounded. A backlog plays late but complete, and a throttled `[mix] tts backlog` line reports it. JS keeps start/stop/pause/resume/burst/discard and a once-a-second stats poll.
 - **Inbound loop.** `VoiceAgent.start()` runs the inbound loop in Rust when the inbound track is a native `RemoteAudioTrack` whose `readSample` was not wrapped in JS. The loop pushes frames into the mix graph when the session is mixed. `RemoteAudioTrack.setReadSampleTee()` gives recorders the inbound PCM without wrapping `readSample`.
 - **Speech events.** A Rust forwarder moves every event into an unbounded per-agent queue as it is emitted, and the SDK awaits `nextSpeechEvent()`. Before, a slow JS consumer could miss events when the 256-slot event channel lagged.
 - **Fallback switches.** `NWR_MIX_NATIVE_PUMP=0` and `NWR_NATIVE_INBOUND=0` select the JS loops. The JS loops are also used automatically for mock mix graphs, non-native tracks and JS-wrapped `readSample`.

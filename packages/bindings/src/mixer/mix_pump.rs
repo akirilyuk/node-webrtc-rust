@@ -32,6 +32,8 @@ struct NativeTtsQueueInner {
     carry: Vec<u8>,
     last_enqueue: Option<Instant>,
     max_depth: usize,
+    /// Calls of [`NativeTtsQueue::discard`]; the pump forgets the old reply's debt on a change.
+    discards: u64,
 }
 
 /// Unbounded FIFO of full 20 ms TTS frames fed by the TTS drain. Never drops.
@@ -83,6 +85,7 @@ impl NativeTtsQueue {
         let n = g.frames.len() as u32;
         g.frames.clear();
         g.carry.clear();
+        g.discards += 1;
         n
     }
 
@@ -94,6 +97,11 @@ impl NativeTtsQueue {
         max
     }
 
+    /// How often [`Self::discard`] ran.
+    pub(crate) fn discards(&self) -> u64 {
+        self.lock().discards
+    }
+
     pub fn last_enqueue(&self) -> Option<Instant> {
         self.lock().last_enqueue
     }
@@ -101,8 +109,20 @@ impl NativeTtsQueue {
 
 /// What the pump writes for one due slot. Skipped slots produce no action.
 pub(crate) enum SlotAction {
-    Tts { frame: Bytes, at: Instant },
-    Silence { at: Instant },
+    Tts {
+        frame: Bytes,
+        at: Instant,
+    },
+    Silence {
+        at: Instant,
+    },
+    /// A late reply frame on top of the due slots, written without a mix render. The regular
+    /// renders catch up on the other talkers by themselves (merged, or counted as skipped);
+    /// once they have, one more render in the same slot finds no new tick and repeats the
+    /// talkers' last one (`listener_repeated`).
+    TtsOnly {
+        frame: Bytes,
+    },
 }
 
 /// Pure wall-clock slot scheduler (no I/O); port of the JS `pumpMixFrame` accounting.
@@ -113,6 +133,11 @@ pub(crate) struct PumpScheduler {
     pub(crate) queue_was_non_empty: bool,
     pub(crate) rebases: u64,
     pub(crate) skipped: u64,
+    /// Slots the current reply lost to stalls and to an empty queue; paid back one extra
+    /// frame per tick.
+    pub(crate) owed: u64,
+    /// A frame of the current reply was planned and the stream has not ended since.
+    pub(crate) reply_open: bool,
 }
 
 impl PumpScheduler {
@@ -124,6 +149,8 @@ impl PumpScheduler {
             queue_was_non_empty: false,
             rebases: 0,
             skipped: 0,
+            owed: 0,
+            reply_open: false,
         }
     }
 
@@ -131,16 +158,27 @@ impl PumpScheduler {
         self.anchor = now;
         self.written = 0;
         self.consecutive_skips = 0;
+        self.forget_reply();
     }
 
-    /// Plans the slots due at `now`. `tts` pops the next queued frame; `queue_len_after` is read
-    /// once after the loop to set the "queue was non-empty" flag for the next tick.
+    /// The current reply ended or was discarded: nothing is owed to the next one.
+    pub(crate) fn forget_reply(&mut self) {
+        self.owed = 0;
+        self.reply_open = false;
+    }
+
+    /// Plans the slots due at `now`. `tts` pops the next queued frame; `queue_len` is read after
+    /// the loop to set the "queue was non-empty" flag for the next tick.
+    ///
+    /// Slots a reply loses are remembered in `owed` and paid back with at most one extra frame
+    /// per tick, so the reply ends on time. An owed slot was never written, so the frames
+    /// written stay within the elapsed slots.
     pub(crate) fn plan_tick(
         &mut self,
         now: Instant,
         tts: &mut dyn FnMut() -> Option<Bytes>,
         tts_active_recent: bool,
-        queue_len_after: &dyn Fn() -> usize,
+        queue_len: &dyn Fn() -> usize,
     ) -> Vec<SlotAction> {
         let elapsed_slots =
             (now.saturating_duration_since(self.anchor).as_nanos() / PUMP_FRAME.as_nanos()) as u64;
@@ -150,15 +188,22 @@ impl PumpScheduler {
             return actions;
         }
         let original_due = due;
+        let mut tts_active = self.queue_was_non_empty || tts_active_recent;
         // A stall: skip the oldest slots (their mix ticks are counted by the graph as
         // listener_skipped) and write the newest PUMP_MAX_FRAMES_PER_TICK. Lockstep: mixer
         // OutboundPacer, helpers pumpMixFrame.
         if due > PUMP_MAX_FRAMES_PER_TICK {
-            self.written += due - PUMP_MAX_FRAMES_PER_TICK;
+            let given_up = due - PUMP_MAX_FRAMES_PER_TICK;
+            if self.reply_open || (tts_active && queue_len() > 0) {
+                self.owed += given_up;
+            }
+            // The stall may have held up the TTS drain too, so the queue can still be empty and
+            // the last enqueue old: a reply that was playing before the stall is still active.
+            tts_active |= self.reply_open;
+            self.written += given_up;
             due = PUMP_MAX_FRAMES_PER_TICK;
         }
         let budget = due.min(PUMP_MAX_FRAMES_PER_TICK);
-        let tts_active = self.queue_was_non_empty || tts_active_recent;
         let mut attempted = 0;
         while attempted < budget && due > 0 {
             let at = self.anchor + PUMP_FRAME * (self.written + 1) as u32;
@@ -166,10 +211,14 @@ impl PumpScheduler {
                 actions.push(SlotAction::Tts { frame, at });
                 self.written += 1;
                 self.consecutive_skips = 0;
+                self.reply_open = true;
             } else if tts_active && self.consecutive_skips < TTS_MAX_CONSECUTIVE_SKIPS {
                 self.consecutive_skips += 1;
                 self.written += 1;
                 self.skipped += 1;
+                if self.reply_open {
+                    self.owed += 1;
+                }
             } else {
                 actions.push(SlotAction::Silence { at });
                 self.written += 1;
@@ -178,7 +227,16 @@ impl PumpScheduler {
             due -= 1;
             attempted += 1;
         }
-        self.queue_was_non_empty = queue_len_after() > 0;
+        if self.owed > 0 && (actions.len() as u64) < PUMP_MAX_FRAMES_PER_TICK {
+            if let Some(frame) = tts() {
+                actions.push(SlotAction::TtsOnly { frame });
+                self.owed -= 1;
+            }
+        }
+        self.queue_was_non_empty = queue_len() > 0;
+        if !tts_active && !self.queue_was_non_empty {
+            self.forget_reply();
+        }
         if original_due > PUMP_MAX_FRAMES_PER_TICK {
             let back = PUMP_FRAME * self.written as u32;
             self.anchor = now.checked_sub(back).unwrap_or(now);
@@ -201,6 +259,48 @@ fn sum_pcm(a: &[u8], b: &[u8]) -> Bytes {
         i += 2;
     }
     Bytes::from(out)
+}
+
+/// One slot's output: the listener's mix at `at` plus its TTS frame.
+fn mix_slot(graph: &mut MixGraph, listener: &str, tts: Bytes, at: Instant) -> Bytes {
+    let mixed = graph.render_output(listener, at);
+    let panned = graph.pan_tts_frame(&Frame::new(tts, None), listener);
+    sum_pcm(panned.pcm.as_ref(), mixed.pcm.as_ref())
+}
+
+/// A [`SlotAction::TtsOnly`] output: the panned TTS frame; the listener's mix cursor stays.
+fn tts_only(graph: &MixGraph, listener: &str, tts: Bytes) -> Bytes {
+    graph.pan_tts_frame(&Frame::new(tts, None), listener).pcm
+}
+
+/// Queue changes the pump has already reacted to.
+#[derive(Default)]
+struct QueueSeen {
+    enqueue: Option<Instant>,
+    discards: u64,
+}
+
+/// Plans one pump tick from the native queue.
+fn plan_from_queue(
+    sched: &mut PumpScheduler,
+    seen: &mut QueueSeen,
+    queue: &NativeTtsQueue,
+    now: Instant,
+) -> Vec<SlotAction> {
+    let discards = queue.discards();
+    if discards != seen.discards {
+        // Barge-in: the discarded reply's debt must not speed up the next reply.
+        seen.discards = discards;
+        sched.forget_reply();
+    }
+    let last = queue.last_enqueue();
+    if last != seen.enqueue {
+        // A new TTS enqueue restarts the skip count (JS `enqueueTtsFrame`).
+        seen.enqueue = last;
+        sched.consecutive_skips = 0;
+    }
+    let recent = last.is_some_and(|t| now.saturating_duration_since(t) <= TTS_ACTIVE_WINDOW);
+    sched.plan_tick(now, &mut || queue.pop(), recent, &|| queue.len())
 }
 
 pub(crate) enum PumpCmd {
@@ -243,10 +343,21 @@ impl PumpIo {
     async fn write_mix(&self, tts: Bytes, at: Instant) {
         let frame = {
             let mut g = self.graph.lock().unwrap_or_else(|e| e.into_inner());
-            let mixed = g.render_output(&self.listener, at);
-            let panned = g.pan_tts_frame(&Frame::new(tts, None), &self.listener);
-            sum_pcm(panned.pcm.as_ref(), mixed.pcm.as_ref())
+            mix_slot(&mut g, &self.listener, tts, at)
         };
+        self.write_frame(frame).await;
+    }
+
+    /// Writes a [`SlotAction::TtsOnly`] frame.
+    async fn write_tts_only(&self, tts: Bytes) {
+        let frame = {
+            let g = self.graph.lock().unwrap_or_else(|e| e.into_inner());
+            tts_only(&g, &self.listener, tts)
+        };
+        self.write_frame(frame).await;
+    }
+
+    async fn write_frame(&self, frame: Bytes) {
         if let Err(err) = self
             .pc_outbound
             .write_sample(frame.clone(), PUMP_FRAME)
@@ -294,7 +405,7 @@ async fn run_pump(io: PumpIo, mut rx: mpsc::UnboundedReceiver<PumpCmd>) {
     let silence = Bytes::from(vec![0u8; FRAME_BYTES]);
     let mut sched = PumpScheduler::new(Instant::now());
     let mut paused = false;
-    let mut seen_enqueue: Option<Instant> = None;
+    let mut seen = QueueSeen::default();
     loop {
         let tick = async {
             if paused {
@@ -330,28 +441,14 @@ async fn run_pump(io: PumpIo, mut rx: mpsc::UnboundedReceiver<PumpCmd>) {
                 }
             }
             _ = tick => {
-                let now = Instant::now();
-                let last = io.queue.last_enqueue();
-                if last != seen_enqueue {
-                    // A new TTS enqueue restarts the skip count (JS `enqueueTtsFrame`).
-                    seen_enqueue = last;
-                    sched.consecutive_skips = 0;
-                }
-                let recent = last.is_some_and(|t| now.saturating_duration_since(t) <= TTS_ACTIVE_WINDOW);
-                let queue = Arc::clone(&io.queue);
-                let queue_len = Arc::clone(&io.queue);
-                let actions = sched.plan_tick(
-                    now,
-                    &mut || queue.pop(),
-                    recent,
-                    &|| queue_len.len(),
-                );
+                let actions = plan_from_queue(&mut sched, &mut seen, &io.queue, Instant::now());
                 io.stats.slots_skipped.store(sched.skipped, Ordering::Relaxed);
                 io.stats.rebases.store(sched.rebases, Ordering::Relaxed);
                 for action in actions {
                     match action {
                         SlotAction::Tts { frame, at } => io.write_mix(frame, at).await,
                         SlotAction::Silence { at } => io.write_mix(silence.clone(), at).await,
+                        SlotAction::TtsOnly { frame } => io.write_tts_only(frame).await,
                     }
                 }
             }
@@ -413,7 +510,7 @@ mod tests {
                 assert_eq!(frame_id(frame), 7);
                 assert_eq!(*at, base + ms(20));
             }
-            SlotAction::Silence { .. } => panic!("expected tts"),
+            _ => panic!("expected tts"),
         }
         assert_eq!(s.written, 1);
     }
@@ -430,6 +527,7 @@ mod tests {
             .iter()
             .map(|a| match a {
                 SlotAction::Tts { at, .. } | SlotAction::Silence { at } => *at,
+                SlotAction::TtsOnly { .. } => panic!("no debt without TTS"),
             })
             .collect();
         assert_eq!(
@@ -456,7 +554,7 @@ mod tests {
         for (i, a) in actions.iter().enumerate() {
             match a {
                 SlotAction::Silence { at } => assert_eq!(*at, base + ms(940 + 20 * i as u64)),
-                SlotAction::Tts { .. } => panic!("expected silence"),
+                _ => panic!("expected silence"),
             }
         }
         assert_eq!(s.written, 50);
@@ -466,7 +564,7 @@ mod tests {
         assert_eq!(actions.len(), 1);
         match &actions[0] {
             SlotAction::Tts { frame, .. } => assert_eq!(frame_id(frame), 1),
-            SlotAction::Silence { .. } => panic!("expected tts"),
+            _ => panic!("expected tts"),
         }
         assert_eq!(q.len(), 2);
     }
@@ -480,7 +578,7 @@ mod tests {
         assert_eq!(actions.len(), 1);
         match &actions[0] {
             SlotAction::Silence { at } => assert_eq!(*at, base + ms(80)),
-            SlotAction::Tts { .. } => panic!("expected silence"),
+            _ => panic!("expected silence"),
         }
         assert_eq!(s.skipped, 3);
         assert_eq!(s.written, 4);
@@ -525,7 +623,7 @@ mod tests {
             let actions = plan(&mut s, base + ms(20 * tick), &mut q, true);
             assert!(actions.len() <= 4);
             for a in actions {
-                if let SlotAction::Tts { frame, .. } = a {
+                if let SlotAction::Tts { frame, .. } | SlotAction::TtsOnly { frame } = a {
                     out.push(frame_id(&frame));
                 }
             }
@@ -571,5 +669,380 @@ mod tests {
         let b = 10_000i16.to_le_bytes();
         let out = sum_pcm(&a, &b);
         assert_eq!(i16::from_le_bytes([out[0], out[1]]), 32_767);
+    }
+
+    /// Ids of the TTS frames in `actions` (regular and extra).
+    fn tts_ids(actions: &[SlotAction]) -> Vec<u16> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                SlotAction::Tts { frame, .. } | SlotAction::TtsOnly { frame } => {
+                    Some(frame_id(frame))
+                }
+                SlotAction::Silence { .. } => None,
+            })
+            .collect()
+    }
+
+    fn extras(actions: &[SlotAction]) -> usize {
+        actions
+            .iter()
+            .filter(|a| matches!(a, SlotAction::TtsOnly { .. }))
+            .count()
+    }
+
+    /// Pump and TTS producer on one fake clock. The producer makes one frame per slot and
+    /// catches up fully once it runs, like the TTS drain.
+    struct Sim {
+        base: Instant,
+        sched: PumpScheduler,
+        seen: QueueSeen,
+        queue: NativeTtsQueue,
+        /// Current slot number.
+        slot: u64,
+        /// First slot of the reply, its length and the frames produced so far.
+        reply_from: u64,
+        reply_len: u64,
+        produced: u64,
+        heard: Vec<u16>,
+        written: u64,
+    }
+
+    impl Sim {
+        fn new(reply_from: u64, reply_len: u64) -> Self {
+            let base = Instant::now();
+            Self {
+                base,
+                sched: PumpScheduler::new(base),
+                seen: QueueSeen::default(),
+                queue: NativeTtsQueue::new(),
+                slot: 0,
+                reply_from,
+                reply_len,
+                produced: 0,
+                heard: Vec::new(),
+                written: 0,
+            }
+        }
+
+        fn now(&self) -> Instant {
+            self.base + ms(20 * self.slot)
+        }
+
+        fn push(&mut self, n: u64) {
+            for _ in 0..n {
+                self.queue.push_pcm(&frame(self.produced as u16));
+                self.produced += 1;
+            }
+            if n > 0 {
+                self.queue.lock().last_enqueue = Some(self.now());
+            }
+        }
+
+        fn produce(&mut self) {
+            let due = (self.slot + 1)
+                .saturating_sub(self.reply_from)
+                .min(self.reply_len);
+            self.push(due.saturating_sub(self.produced));
+        }
+
+        fn pump(&mut self) -> Vec<SlotAction> {
+            let now = self.now();
+            let actions = plan_from_queue(&mut self.sched, &mut self.seen, &self.queue, now);
+            self.heard.extend(tts_ids(&actions));
+            self.written += actions.len() as u64;
+            assert!(actions.len() <= 4, "burst of {}", actions.len());
+            assert!(extras(&actions) <= 1, "more than one extra frame");
+            assert!(
+                self.written <= self.slot,
+                "{} frames in {} slots",
+                self.written,
+                self.slot
+            );
+            actions
+        }
+
+        /// `slots` slots later both tasks run, the producer first.
+        fn step(&mut self, slots: u64) -> Vec<SlotAction> {
+            self.slot += slots;
+            self.produce();
+            self.pump()
+        }
+
+        /// Runs to the end of the reply; returns the slot in which its last frame was written.
+        fn finish(&mut self) -> u64 {
+            while (self.heard.len() as u64) < self.reply_len {
+                self.step(1);
+                assert!(self.slot < 5_000, "the reply never ends");
+            }
+            assert_eq!(
+                self.heard,
+                (0..self.reply_len as u16).collect::<Vec<_>>(),
+                "every frame once and in order"
+            );
+            self.slot
+        }
+    }
+
+    #[test]
+    fn stall_debt_is_paid_back_one_frame_per_tick() {
+        let mut sim = Sim::new(1, 200);
+        sim.push(20); // the reply is 20 frames ahead of the pump
+        sim.reply_from = 0;
+        sim.produced = 20;
+        // One new frame per slot keeps the depth constant.
+        let feed = |sim: &mut Sim, slots: u64| {
+            sim.slot += slots;
+            sim.push(slots);
+            sim.pump()
+        };
+        feed(&mut sim, 1);
+        let depth = sim.queue.len();
+        assert_eq!(depth, 20);
+        assert_eq!(feed(&mut sim, 10).len(), 4);
+        assert_eq!(sim.queue.len(), depth + 6);
+        let mut ticks = 0;
+        while sim.queue.len() > depth {
+            let actions = feed(&mut sim, 1);
+            ticks += 1;
+            assert!(extras(&actions) <= 1);
+            assert!(ticks <= 10, "depth {} after 10 ticks", sim.queue.len());
+        }
+        assert_eq!(sim.queue.len(), depth);
+        // Paid: back to one frame per tick.
+        for _ in 0..10 {
+            assert_eq!(feed(&mut sim, 1).len(), 1);
+        }
+        assert_eq!(sim.queue.len(), depth);
+        assert_eq!(
+            sim.heard,
+            (0..sim.heard.len() as u16).collect::<Vec<_>>(),
+            "every frame once and in order"
+        );
+    }
+
+    #[test]
+    fn debt_is_recorded_when_the_queue_is_empty_on_the_stall_tick() {
+        let mut sim = Sim::new(1, 100);
+        for _ in 0..10 {
+            sim.step(1);
+        }
+        assert_eq!(sim.queue.len(), 0, "a paced reply leaves no backlog");
+        // The pump wakes first after the stall: nothing is queued yet.
+        sim.slot += 10;
+        assert!(tts_ids(&sim.pump()).is_empty());
+        // The producer has caught up by the next tick.
+        sim.step(1);
+        let backlog = sim.queue.len();
+        assert!(backlog >= 9, "backlog {backlog}");
+        for _ in 0..10 {
+            sim.step(1);
+        }
+        // One slot was written as silence, so one frame of delay stays.
+        assert_eq!(sim.queue.len(), 1);
+        assert_eq!(sim.finish(), 101);
+    }
+
+    #[test]
+    fn three_stalls_end_no_later_than_one() {
+        let end_after = |stalls: &[u64]| {
+            let mut sim = Sim::new(1, 120);
+            while sim.slot < 90 {
+                let stalled = stalls.contains(&sim.slot);
+                sim.step(if stalled { 10 } else { 1 });
+            }
+            sim.finish()
+        };
+        let one = end_after(&[20]);
+        assert_eq!(one, end_after(&[]));
+        assert_eq!(end_after(&[20, 40, 60]), one);
+    }
+
+    #[test]
+    fn a_discarded_reply_leaves_no_debt_to_the_next() {
+        // Slots between the barge-in and the first frame of the next reply.
+        for gap in 1..=6 {
+            let mut sim = Sim::new(1, 1_000);
+            for _ in 0..10 {
+                sim.step(1);
+            }
+            sim.step(10);
+            assert_eq!(sim.sched.owed, 6);
+            assert!(sim.queue.discard() > 0);
+            for _ in 1..gap {
+                sim.slot += 1;
+                sim.pump();
+            }
+            // The next reply arrives in one piece: an extra frame would show at once.
+            sim.slot += 1;
+            sim.push(30);
+            assert_eq!(sim.pump().len(), 1, "gap {gap}");
+            for _ in 0..10 {
+                sim.slot += 1;
+                assert_eq!(sim.pump().len(), 1, "gap {gap}");
+            }
+        }
+    }
+
+    #[test]
+    fn resume_forgets_the_debt() {
+        let mut sim = Sim::new(1, 1_000);
+        for _ in 0..10 {
+            sim.step(1);
+        }
+        sim.step(10);
+        assert_eq!(sim.sched.owed, 6);
+        sim.slot += 25; // paused
+        sim.produce();
+        sim.sched.resume(sim.now());
+        for _ in 0..20 {
+            assert_eq!(sim.step(1).len(), 1);
+        }
+    }
+
+    #[test]
+    fn stall_without_tts_owes_nothing() {
+        let mut sim = Sim::new(u64::MAX, 0);
+        assert_eq!(sim.step(1).len(), 1);
+        let actions = sim.step(10);
+        assert_eq!(actions.len(), 4);
+        for (i, a) in actions.iter().enumerate() {
+            assert!(
+                matches!(a, SlotAction::Silence { at } if *at == sim.base + ms(160 + 20 * i as u64))
+            );
+        }
+        assert_eq!(sim.sched.owed, 0);
+        assert_eq!(sim.sched.skipped, 0);
+        // A reply that starts now is not late.
+        sim.slot += 1;
+        sim.push(30);
+        assert_eq!(sim.pump().len(), 1);
+        for _ in 0..10 {
+            sim.slot += 1;
+            assert_eq!(sim.pump().len(), 1);
+        }
+    }
+
+    #[test]
+    fn random_stalls_never_write_more_frames_than_slots() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = |n: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % n
+        };
+        for _ in 0..300 {
+            let mut sim = Sim::new(1 + rnd(30), 50 + rnd(200));
+            while (sim.heard.len() as u64) < sim.reply_len {
+                sim.slot += if rnd(6) == 0 { 1 + rnd(40) } else { 1 };
+                // Either task can run first; the producer may miss a tick.
+                match rnd(4) {
+                    0 => {
+                        sim.pump();
+                        sim.produce();
+                    }
+                    1 => {
+                        sim.pump();
+                    }
+                    _ => {
+                        sim.produce();
+                        sim.pump();
+                    }
+                }
+                assert!(sim.slot < 20_000, "the reply never ends");
+            }
+            // `pump` checks frames <= slots, the burst and the extra frames on every tick.
+            assert_eq!(sim.heard, (0..sim.reply_len as u16).collect::<Vec<_>>());
+        }
+    }
+
+    fn tone(amplitude: i16) -> Bytes {
+        Bytes::from(amplitude.to_le_bytes().repeat(FRAME_BYTES / 2))
+    }
+
+    /// A talker speaks while the listener's pump stalls and pays the reply back. Returns the
+    /// talker frames each render carried, the stats and the number of extra frames. With
+    /// `driver`, another listener on time keeps the media clock running during the stall.
+    fn talker_during_payback(
+        stall: u64,
+        driver: bool,
+    ) -> (Vec<Vec<u64>>, node_webrtc_rust_mixer::SourceStats, usize) {
+        const TOTAL: u64 = 120;
+        let mut graph = MixGraph::new();
+        graph.add_input("talker");
+        graph.set_listener_sources("listener", &["talker".to_string()]);
+        graph.set_listener_sources("driver", &["talker".to_string()]);
+        let amp = |k: u64| 1_000 + 10 * k as i16;
+        let table: std::collections::HashMap<u16, u64> = (0..TOTAL)
+            .map(|k| {
+                let panned = graph.pan_tts_frame(&Frame::new(tone(amp(k)), None), "listener");
+                (frame_id(&panned.pcm), k)
+            })
+            .collect();
+        // The reply's PCM is silence, so the output carries only the talker.
+        let reply = Bytes::from(vec![0u8; FRAME_BYTES]);
+        let mut sched = PumpScheduler::new(Instant::now());
+        let base = sched.anchor;
+        let mut q = VecDeque::new();
+        let mut carried = Vec::new();
+        let mut extra = 0;
+        for slot in 1..=TOTAL + 5 {
+            if slot <= TOTAL {
+                let at = base + ms(20 * slot - 7);
+                graph.push_frame_at("talker", Frame::new(tone(amp(slot - 1)), None), at);
+            }
+            q.push_back(reply.clone());
+            if driver {
+                graph.render_output("driver", base + ms(20 * slot - 3));
+            }
+            if (40..40 + stall - 1).contains(&slot) {
+                continue;
+            }
+            for a in plan(&mut sched, base + ms(20 * slot), &mut q, true) {
+                match a {
+                    SlotAction::Tts { frame, at } => {
+                        let out = mix_slot(&mut graph, "listener", frame, at);
+                        let mut ids: Vec<u64> = [&out[..2], &out[out.len() - 2..]]
+                            .iter()
+                            .filter_map(|s| table.get(&u16::from_le_bytes([s[0], s[1]])).copied())
+                            .collect();
+                        ids.dedup();
+                        carried.push(ids);
+                    }
+                    SlotAction::TtsOnly { frame } => {
+                        let out = tts_only(&graph, "listener", frame);
+                        assert!(
+                            out.iter().all(|b| *b == 0),
+                            "talker audio in an extra frame"
+                        );
+                        extra += 1;
+                    }
+                    SlotAction::Silence { .. } => panic!("the reply is queued"),
+                }
+            }
+        }
+        (carried, graph.source_stats("talker").unwrap(), extra)
+    }
+
+    #[test]
+    fn a_talker_is_heard_once_during_the_payback() {
+        for (stall, driver) in [(10, true), (10, false), (30, true)] {
+            let (carried, stats, extra) = talker_during_payback(stall, driver);
+            let case = format!("stall {stall} driver {driver}: {stats:?} {carried:?}");
+            assert_eq!(extra as u64, stall - 4, "{case}");
+            let mut flat: Vec<u64> = carried.into_iter().flatten().collect();
+            // Up to the last frame; after it the queue conceals (a counted repeat).
+            let end = flat.iter().position(|&k| k == 119).expect("last frame");
+            flat.truncate(end + 1);
+            assert!(
+                flat.windows(2).all(|w| w[0] < w[1]),
+                "repeated tick, {case}"
+            );
+            assert_eq!(stats.listener_repeated, 0, "{case}");
+            let unheard = flat[flat.len() - 1] - flat[0] + 1 - flat.len() as u64;
+            assert_eq!(unheard, stats.listener_skipped, "{case}");
+            assert_eq!(stats.listener_skipped > 0, stall == 30, "{case}");
+        }
     }
 }

@@ -8,6 +8,10 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+
+- **helpers, bindings:** A reply no longer stays late after a CPU stall. When the mix pump of a listener was held up for more than 80 ms, it gave up the overdue 20 ms slots but kept the reply's frames queued, so every stall moved the rest of the reply further back. The pump now remembers the slots a reply lost and pays them back with at most one extra frame per tick. No frame is dropped, and a barge-in or a pause clears what is owed. This applies to the native pump and the JavaScript pump.
+
 ## [0.34.4] - 2026-12-29
 
 ### Fixed

@@ -131,6 +131,7 @@ pub(crate) struct PumpScheduler {
     pub(crate) written: u64,
     pub(crate) consecutive_skips: u32,
     pub(crate) queue_was_non_empty: bool,
+    /// Stalls longer than [`PUMP_MAX_FRAMES_PER_TICK`] slots.
     pub(crate) rebases: u64,
     pub(crate) skipped: u64,
     /// Slots the current reply lost to stalls and to an empty queue; paid back one extra
@@ -187,10 +188,11 @@ impl PumpScheduler {
         if due == 0 {
             return actions;
         }
-        let original_due = due;
         let mut tts_active = self.queue_was_non_empty || tts_active_recent;
         // A stall: skip the oldest slots (their mix ticks are counted by the graph as
-        // listener_skipped) and write the newest PUMP_MAX_FRAMES_PER_TICK. Lockstep: mixer
+        // listener_skipped) and write the newest PUMP_MAX_FRAMES_PER_TICK. `written` counts the
+        // skipped slots, so the anchor stays and later slots keep the 20 ms grid; moving it to
+        // `now` would lose the part of a slot that has already passed. Lockstep: mixer
         // OutboundPacer, helpers pumpMixFrame.
         if due > PUMP_MAX_FRAMES_PER_TICK {
             let given_up = due - PUMP_MAX_FRAMES_PER_TICK;
@@ -201,6 +203,7 @@ impl PumpScheduler {
             // the last enqueue old: a reply that was playing before the stall is still active.
             tts_active |= self.reply_open;
             self.written += given_up;
+            self.rebases += 1;
             due = PUMP_MAX_FRAMES_PER_TICK;
         }
         let budget = due.min(PUMP_MAX_FRAMES_PER_TICK);
@@ -236,11 +239,6 @@ impl PumpScheduler {
         self.queue_was_non_empty = queue_len() > 0;
         if !tts_active && !self.queue_was_non_empty {
             self.forget_reply();
-        }
-        if original_due > PUMP_MAX_FRAMES_PER_TICK {
-            let back = PUMP_FRAME * self.written as u32;
-            self.anchor = now.checked_sub(back).unwrap_or(now);
-            self.rebases += 1;
         }
         actions
     }
@@ -516,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn due_ten_emits_four_then_rebases() {
+    fn due_ten_emits_four_and_keeps_the_anchor() {
         let base = Instant::now();
         let mut s = PumpScheduler::new(base);
         let mut q = VecDeque::new();
@@ -541,7 +539,7 @@ mod tests {
         );
         assert_eq!(s.written, 10);
         assert_eq!(s.rebases, 1);
-        assert_eq!(s.anchor, now - ms(200));
+        assert_eq!(s.anchor, base);
     }
 
     #[test]
@@ -698,8 +696,9 @@ mod tests {
         sched: PumpScheduler,
         seen: QueueSeen,
         queue: NativeTtsQueue,
-        /// Current slot number.
+        /// Current slot number and the ms since that slot began.
         slot: u64,
+        phase: u64,
         /// First slot of the reply, its length and the frames produced so far.
         reply_from: u64,
         reply_len: u64,
@@ -717,6 +716,7 @@ mod tests {
                 seen: QueueSeen::default(),
                 queue: NativeTtsQueue::new(),
                 slot: 0,
+                phase: 0,
                 reply_from,
                 reply_len,
                 produced: 0,
@@ -726,7 +726,16 @@ mod tests {
         }
 
         fn now(&self) -> Instant {
-            self.base + ms(20 * self.slot)
+            self.base + ms(self.elapsed_ms())
+        }
+
+        fn elapsed_ms(&self) -> u64 {
+            20 * self.slot + self.phase
+        }
+
+        fn advance_ms(&mut self, n: u64) {
+            let t = self.elapsed_ms() + n;
+            (self.slot, self.phase) = (t / 20, t % 20);
         }
 
         fn push(&mut self, n: u64) {
@@ -859,6 +868,56 @@ mod tests {
     }
 
     #[test]
+    fn many_part_slot_stalls_do_not_add_up() {
+        // The pump sleeps 20 ms after every tick; a stall makes one sleep 95 ms longer.
+        const REPLY: u64 = 150; // 3 s
+        let end_after = |stalls: u64| {
+            let mut sim = Sim::new(1, REPLY);
+            let (mut ticks, mut stalled) = (0u64, 0);
+            while (sim.heard.len() as u64) < REPLY {
+                ticks += 1;
+                let stall = stalled < stalls && ticks % 2 == 0;
+                stalled += u64::from(stall);
+                sim.advance_ms(if stall { 115 } else { 20 });
+                sim.produce();
+                sim.pump();
+                assert!(sim.slot < 5_000, "the reply never ends");
+            }
+            assert_eq!(stalled, stalls, "every stall lies inside the reply");
+            assert_eq!(sim.heard, (0..REPLY as u16).collect::<Vec<_>>());
+            sim.elapsed_ms()
+        };
+        let (without, with) = (end_after(0), end_after(20));
+        assert_eq!(without, 20 * REPLY);
+        assert!(
+            with <= without + 40,
+            "{with} ms, without stalls {without} ms"
+        );
+    }
+
+    #[test]
+    fn slot_times_stay_on_the_grid_after_a_part_slot_stall() {
+        for tts in [false, true] {
+            let mut sim = Sim::new(1, if tts { 1_000 } else { 0 });
+            sim.step(1);
+            let mut times = Vec::new();
+            for gap in [115, 20, 20, 20] {
+                sim.advance_ms(gap);
+                sim.produce();
+                for a in sim.pump() {
+                    match a {
+                        SlotAction::Tts { at, .. } | SlotAction::Silence { at } => {
+                            times.push((at - sim.base).as_millis() as u64)
+                        }
+                        SlotAction::TtsOnly { .. } => {}
+                    }
+                }
+            }
+            assert_eq!(times, [60, 80, 100, 120, 140, 160, 180], "tts {tts}");
+        }
+    }
+
+    #[test]
     fn a_discarded_reply_leaves_no_debt_to_the_next() {
         // Slots between the barge-in and the first frame of the next reply.
         for gap in 1..=6 {
@@ -935,7 +994,7 @@ mod tests {
         for _ in 0..300 {
             let mut sim = Sim::new(1 + rnd(30), 50 + rnd(200));
             while (sim.heard.len() as u64) < sim.reply_len {
-                sim.slot += if rnd(6) == 0 { 1 + rnd(40) } else { 1 };
+                sim.advance_ms(if rnd(6) == 0 { 20 + rnd(800) } else { 20 });
                 // Either task can run first; the producer may miss a tick.
                 match rnd(4) {
                     0 => {
@@ -961,11 +1020,11 @@ mod tests {
         Bytes::from(amplitude.to_le_bytes().repeat(FRAME_BYTES / 2))
     }
 
-    /// A talker speaks while the listener's pump stalls and pays the reply back. Returns the
-    /// talker frames each render carried, the stats and the number of extra frames. With
-    /// `driver`, another listener on time keeps the media clock running during the stall.
+    /// A talker speaks while the listener's pump stalls for `stall_ms` and pays the reply back.
+    /// Returns the talker frames each render carried, the stats and the number of extra frames.
+    /// With `driver`, another listener on time keeps the media clock running during the stall.
     fn talker_during_payback(
-        stall: u64,
+        stall_ms: u64,
         driver: bool,
     ) -> (Vec<Vec<u64>>, node_webrtc_rust_mixer::SourceStats, usize) {
         const TOTAL: u64 = 120;
@@ -987,19 +1046,25 @@ mod tests {
         let mut q = VecDeque::new();
         let mut carried = Vec::new();
         let mut extra = 0;
-        for slot in 1..=TOTAL + 5 {
-            if slot <= TOTAL {
-                let at = base + ms(20 * slot - 7);
-                graph.push_frame_at("talker", Frame::new(tone(amp(slot - 1)), None), at);
+        let mut next_tick = 20;
+        for wall in 1..=20 * (TOTAL + 5) {
+            let at = base + ms(wall);
+            if wall % 20 == 13 {
+                let k = wall / 20;
+                if k < TOTAL {
+                    graph.push_frame_at("talker", Frame::new(tone(amp(k)), None), at);
+                }
+                q.push_back(reply.clone());
             }
-            q.push_back(reply.clone());
-            if driver {
-                graph.render_output("driver", base + ms(20 * slot - 3));
+            if driver && wall % 20 == 17 {
+                graph.render_output("driver", at);
             }
-            if (40..40 + stall - 1).contains(&slot) {
+            if wall != next_tick {
                 continue;
             }
-            for a in plan(&mut sched, base + ms(20 * slot), &mut q, true) {
+            // The pump sleeps 20 ms after every tick; one sleep takes `stall_ms` longer.
+            next_tick += if wall == 780 { 20 + stall_ms } else { 20 };
+            for a in plan(&mut sched, at, &mut q, true) {
                 match a {
                     SlotAction::Tts { frame, at } => {
                         let out = mix_slot(&mut graph, "listener", frame, at);
@@ -1027,10 +1092,18 @@ mod tests {
 
     #[test]
     fn a_talker_is_heard_once_during_the_payback() {
-        for (stall, driver) in [(10, true), (10, false), (30, true)] {
+        for (stall, driver) in [
+            (95, true),
+            (95, false),
+            (180, true),
+            (180, false),
+            (215, true),
+            (215, false),
+            (580, true),
+        ] {
             let (carried, stats, extra) = talker_during_payback(stall, driver);
-            let case = format!("stall {stall} driver {driver}: {stats:?} {carried:?}");
-            assert_eq!(extra as u64, stall - 4, "{case}");
+            let case = format!("stall {stall} ms driver {driver}: {stats:?} {carried:?}");
+            assert_eq!(extra as u64, (20 + stall) / 20 - 4, "{case}");
             let mut flat: Vec<u64> = carried.into_iter().flatten().collect();
             // Up to the last frame; after it the queue conceals (a counted repeat).
             let end = flat.iter().position(|&k| k == 119).expect("last frame");
@@ -1042,7 +1115,7 @@ mod tests {
             assert_eq!(stats.listener_repeated, 0, "{case}");
             let unheard = flat[flat.len() - 1] - flat[0] + 1 - flat.len() as u64;
             assert_eq!(unheard, stats.listener_skipped, "{case}");
-            assert_eq!(stats.listener_skipped > 0, stall == 30, "{case}");
+            assert_eq!(stats.listener_skipped > 0, stall == 580, "{case}");
         }
     }
 }

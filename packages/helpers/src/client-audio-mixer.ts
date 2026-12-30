@@ -527,10 +527,6 @@ export class ClientAudioMixer {
     }
   }
 
-  private rebasePumpClock(state: PeerMixState, now = performance.now()): void {
-    state.pumpT0 = now - state.pumpWritten * PCM_FRAME_DURATION_MS
-  }
-
   /** The current reply ended or was discarded: nothing is owed to the next one. */
   private forgetTtsReply(state: PeerMixState): void {
     state.owedTtsSlots = 0
@@ -1242,9 +1238,10 @@ export class ClientAudioMixer {
     let due = Math.floor((now - state.pumpT0) / PCM_FRAME_DURATION_MS) - state.pumpWritten
     if (due <= 0) return
 
-    const originalDue = due
     // A stall: skip the oldest slots (their mix ticks are counted by the graph as
     // listenerSkipped) and write the newest PUMP_MAX_FRAMES_PER_TICK, never a burst.
+    // `pumpWritten` counts the skipped slots, so `pumpT0` stays and later slots keep the 20 ms
+    // grid; moving it to `now` would lose the part of a slot that has already passed.
     // Lockstep: native PumpScheduler.plan_tick, mixer OutboundPacer.
     let replyActiveBeforeStall = false
     if (due > PUMP_MAX_FRAMES_PER_TICK) {
@@ -1309,10 +1306,6 @@ export class ClientAudioMixer {
     const ttsActive = replyActiveBeforeStall || this.isTtsStreamActive(state, now)
     state.queueWasNonEmptyLastTick = state.ttsQueue.length > 0
     if (!ttsActive && !state.queueWasNonEmptyLastTick) this.forgetTtsReply(state)
-
-    if (originalDue > PUMP_MAX_FRAMES_PER_TICK) {
-      this.rebasePumpClock(state, now)
-    }
   }
 
   /**

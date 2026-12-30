@@ -7,7 +7,8 @@ use crate::frame::FRAME_MS;
 /// Most frames an outbound loop writes back to back (80 ms). After a longer stall the
 /// oldest due slots are not rendered: their ticks are beyond the mix history and the graph
 /// counts them in `listener_skipped`. Lockstep: bindings `PumpScheduler::plan_tick`,
-/// helpers `ClientAudioMixer.pumpMixFrame`. Those two also pay a late TTS reply back from their
+/// helpers `ClientAudioMixer.pumpMixFrame`. All three keep their anchor after a stall, so slot
+/// times stay on the 20 ms grid. The other two also pay a late TTS reply back from their
 /// queue; this pacer only renders the live mix and has no queue, so it owes nothing.
 pub const MAX_BURST_WRITES: u64 = 4;
 

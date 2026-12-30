@@ -78,9 +78,13 @@ describe('ClientAudioMixer pays a late reply back after a stall', () => {
   const heard = () => written.filter((m) => m !== 0)
   const depth = () => produced - heard().length
 
+  function advanceMs(ms: number): void {
+    vi.advanceTimersByTime(ms)
+    slot = Math.floor((performance.now() - t0) / 20)
+  }
+
   function advance(slots: number): void {
-    slot += slots
-    vi.advanceTimersByTime(20 * slots)
+    advanceMs(20 * slots)
   }
 
   function push(n: number): void {
@@ -181,6 +185,43 @@ describe('ClientAudioMixer pays a late reply back after a stall', () => {
     expect(await endAfter([20, 40, 60])).toBe(one)
   })
 
+  it('many part-slot stalls inside one reply do not add up', async () => {
+    const len = 150 // 3 s
+    // A tick comes 20 ms after the last one; a stall makes it 95 ms later.
+    const endAfter = async (stalls: number) => {
+      reset()
+      let stalled = 0
+      for (let tick = 1; heard().length < len; tick += 1) {
+        const stall = stalled < stalls && tick % 2 === 0
+        if (stall) stalled += 1
+        advanceMs(stall ? 115 : 20)
+        produce(len)
+        await pump()
+        expect(slot).toBeLessThan(5_000)
+      }
+      expect(stalled).toBe(stalls)
+      expect(heard()).toEqual(range(len))
+      return performance.now() - t0
+    }
+    const without = await endAfter(0)
+    expect(without).toBe(20 * len)
+    expect(await endAfter(20)).toBeLessThanOrEqual(without + 40)
+  })
+
+  it.each([0, 1_000])(
+    'slot times stay on the grid after a 95 ms stall (reply of %i frames)',
+    async (len) => {
+      await step(1, len)
+      renders = []
+      for (const gap of [115, 20, 20, 20]) {
+        advanceMs(gap)
+        produce(len)
+        await pump()
+      }
+      expect(renders.map((at) => at - t0)).toEqual([60, 80, 100, 120, 140, 160, 180])
+    },
+  )
+
   it.each([1, 2, 3, 4, 5, 6])(
     'a barge-in leaves no debt to a reply that starts %i slots later',
     async (gap) => {
@@ -243,7 +284,7 @@ describe('ClientAudioMixer pays a late reply back after a stall', () => {
       reset()
       const len = 50 + rnd(100)
       while (heard().length < len) {
-        advance(rnd(6) === 0 ? 1 + rnd(40) : 1)
+        advanceMs(rnd(6) === 0 ? 20 + rnd(800) : 20)
         // Either task can run first; the producer may miss a tick.
         const order = rnd(4)
         if (order > 1) produce(len)

@@ -94,9 +94,9 @@ describe.skipIf(!nativeAvailable())('ClientAudioMixer pump renders at its slot t
     expectConsecutive(audible())
   })
 
-  it.each([10, 30])(
-    'a talker is heard once while a reply is paid back after a stall of %i slots',
-    async (stall) => {
+  it.each([95, 180, 215, 580])(
+    'a talker is heard once while a reply is paid back after a stall of %i ms',
+    async (stallMs) => {
       const total = 120
       const graph = new AudioMixGraph()
       const m = new ClientAudioMixer({ graph })
@@ -131,28 +131,37 @@ describe.skipIf(!nativeAvailable())('ClientAudioMixer pump renders at its slot t
       }
       const render = vi.spyOn(graph, 'renderOutput')
       let driverRenders = 0
-      for (let slot = 1; slot <= total + 5; slot++) {
-        vi.advanceTimersByTime(PCM_FRAME_DURATION_MS)
-        if (slot <= total) graph.pushFrame('talker', constantFrame(amp(slot - 1)))
-        // The reply's PCM is silence, so the output carries only the talker.
-        tee(constantFrame(0), PCM_FRAME_DURATION_MS)
+      const start = performance.now()
+      let nextTick = 20
+      for (let wall = 1; wall <= 20 * (total + 5); wall++) {
+        vi.advanceTimersByTime(1)
+        if (wall % 20 === 13) {
+          const k = Math.floor(wall / 20)
+          if (k < total) graph.pushFrame('talker', constantFrame(amp(k)))
+          // The reply's PCM is silence, so the output carries only the talker.
+          tee(constantFrame(0), PCM_FRAME_DURATION_MS)
+        }
         // A listener on time keeps the media clock running during the stall.
-        graph.renderOutput('driver', performance.now())
-        driverRenders += 1
-        if (slot >= 40 && slot < 40 + stall - 1) continue
+        if (wall % 20 === 17) {
+          graph.renderOutput('driver', start + wall)
+          driverRenders += 1
+        }
+        if (wall !== nextTick) continue
+        // One tick comes `stallMs` late.
+        nextTick += wall === 780 ? 20 + stallMs : 20
         await m.pumpMixFrame('payee', o)
       }
       const stats = graph.mixStats('talker')!
       const info = JSON.stringify({ stats, heardTicks })
       const extra = writes - (render.mock.calls.length - driverRenders)
-      expect(extra, info).toBe(stall - 4)
+      expect(extra, info).toBe(Math.floor((20 + stallMs) / 20) - 4)
       // Up to the last frame; after it the queue conceals (a counted repeat).
       const flat = heardTicks.slice(0, heardTicks.indexOf(total - 1) + 1)
       expect(flat.length, info).toBeGreaterThan(0)
       for (let i = 1; i < flat.length; i++) expect(flat[i]!, info).toBeGreaterThan(flat[i - 1]!)
       expect(stats.listenerRepeated, info).toBe(0)
       expect(flat.at(-1)! - flat[0]! + 1 - flat.length, info).toBe(stats.listenerSkipped)
-      expect(stats.listenerSkipped > 0, info).toBe(stall === 30)
+      expect(stats.listenerSkipped > 0, info).toBe(stallMs === 580)
     },
   )
 })

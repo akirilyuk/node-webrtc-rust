@@ -80,7 +80,7 @@ export interface NativePumpStats {
   framesWritten: number
   /** Due slots skipped during an active TTS stream. */
   slotsSkipped: number
-  /** Times the pump clock was rebased after a long stall. */
+  /** Long stalls (more than 4 slots at once). */
   rebases: number
 }
 

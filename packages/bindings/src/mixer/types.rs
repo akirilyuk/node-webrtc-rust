@@ -283,6 +283,6 @@ pub struct JsNativePumpStats {
     pub frames_written: f64,
     /// Due slots skipped during an active TTS stream.
     pub slots_skipped: f64,
-    /// Times the pump clock was rebased after a long stall.
+    /// Long stalls (more than 4 slots at once).
     pub rebases: f64,
 }

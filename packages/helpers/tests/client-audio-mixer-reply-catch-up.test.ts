@@ -222,6 +222,55 @@ describe('ClientAudioMixer pays a late reply back after a stall', () => {
     },
   )
 
+  it('an ended reply closes under back-to-back stalls', async () => {
+    for (let i = 0; i < 10; i += 1) await step(1, 10)
+    expect(heard()).toEqual(range(10))
+    for (let tick = 1; tick <= 12; tick += 1) {
+      advanceMs(120)
+      const tickResult = await pump()
+      if (tick >= 2) expect(tickResult, `tick ${tick}`).toEqual({ frames: 4, extra: 0 })
+    }
+    expect(heard()).toEqual(range(10))
+    // The next reply starts without the old one's debt.
+    for (let tick = 0; tick < 10; tick += 1) {
+      advanceMs(20)
+      if (tick === 0) push(30)
+      expect(await pump(), `tick ${tick}`).toEqual({ frames: 1, extra: 0 })
+    }
+  })
+
+  it.each([
+    { name: 'the producer catches up fully after each', firstPush: Infinity, silence: 1 },
+    { name: 'the first catch-up is cut off after 3 frames', firstPush: 3, silence: 2 },
+  ])('back-to-back stalls inside a reply keep the debt: $name', async ({ firstPush, silence }) => {
+    const len = 200
+    for (let i = 0; i < 20; i += 1) await step(1, len)
+    const before = written.length - heard().length
+    // The pump wakes first after each stall of the clock, the producer after it.
+    for (let stall = 0; stall < 10; stall += 1) {
+      advanceMs(120)
+      await pump()
+      push(Math.min(slot - produced, stall === 0 ? firstPush : Infinity))
+    }
+    expect(written.length - heard().length - before).toBe(silence)
+    // Only the slots written as silence stay as delay.
+    expect(await finish(len)).toBe(len + silence)
+  })
+
+  it('two empty stall ticks in a row end the debt', async () => {
+    // Known limit: this looks the same as an ended reply, so the delay of these stalls stays.
+    const len = 100
+    for (let i = 0; i < 10; i += 1) await step(1, len)
+    for (let stall = 0; stall < 2; stall += 1) {
+      advanceMs(120)
+      await pump()
+    }
+    expect(heard()).toEqual(range(10))
+    // The drain catches up: every frame plays, one per tick, 12 slots late.
+    while (heard().length < len) expect((await step(1, len)).extra).toBe(0)
+    expect(await finish(len)).toBe(112)
+  })
+
   it.each([1, 2, 3, 4, 5, 6])(
     'a barge-in leaves no debt to a reply that starts %i slots later',
     async (gap) => {

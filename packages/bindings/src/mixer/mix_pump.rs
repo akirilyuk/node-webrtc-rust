@@ -139,6 +139,8 @@ pub(crate) struct PumpScheduler {
     pub(crate) owed: u64,
     /// A frame of the current reply was planned and the stream has not ended since.
     pub(crate) reply_open: bool,
+    /// A stall kept the reply active since its last frame; the next empty stall tick does not.
+    pub(crate) stall_grace_used: bool,
 }
 
 impl PumpScheduler {
@@ -152,6 +154,7 @@ impl PumpScheduler {
             skipped: 0,
             owed: 0,
             reply_open: false,
+            stall_grace_used: false,
         }
     }
 
@@ -166,6 +169,7 @@ impl PumpScheduler {
     pub(crate) fn forget_reply(&mut self) {
         self.owed = 0;
         self.reply_open = false;
+        self.stall_grace_used = false;
     }
 
     /// Plans the slots due at `now`. `tts` pops the next queued frame; `queue_len` is read after
@@ -201,7 +205,12 @@ impl PumpScheduler {
             }
             // The stall may have held up the TTS drain too, so the queue can still be empty and
             // the last enqueue old: a reply that was playing before the stall is still active.
-            tts_active |= self.reply_open;
+            // For one empty stall tick only, so that an ended reply also closes under back-to-back
+            // stalls. A reply whose drain misses two stall ticks in a row loses its debt.
+            if self.reply_open && !self.stall_grace_used {
+                tts_active = true;
+                self.stall_grace_used = true;
+            }
             self.written += given_up;
             self.rebases += 1;
             due = PUMP_MAX_FRAMES_PER_TICK;
@@ -215,6 +224,7 @@ impl PumpScheduler {
                 self.written += 1;
                 self.consecutive_skips = 0;
                 self.reply_open = true;
+                self.stall_grace_used = false;
             } else if tts_active && self.consecutive_skips < TTS_MAX_CONSECUTIVE_SKIPS {
                 self.consecutive_skips += 1;
                 self.written += 1;
@@ -237,7 +247,11 @@ impl PumpScheduler {
             }
         }
         self.queue_was_non_empty = queue_len() > 0;
-        if !tts_active && !self.queue_was_non_empty {
+        // A reply that just played a frame has not ended, also when the queue is empty again.
+        let played = actions
+            .iter()
+            .any(|a| !matches!(a, SlotAction::Silence { .. }));
+        if !tts_active && !self.queue_was_non_empty && !played {
             self.forget_reply();
         }
         actions
@@ -915,6 +929,89 @@ mod tests {
             }
             assert_eq!(times, [60, 80, 100, 120, 140, 160, 180], "tts {tts}");
         }
+    }
+
+    #[test]
+    fn an_ended_reply_closes_under_back_to_back_stalls() {
+        let mut sim = Sim::new(1, 10);
+        for _ in 0..10 {
+            sim.step(1);
+        }
+        assert_eq!(sim.heard.len(), 10, "the reply has ended");
+        for tick in 1..=12 {
+            sim.advance_ms(120);
+            let actions = sim.pump();
+            if tick >= 2 {
+                let silent = |a: &SlotAction| matches!(a, SlotAction::Silence { .. });
+                assert_eq!(actions.len(), 4, "tick {tick}");
+                assert!(actions.iter().all(silent), "tick {tick}");
+                assert_eq!(sim.sched.owed, 0, "tick {tick}");
+            }
+        }
+        // The next reply starts without the old one's debt.
+        for tick in 0..10 {
+            sim.advance_ms(20);
+            if tick == 0 {
+                sim.push(30);
+            }
+            let actions = sim.pump();
+            assert_eq!((actions.len(), extras(&actions)), (1, 0), "tick {tick}");
+        }
+    }
+
+    /// Ten stalls of 120 ms back to back inside a reply. After each stall the pump wakes first
+    /// and the producer then writes `after_pump(stall, due)` of its `due` frames.
+    fn end_after_back_to_back_stalls(after_pump: impl Fn(u64, u64) -> u64) -> (u64, u64) {
+        let mut sim = Sim::new(1, 200);
+        for _ in 0..20 {
+            sim.step(1);
+        }
+        let mut silence = 0;
+        for stall in 0..10 {
+            sim.advance_ms(120);
+            let actions = sim.pump();
+            silence += (actions.len() - tts_ids(&actions).len()) as u64;
+            let due = sim.slot.min(sim.reply_len) - sim.produced;
+            sim.push(after_pump(stall, due));
+        }
+        (sim.finish(), silence)
+    }
+
+    #[test]
+    fn a_reply_in_progress_keeps_its_debt_under_back_to_back_stalls() {
+        // Only the slots written as silence stay as delay.
+        let (end, silence) = end_after_back_to_back_stalls(|_, due| due);
+        assert_eq!(silence, 1);
+        assert_eq!(end, 200 + silence);
+    }
+
+    #[test]
+    fn a_partial_catch_up_keeps_the_debt() {
+        // The producer is cut off after 3 frames once, then catches up fully.
+        let (end, silence) =
+            end_after_back_to_back_stalls(|stall, due| if stall == 0 { 3 } else { due });
+        assert_eq!(silence, 2);
+        assert_eq!(end, 200 + silence);
+    }
+
+    #[test]
+    fn two_empty_stall_ticks_in_a_row_end_the_debt() {
+        // Known limit: this looks the same as an ended reply, so the delay of these stalls stays.
+        let mut sim = Sim::new(1, 100);
+        for _ in 0..10 {
+            sim.step(1);
+        }
+        sim.advance_ms(120);
+        assert!(tts_ids(&sim.pump()).is_empty());
+        assert_eq!(sim.sched.owed, 5, "2 slots given up and 3 skipped");
+        sim.advance_ms(120);
+        assert!(tts_ids(&sim.pump()).is_empty());
+        assert_eq!(sim.sched.owed, 0);
+        // The drain catches up: every frame plays, one per tick, 12 slots late.
+        while sim.heard.len() < 100 {
+            assert_eq!(extras(&sim.step(1)), 0);
+        }
+        assert_eq!(sim.finish(), 112);
     }
 
     #[test]

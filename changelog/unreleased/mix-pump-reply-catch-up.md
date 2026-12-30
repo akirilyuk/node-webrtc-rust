@@ -1,3 +1,0 @@
-### Fixed
-
-- **helpers, bindings:** A reply no longer stays late after a CPU stall. When the mix pump of a listener was held up for more than 80 ms, it gave up the overdue 20 ms slots but kept the reply's frames queued, so every stall moved the rest of the reply further back. The pump now remembers the slots a reply lost and pays them back with at most one extra frame per tick. No frame is dropped, and a barge-in or a pause clears what is owed. The pump also keeps its 20 ms slot grid after a stall; before, each long stall moved it by up to 20 ms. This applies to the native pump and the JavaScript pump.

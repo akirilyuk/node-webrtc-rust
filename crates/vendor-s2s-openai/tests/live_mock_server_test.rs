@@ -210,7 +210,7 @@ async fn handshake_url_bearer_and_session_start_bodies() {
         "audio": {"format": {"type": "audio/pcm", "rate": 24000},
                   "output": {"voice": "marin"}},
         "delegation": {"type": "responses", "responses": {
-            "model": "gpt-6.3-astra", "tool_choice": "auto",
+            "model": "gpt-6-luna", "tool_choice": "auto",
             "tools": [{"type": "function", "name": "lookup", "description": "Look it up",
                        "parameters": {"type": "object",
                                       "properties": {"q": {"type": "string"}}}}]}}}});

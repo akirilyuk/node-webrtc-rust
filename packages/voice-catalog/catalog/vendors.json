@@ -175,7 +175,7 @@
       },
       "s2sVoiceIds": "listed",
       "defaultS2sVoice": "marin",
-      "defaultS2sDelegateModel": "gpt-6.3-astra",
+      "defaultS2sDelegateModel": "gpt-6-luna",
       "s2sDocs": "https://developers.openai.com/api/reference/resources/live"
     },
     {

@@ -95,7 +95,7 @@ describe('speech-to-speech catalog entries', () => {
     ])
     expect(defaultS2sModel('openai')).toBe('gpt-live-1.2')
     expect(defaultS2sVoice('openai')).toBe('marin')
-    expect(defaultS2sDelegateModel('openai')).toBe('gpt-6.3-astra')
+    expect(defaultS2sDelegateModel('openai')).toBe('gpt-6-luna')
     expect(s2sVoiceIds('openai')).toBe('listed')
     expect(s2sVoicesForModel('openai', 'gpt-live-1.2')).toHaveLength(48)
     expect(s2sVoicesForModel('openai', 'gpt-live-1.1')).toHaveLength(48)

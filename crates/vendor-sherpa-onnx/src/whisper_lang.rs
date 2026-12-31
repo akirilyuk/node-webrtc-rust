@@ -396,8 +396,10 @@ mod tests {
             }
             let bytes = std::fs::read(&p).unwrap();
             let samples: Vec<f32> = bytes[44..]
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
                 .collect();
             assert_same(&samples);
             seen += 1;

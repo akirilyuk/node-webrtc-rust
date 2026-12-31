@@ -4,11 +4,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
-use node_webrtc_rust_speech::s2s::{S2sOutput, S2sSessionConfig, S2sVendor};
+use node_webrtc_rust_speech::s2s::{
+    PlaybackReport, S2sAudioFormat, S2sFactory, S2sOutput, S2sProvider, S2sSessionConfig, S2sVendor,
+};
 use node_webrtc_rust_speech::{
     ConversationItem, RealtimeEvent, RealtimeEventKind as K, RealtimeVoiceAgent,
-    RealtimeVoiceAgentConfig, TextSource, ToolCallAnswer, ToolHandler, ToolResultSource,
-    VendorRegistry,
+    RealtimeVoiceAgentConfig, SpeechResult, TextSource, ToolCallAnswer, ToolHandler,
+    ToolResultSource, VendorRegistry,
 };
 use node_webrtc_rust_vendor_mock::{MockS2s, MockS2sFactory};
 use tokio::sync::broadcast;
@@ -24,11 +26,17 @@ struct H {
 }
 
 async fn harness(mock: MockS2s, tweak: impl FnOnce(&mut RealtimeVoiceAgentConfig)) -> H {
+    let factory = Arc::new(MockS2sFactory::new(mock.clone()));
+    harness_with(factory, mock, tweak).await
+}
+
+async fn harness_with(
+    factory: Arc<dyn S2sFactory>,
+    mock: MockS2s,
+    tweak: impl FnOnce(&mut RealtimeVoiceAgentConfig),
+) -> H {
     let mut reg = VendorRegistry::new();
-    reg.register_s2s(
-        S2sVendor::Openai,
-        Arc::new(MockS2sFactory::new(mock.clone())),
-    );
+    reg.register_s2s(S2sVendor::Openai, factory);
     let mut cfg = RealtimeVoiceAgentConfig::new(S2sSessionConfig::new(S2sVendor::Openai));
     tweak(&mut cfg);
     let agent = RealtimeVoiceAgent::new(cfg, Arc::new(reg));
@@ -743,6 +751,134 @@ async fn final_between_interruption_and_response_end_updates_the_item() {
     let rows = agent_rows(&h);
     assert_eq!(rows.len(), 1, "{rows:?}");
     assert_eq!((rows[0].0.as_str(), rows[0].1), ("ok", true));
+}
+
+/// The mock with a `report_playback` that takes [`REPORT_MS`], like a vendor on a slow connection.
+#[derive(Clone)]
+struct SlowReport(MockS2s);
+
+const REPORT_MS: u64 = 200;
+
+#[async_trait::async_trait]
+impl S2sProvider for SlowReport {
+    fn vendor_name(&self) -> &'static str {
+        self.0.vendor_name()
+    }
+    async fn open(&self, cfg: &S2sSessionConfig) -> SpeechResult<()> {
+        self.0.open(cfg).await
+    }
+    fn input_format(&self) -> S2sAudioFormat {
+        self.0.input_format()
+    }
+    fn needs_continuous_input(&self) -> bool {
+        self.0.needs_continuous_input()
+    }
+    async fn push_audio(&self, pcm: Bytes) -> SpeechResult<()> {
+        self.0.push_audio(pcm).await
+    }
+    async fn next_output(&self, wait: Duration) -> SpeechResult<Option<S2sOutput>> {
+        self.0.next_output(wait).await
+    }
+    async fn submit_tool_result(&self, id: &str, output: &str, is_error: bool) -> SpeechResult<()> {
+        self.0.submit_tool_result(id, output, is_error).await
+    }
+    async fn report_playback(&self, r: PlaybackReport) -> SpeechResult<()> {
+        self.0.report_playback(r).await?;
+        sleep(Duration::from_millis(REPORT_MS)).await;
+        Ok(())
+    }
+    async fn close(&self) -> SpeechResult<()> {
+        self.0.close().await
+    }
+}
+
+impl S2sFactory for SlowReport {
+    fn create(&self, _cfg: &S2sSessionConfig) -> SpeechResult<Arc<dyn S2sProvider>> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+/// The interruption, the items (`id:text:source`) and the end of the session, in event order.
+fn item_story(evs: &[RealtimeEvent]) -> Vec<String> {
+    evs.iter()
+        .filter_map(|e| match (e.kind, &e.item) {
+            (K::Interrupted, _) => Some("interrupted".to_string()),
+            (K::Closed, _) => Some("closed".to_string()),
+            (_, Some(item)) => Some(item_line(item)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn item_line(item: &ConversationItem) -> String {
+    match item {
+        ConversationItem::Agent {
+            id,
+            text,
+            text_source,
+            interrupted: true,
+            ..
+        } => format!("{id}:{text}:{text_source:?}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The interrupted item does not wait for the playback report, and the vendor's late final
+/// updates it under the same id.
+#[tokio::test(start_paused = true)]
+async fn late_final_after_an_interruption_updates_the_item_already_emitted() {
+    let mock = MockS2s::new(24_000);
+    let mut h = harness_with(Arc::new(SlowReport(mock.clone())), mock, |_| {}).await;
+    h.mock.send(S2sOutput::AgentTranscript {
+        text: "It is".into(),
+        is_final: false,
+    });
+    h.mock.send(audio(1000, 24_000));
+    sleep(Duration::from_millis(100)).await;
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(0),
+    });
+    h.mock.send(agent_final("It is noon."));
+    // The playback report is still running.
+    sleep(Duration::from_millis(REPORT_MS / 2)).await;
+    assert!(h.mock.reports().last().unwrap().done);
+    assert_eq!(
+        item_story(&drain(&mut h.rx)),
+        ["interrupted", "item-1:It is:AssembledDeltas"]
+    );
+    sleep(Duration::from_millis(REPORT_MS)).await;
+    let updated = "item-1:It is noon.:VendorFinal";
+    assert_eq!(item_story(&drain(&mut h.rx)), [updated]);
+    let log: Vec<_> = h.agent.conversation().iter().map(item_line).collect();
+    assert_eq!(log, [updated]);
+}
+
+/// `stop()` while the playback report hangs: the final behind it is never read, the item keeps its
+/// assembled text and comes before `Closed`.
+#[tokio::test(start_paused = true)]
+async fn stop_before_the_late_final_keeps_the_assembled_item() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.set_block_report(true);
+    h.mock.send(S2sOutput::AgentTranscript {
+        text: "It is".into(),
+        is_final: false,
+    });
+    h.mock.send(audio(1000, 24_000));
+    sleep(Duration::from_millis(100)).await;
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(0),
+    });
+    sleep(Duration::from_millis(50)).await;
+    h.mock.send(agent_final("It is noon."));
+    h.agent.stop().await.unwrap();
+    sleep(Duration::from_secs(1)).await;
+    let assembled = "item-1:It is:AssembledDeltas";
+    assert_eq!(
+        item_story(&drain(&mut h.rx)),
+        ["interrupted", assembled, "closed"]
+    );
+    let log: Vec<_> = h.agent.conversation().iter().map(item_line).collect();
+    assert_eq!(log, [assembled]);
 }
 
 #[tokio::test(start_paused = true)]

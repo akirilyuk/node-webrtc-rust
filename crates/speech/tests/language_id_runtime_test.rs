@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use node_webrtc_rust_speech::config::{
     LanguageIdConfig, LanguageIdTiming, SendTextToTtsOptions, SttConfig, SttVendor, TtsConfig,
-    TtsVendor, VadConfig, VoiceAgentConfig,
+    TtsVendor, VadConfig, VoiceAgentConfig, VoiceSessionContext,
 };
 use node_webrtc_rust_speech::events::{SpeechEvent, SpeechEventKind};
 use node_webrtc_rust_speech::pipeline::{
@@ -28,10 +28,16 @@ struct FakeLanguageId {
     /// The first call waits for a permit.
     park_first: Option<Arc<Semaphore>>,
     results: Vec<LanguageIdResult>,
+    /// Session contexts bound to this provider.
+    bound: Arc<Mutex<Vec<VoiceSessionContext>>>,
 }
 
 #[async_trait::async_trait]
 impl LanguageIdProvider for FakeLanguageId {
+    fn bind_session_context(&self, ctx: &VoiceSessionContext) {
+        self.bound.lock().unwrap().push(ctx.clone());
+    }
+
     async fn identify(
         &self,
         _pcm: Bytes,
@@ -124,6 +130,7 @@ struct LidFactory {
     block: bool,
     park_first: Option<Arc<Semaphore>>,
     results: Vec<LanguageIdResult>,
+    bound: Arc<Mutex<Vec<VoiceSessionContext>>>,
 }
 
 impl VendorFactory for LidFactory {
@@ -160,6 +167,7 @@ impl VendorFactory for LidFactory {
             block: self.block,
             park_first: self.park_first.clone(),
             results: self.results.clone(),
+            bound: Arc::clone(&self.bound),
         })))
     }
 }
@@ -172,6 +180,7 @@ struct Setup {
     long_tts: bool,
     park_first: Option<Arc<Semaphore>>,
     results: Vec<LanguageIdResult>,
+    start_ctx: Option<VoiceSessionContext>,
 }
 
 impl Setup {
@@ -183,6 +192,7 @@ impl Setup {
             long_tts: false,
             park_first: None,
             results: Vec::new(),
+            start_ctx: None,
         }
     }
 }
@@ -193,6 +203,8 @@ struct Harness {
     calls: Arc<AtomicUsize>,
     /// Providers created.
     created: Arc<AtomicUsize>,
+    /// Session contexts bound to language ID providers.
+    bound: Arc<Mutex<Vec<VoiceSessionContext>>>,
     rx: Rx,
 }
 
@@ -228,6 +240,7 @@ fn lid_config(enabled: Option<bool>, model_path: Option<&str>) -> LanguageIdConf
 async fn build(setup: Setup) -> Harness {
     let calls = Arc::new(AtomicUsize::new(0));
     let created = Arc::new(AtomicUsize::new(0));
+    let bound = Arc::new(Mutex::new(Vec::new()));
     let factory = Arc::new(LidFactory {
         long_tts: setup.long_tts,
         calls: Arc::clone(&calls),
@@ -235,6 +248,7 @@ async fn build(setup: Setup) -> Harness {
         block: setup.block,
         park_first: setup.park_first,
         results: setup.results,
+        bound: Arc::clone(&bound),
     });
     let mut registry = VendorRegistry::new();
     registry.register_stt(
@@ -290,11 +304,12 @@ async fn build(setup: Setup) -> Harness {
     let rx = agent.subscribe_events();
     let writer: node_webrtc_rust_speech::PcmWriter = Arc::new(|_pcm, _ms| Ok(()));
     agent.attach(Arc::new(|| Ok(None)), writer).await.unwrap();
-    agent.start(None).await.unwrap();
+    agent.start(setup.start_ctx).await.unwrap();
     Harness {
         agent,
         calls,
         created,
+        bound,
         rx,
     }
 }
@@ -716,4 +731,40 @@ async fn disable_then_enable_in_silence_without_stt_gate() {
     silence(&h.agent, 20).await;
     speech_without_gate_expects_user_language(&mut h).await;
     h.agent.stop().await.unwrap();
+}
+
+fn ctx_s1() -> VoiceSessionContext {
+    VoiceSessionContext {
+        session_id: Some("s1".into()),
+        ..Default::default()
+    }
+}
+
+fn last_bound_session_id(h: &Harness) -> Option<String> {
+    h.bound
+        .lock()
+        .unwrap()
+        .last()
+        .and_then(|c| c.session_id.clone())
+}
+
+#[tokio::test]
+async fn start_binds_session_context_to_language_id() {
+    let mut setup = Setup::new(Some(lid_config(Some(true), Some("/fake/lid"))));
+    setup.start_ctx = Some(ctx_s1());
+    let h = build(setup).await;
+    assert_eq!(last_bound_session_id(&h).as_deref(), Some("s1"));
+}
+
+#[tokio::test]
+async fn runtime_enable_binds_session_context() {
+    let mut setup = Setup::new(Some(lid_config(Some(false), Some("/fake/lid"))));
+    setup.start_ctx = Some(ctx_s1());
+    let h = build(setup).await;
+    assert!(
+        h.bound.lock().unwrap().is_empty(),
+        "no provider while disabled"
+    );
+    h.agent.set_language_id_enabled(true).await.unwrap();
+    assert_eq!(last_bound_session_id(&h).as_deref(), Some("s1"));
 }

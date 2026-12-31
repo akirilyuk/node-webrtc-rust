@@ -2,7 +2,8 @@
 
 mod mock_server;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -70,6 +71,10 @@ async fn full_response_maps_to_language_id_result() {
             gap: Some(1.5),
             allowed_logits: Some(vec![("en".into(), 3.0), ("es".into(), 5.0)]),
         })
+    );
+    assert_eq!(
+        state.lid_last_auth.lock().unwrap().as_deref(),
+        Some("Bearer test-token")
     );
     let req = state.lid_last_request.lock().unwrap().clone().unwrap();
     assert_eq!(
@@ -160,4 +165,44 @@ fn endpoint_without_model_path_is_a_config_error() {
     let mut cfg = lid_cfg("http://127.0.0.1:1");
     cfg.model_path = None;
     assert!(ClusterLanguageId::new(&cfg).is_err());
+}
+
+#[tokio::test]
+async fn early_cancel_is_not_reported_as_a_timeout() {
+    let state = MockSpeechState::default();
+    state.lid_cancelled.store(true, Ordering::SeqCst);
+    let (url, shutdown) = spawn_mock_speech(state.clone()).await.unwrap();
+    let lid = ClusterLanguageId::new(&lid_cfg(&url)).unwrap();
+    let started = Instant::now();
+    let err = lid.identify(clip(), 16_000).await.unwrap_err();
+    assert!(started.elapsed() < Duration::from_millis(1000));
+    let text = err.to_string();
+    assert!(!text.contains("timed out"), "{text}");
+    assert!(text.to_lowercase().contains("cancel"), "{text}");
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn timeout_dials_a_new_connection() {
+    // A listener that accepts and holds sockets without ever answering.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    let holder = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            held.push(socket);
+        }
+    });
+    let mut cfg = lid_cfg(&url);
+    cfg.timeout_ms = Some(200);
+    let lid = ClusterLanguageId::new(&cfg).unwrap();
+    for _ in 0..2 {
+        let err = lid.identify(clip(), 16_000).await.unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    holder.abort();
 }

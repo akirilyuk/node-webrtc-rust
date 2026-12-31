@@ -98,6 +98,10 @@ pub struct MockSpeechState {
     pub lid_last_request: Arc<Mutex<Option<IdentifyLanguageRequest>>>,
     /// While `true`, `identify_language` answers `UNAVAILABLE`.
     pub lid_unavailable: Arc<AtomicBool>,
+    /// While `true`, `identify_language` answers `CANCELLED` at once.
+    pub lid_cancelled: Arc<AtomicBool>,
+    /// `authorization` metadata of the last `identify_language` call.
+    pub lid_last_auth: Arc<Mutex<Option<String>>>,
     /// `identify_language` sleeps this many ms before answering (0 = none).
     pub lid_delay_ms: Arc<AtomicUsize>,
 }
@@ -146,7 +150,15 @@ impl Speech for MockSpeech {
         request: Request<IdentifyLanguageRequest>,
     ) -> Result<Response<IdentifyLanguageResponse>, Status> {
         self.state.lid_calls.fetch_add(1, Ordering::SeqCst);
+        *self.state.lid_last_auth.lock().unwrap() = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
         *self.state.lid_last_request.lock().unwrap() = Some(request.into_inner());
+        if self.state.lid_cancelled.load(Ordering::SeqCst) {
+            return Err(Status::cancelled("mock: cancelled"));
+        }
         let delay = self.state.lid_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay as u64)).await;

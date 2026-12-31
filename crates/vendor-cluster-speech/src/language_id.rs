@@ -98,15 +98,19 @@ impl ClusterLanguageId {
         }
     }
 
-    fn status_error(&self, status: &tonic::Status) -> SpeechError {
-        // The call deadline is also sent to tonic, which may cancel before the outer timeout fires.
-        let timed_out = matches!(
+    fn status_error(&self, status: &tonic::Status, deadline: Instant) -> SpeechError {
+        // The call deadline is also sent to tonic, which may cancel before the outer timeout
+        // fires. "Timed out" is only said once the deadline has passed; any other cancel keeps
+        // its status code. Both drop the cached channel.
+        let cancelled = matches!(
             status.code(),
             tonic::Code::Cancelled | tonic::Code::DeadlineExceeded
         );
-        if timed_out {
+        if cancelled {
             evict_lid_channel(&self.endpoint);
         }
+        let timed_out = status.code() == tonic::Code::DeadlineExceeded
+            || (cancelled && Instant::now() >= deadline);
         let message = if timed_out {
             format!(
                 "identify language timed out after {} ms",
@@ -139,7 +143,7 @@ impl ClusterLanguageId {
             .identify_language(request)
             .await
             .map(tonic::Response::into_inner)
-            .map_err(|status| self.status_error(&status))
+            .map_err(|status| self.status_error(&status, deadline))
     }
 }
 

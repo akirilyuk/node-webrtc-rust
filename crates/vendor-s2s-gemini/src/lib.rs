@@ -6,6 +6,7 @@ pub mod bidi;
 mod factory;
 pub mod interactions;
 mod session;
+mod speech_gate;
 
 pub use factory::GeminiS2sFactory;
 pub use session::GeminiSession;

@@ -27,6 +27,8 @@ use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
+use crate::speech_gate::SpeechGate;
+
 pub(crate) const NAME: &str = "gemini";
 const WS_BOUND: Duration = Duration::from_secs(10);
 const SEND_BOUND: Duration = Duration::from_secs(1);
@@ -108,6 +110,8 @@ pub(crate) struct ProtoState {
     pub transcripts: HashMap<String, Transcript>,
     /// Live Interactions: sample rate of the open output audio stream.
     pub out_rate: u32,
+    /// Live Interactions: drops the silence between two stretches of agent speech.
+    pub gate: SpeechGate,
 }
 
 /// What differs between BidiGenerateContent and Live Interactions.
@@ -452,6 +456,7 @@ impl S2sProvider for GeminiSession {
                 user_transcripts: cfg.user_transcripts,
                 transcripts: HashMap::new(),
                 out_rate: 24000,
+                gate: SpeechGate::default(),
             },
         };
         let reader = tokio::spawn(reader_task(stream, shared.clone(), out_tx, ctx));

@@ -1223,6 +1223,7 @@ impl VoiceAgent {
                     }
                 }
             };
+            let session_ctx = self.inner.lock().await.otel.session_context.clone();
             {
                 let mut provider = self.language_id.lock().await;
                 if provider.is_none() {
@@ -1232,6 +1233,9 @@ impl VoiceAgent {
                         .registry
                         .create_language_id(&create_cfg)?
                         .map(Arc::from);
+                    if let Some(lid) = provider.as_ref() {
+                        lid.bind_session_context(&session_ctx);
+                    }
                 }
             }
         }
@@ -2428,6 +2432,9 @@ impl VoiceAgent {
         }
         if let Some(tts) = self.tts.lock().await.as_ref() {
             tts.bind_session_context(&session_ctx);
+        }
+        if let Some(lid) = self.language_id.lock().await.as_ref() {
+            lid.bind_session_context(&session_ctx);
         }
         self.ensure_tts_drain_worker().await;
         if self.start_speaker_gate() {

@@ -14,6 +14,8 @@ node-webrtc-rust-speech = { path = "../speech", features = ["ort-shared-backend"
 ort = { version = "=2.0.0-rc.10", default-features = false, features = ["std", "alternative-backend"] }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+# Whisper LID mel spectrum (FFT instead of a plain DFT).
+rustfft = "6.4"
 
 # Pre-musl work: static Sherpa prebuilts (glibc, macOS, Windows, linux-gnu).
 [target.'cfg(not(target_env = "musl"))'.dependencies]

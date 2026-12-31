@@ -123,6 +123,9 @@ async fn stop_with_open_utterance(
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad: vad(),
         ..Default::default()
@@ -287,6 +290,9 @@ async fn stop_while_pumping(pcm: Arc<Vec<u8>>, stop_after: Duration) -> Option<D
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad: vad(),
         ..Default::default()

@@ -171,6 +171,46 @@ pub struct SynthesizeResponse {
     #[prost(bool, tag = "3")]
     pub last: bool,
 }
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IdentifyLanguageRequest {
+    /// Whisper LID bundle, absolute path under SHERPA_MODEL_ROOT
+    #[prost(message, optional, tag = "1")]
+    pub model: ::core::option::Option<ModelRef>,
+    /// one clip, mono s16le
+    #[prost(bytes = "bytes", tag = "2")]
+    pub pcm_s16le: ::prost::bytes::Bytes,
+    /// 16000
+    #[prost(uint32, tag = "3")]
+    pub sample_rate: u32,
+    /// ISO 639-1; empty = no restriction
+    #[prost(string, repeated, tag = "4")]
+    pub allowlist: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// unset = server default
+    #[prost(float, optional, tag = "5")]
+    pub allowlist_max_gap: ::core::option::Option<f32>,
+    #[prost(message, optional, tag = "6")]
+    pub ctx: ::core::option::Option<SessionContext>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct LanguageLogit {
+    #[prost(string, tag = "1")]
+    pub code: ::prost::alloc::string::String,
+    #[prost(float, tag = "2")]
+    pub logit: f32,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct IdentifyLanguageResponse {
+    /// unset or empty = nothing decided
+    #[prost(string, optional, tag = "1")]
+    pub language: ::core::option::Option<::prost::alloc::string::String>,
+    /// unrestricted top language; empty when not scored
+    #[prost(string, tag = "2")]
+    pub raw_language: ::prost::alloc::string::String,
+    #[prost(float, optional, tag = "3")]
+    pub gap: ::core::option::Option<f32>,
+    #[prost(message, repeated, tag = "4")]
+    pub allowed_logits: ::prost::alloc::vec::Vec<LanguageLogit>,
+}
 /// Generated client implementations.
 #[cfg(feature = "client")]
 pub mod speech_client {
@@ -179,10 +219,10 @@ pub mod speech_client {
         dead_code,
         missing_docs,
         clippy::wildcard_imports,
-        clippy::let_unit_value
+        clippy::let_unit_value,
     )]
-    use tonic::codegen::http::Uri;
     use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
     #[derive(Debug, Clone)]
     pub struct SpeechClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -226,8 +266,9 @@ pub mod speech_client {
                     <T as tonic::client::GrpcService<tonic::body::BoxBody>>::ResponseBody,
                 >,
             >,
-            <T as tonic::codegen::Service<http::Request<tonic::body::BoxBody>>>::Error:
-                Into<StdError> + std::marker::Send + std::marker::Sync,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::BoxBody>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
         {
             SpeechClient::new(InterceptedService::new(inner, interceptor))
         }
@@ -266,15 +307,22 @@ pub mod speech_client {
         pub async fn prepare(
             &mut self,
             request: impl tonic::IntoRequest<super::PrepareRequest>,
-        ) -> std::result::Result<tonic::Response<super::PrepareResponse>, tonic::Status> {
-            self.inner.ready().await.map_err(|e| {
-                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
-            })?;
+        ) -> std::result::Result<
+            tonic::Response<super::PrepareResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
             let codec = tonic::codec::ProstCodec::default();
             let path = http::uri::PathAndQuery::from_static("/speech.v1.Speech/Prepare");
             let mut req = request.into_request();
-            req.extensions_mut()
-                .insert(GrpcMethod::new("speech.v1.Speech", "Prepare"));
+            req.extensions_mut().insert(GrpcMethod::new("speech.v1.Speech", "Prepare"));
             self.inner.unary(req, path, codec).await
         }
         /// One stream == one SttProvider lifetime (VoiceAgent start..stop). Many utterances per stream.
@@ -285,11 +333,18 @@ pub mod speech_client {
             tonic::Response<tonic::codec::Streaming<super::TranscribeResponse>>,
             tonic::Status,
         > {
-            self.inner.ready().await.map_err(|e| {
-                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
-            })?;
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
             let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/speech.v1.Speech/Transcribe");
+            let path = http::uri::PathAndQuery::from_static(
+                "/speech.v1.Speech/Transcribe",
+            );
             let mut req = request.into_streaming_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("speech.v1.Speech", "Transcribe"));
@@ -303,15 +358,48 @@ pub mod speech_client {
             tonic::Response<tonic::codec::Streaming<super::SynthesizeResponse>>,
             tonic::Status,
         > {
-            self.inner.ready().await.map_err(|e| {
-                tonic::Status::unknown(format!("Service was not ready: {}", e.into()))
-            })?;
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
             let codec = tonic::codec::ProstCodec::default();
-            let path = http::uri::PathAndQuery::from_static("/speech.v1.Speech/Synthesize");
+            let path = http::uri::PathAndQuery::from_static(
+                "/speech.v1.Speech/Synthesize",
+            );
             let mut req = request.into_request();
             req.extensions_mut()
                 .insert(GrpcMethod::new("speech.v1.Speech", "Synthesize"));
             self.inner.server_streaming(req, path, codec).await
+        }
+        /// One unary call == one spoken-language identification of one clip (lid pool). The allowlist travels
+        /// with the request, so every decision rule stays in the client's nwr.
+        pub async fn identify_language(
+            &mut self,
+            request: impl tonic::IntoRequest<super::IdentifyLanguageRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::IdentifyLanguageResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic::codec::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/speech.v1.Speech/IdentifyLanguage",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(GrpcMethod::new("speech.v1.Speech", "IdentifyLanguage"));
+            self.inner.unary(req, path, codec).await
         }
     }
 }
@@ -323,7 +411,7 @@ pub mod speech_server {
         dead_code,
         missing_docs,
         clippy::wildcard_imports,
-        clippy::let_unit_value
+        clippy::let_unit_value,
     )]
     use tonic::codegen::*;
     /// Generated trait containing gRPC methods that should be implemented for use with SpeechServer.
@@ -337,7 +425,8 @@ pub mod speech_server {
         /// Server streaming response type for the Transcribe method.
         type TranscribeStream: tonic::codegen::tokio_stream::Stream<
                 Item = std::result::Result<super::TranscribeResponse, tonic::Status>,
-            > + std::marker::Send
+            >
+            + std::marker::Send
             + 'static;
         /// One stream == one SttProvider lifetime (VoiceAgent start..stop). Many utterances per stream.
         async fn transcribe(
@@ -347,13 +436,23 @@ pub mod speech_server {
         /// Server streaming response type for the Synthesize method.
         type SynthesizeStream: tonic::codegen::tokio_stream::Stream<
                 Item = std::result::Result<super::SynthesizeResponse, tonic::Status>,
-            > + std::marker::Send
+            >
+            + std::marker::Send
             + 'static;
         /// One call == one synthesize_progressive. Client cancel (drop stream) == barge-in.
         async fn synthesize(
             &self,
             request: tonic::Request<super::SynthesizeRequest>,
         ) -> std::result::Result<tonic::Response<Self::SynthesizeStream>, tonic::Status>;
+        /// One unary call == one spoken-language identification of one clip (lid pool). The allowlist travels
+        /// with the request, so every decision rule stays in the client's nwr.
+        async fn identify_language(
+            &self,
+            request: tonic::Request<super::IdentifyLanguageRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::IdentifyLanguageResponse>,
+            tonic::Status,
+        >;
     }
     #[derive(Debug)]
     pub struct SpeechServer<T> {
@@ -376,7 +475,10 @@ pub mod speech_server {
                 max_encoding_message_size: None,
             }
         }
-        pub fn with_interceptor<F>(inner: T, interceptor: F) -> InterceptedService<Self, F>
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
         where
             F: tonic::service::Interceptor,
         {
@@ -431,15 +533,21 @@ pub mod speech_server {
                 "/speech.v1.Speech/Prepare" => {
                     #[allow(non_camel_case_types)]
                     struct PrepareSvc<T: Speech>(pub Arc<T>);
-                    impl<T: Speech> tonic::server::UnaryService<super::PrepareRequest> for PrepareSvc<T> {
+                    impl<T: Speech> tonic::server::UnaryService<super::PrepareRequest>
+                    for PrepareSvc<T> {
                         type Response = super::PrepareResponse;
-                        type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
                         fn call(
                             &mut self,
                             request: tonic::Request<super::PrepareRequest>,
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);
-                            let fut = async move { <T as Speech>::prepare(&inner, request).await };
+                            let fut = async move {
+                                <T as Speech>::prepare(&inner, request).await
+                            };
                             Box::pin(fut)
                         }
                     }
@@ -468,18 +576,26 @@ pub mod speech_server {
                 "/speech.v1.Speech/Transcribe" => {
                     #[allow(non_camel_case_types)]
                     struct TranscribeSvc<T: Speech>(pub Arc<T>);
-                    impl<T: Speech> tonic::server::StreamingService<super::TranscribeRequest> for TranscribeSvc<T> {
+                    impl<
+                        T: Speech,
+                    > tonic::server::StreamingService<super::TranscribeRequest>
+                    for TranscribeSvc<T> {
                         type Response = super::TranscribeResponse;
                         type ResponseStream = T::TranscribeStream;
-                        type Future =
-                            BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::ResponseStream>,
+                            tonic::Status,
+                        >;
                         fn call(
                             &mut self,
-                            request: tonic::Request<tonic::Streaming<super::TranscribeRequest>>,
+                            request: tonic::Request<
+                                tonic::Streaming<super::TranscribeRequest>,
+                            >,
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);
-                            let fut =
-                                async move { <T as Speech>::transcribe(&inner, request).await };
+                            let fut = async move {
+                                <T as Speech>::transcribe(&inner, request).await
+                            };
                             Box::pin(fut)
                         }
                     }
@@ -508,20 +624,24 @@ pub mod speech_server {
                 "/speech.v1.Speech/Synthesize" => {
                     #[allow(non_camel_case_types)]
                     struct SynthesizeSvc<T: Speech>(pub Arc<T>);
-                    impl<T: Speech> tonic::server::ServerStreamingService<super::SynthesizeRequest>
-                        for SynthesizeSvc<T>
-                    {
+                    impl<
+                        T: Speech,
+                    > tonic::server::ServerStreamingService<super::SynthesizeRequest>
+                    for SynthesizeSvc<T> {
                         type Response = super::SynthesizeResponse;
                         type ResponseStream = T::SynthesizeStream;
-                        type Future =
-                            BoxFuture<tonic::Response<Self::ResponseStream>, tonic::Status>;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::ResponseStream>,
+                            tonic::Status,
+                        >;
                         fn call(
                             &mut self,
                             request: tonic::Request<super::SynthesizeRequest>,
                         ) -> Self::Future {
                             let inner = Arc::clone(&self.0);
-                            let fut =
-                                async move { <T as Speech>::synthesize(&inner, request).await };
+                            let fut = async move {
+                                <T as Speech>::synthesize(&inner, request).await
+                            };
                             Box::pin(fut)
                         }
                     }
@@ -547,19 +667,68 @@ pub mod speech_server {
                     };
                     Box::pin(fut)
                 }
-                _ => Box::pin(async move {
-                    let mut response = http::Response::new(empty_body());
-                    let headers = response.headers_mut();
-                    headers.insert(
-                        tonic::Status::GRPC_STATUS,
-                        (tonic::Code::Unimplemented as i32).into(),
-                    );
-                    headers.insert(
-                        http::header::CONTENT_TYPE,
-                        tonic::metadata::GRPC_CONTENT_TYPE,
-                    );
-                    Ok(response)
-                }),
+                "/speech.v1.Speech/IdentifyLanguage" => {
+                    #[allow(non_camel_case_types)]
+                    struct IdentifyLanguageSvc<T: Speech>(pub Arc<T>);
+                    impl<
+                        T: Speech,
+                    > tonic::server::UnaryService<super::IdentifyLanguageRequest>
+                    for IdentifyLanguageSvc<T> {
+                        type Response = super::IdentifyLanguageResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::IdentifyLanguageRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as Speech>::identify_language(&inner, request).await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = IdentifyLanguageSvc(inner);
+                        let codec = tonic::codec::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(empty_body());
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
             }
         }
     }

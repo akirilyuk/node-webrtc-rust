@@ -267,6 +267,9 @@ fn agent_with_slow_lid(stt_bytes: Arc<Mutex<usize>>) -> Arc<VoiceAgent> {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: Some(true),
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad,
         ..Default::default()
@@ -347,6 +350,9 @@ async fn language_id_does_not_block_inbound_pcm_or_stt() {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: Some(true),
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad,
         ..Default::default()
@@ -705,6 +711,9 @@ fn agent_with_overlap_tracking_lid(
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: Some(true),
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad,
         ..Default::default()
@@ -1026,6 +1035,9 @@ fn agent_with_final_once_stt(lid_sleep_ms: u64) -> Arc<VoiceAgent> {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: Some(true),
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad,
         ..Default::default()
@@ -1126,6 +1138,9 @@ fn agent_for_lid_gate_wakeup_test() -> Arc<VoiceAgent> {
                 lid_gate_max_wait_ms: Some(300),
                 timing: None,
                 tts_exclusion: Some(true),
+                endpoint: None,
+                api_key: None,
+                timeout_ms: None,
             }),
             vad,
             ..Default::default()
@@ -1387,6 +1402,9 @@ fn agent_with_counting_lid_report(
             lid_gate_max_wait_ms,
             timing,
             tts_exclusion,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad,
         ..Default::default()
@@ -1562,6 +1580,9 @@ fn agent_with_timed_overlap_lid(
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: Some(true),
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad,
         ..Default::default()
@@ -2124,6 +2145,9 @@ async fn lid_error_does_not_block_final() {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: Some(true),
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad,
         ..Default::default()
@@ -2278,6 +2302,9 @@ async fn tts_synthesis_waits_for_in_flight_lid() {
                 lid_gate_max_wait_ms: None,
                 timing: None,
                 tts_exclusion: Some(true),
+                endpoint: None,
+                api_key: None,
+                timeout_ms: None,
             }),
             vad,
             ..Default::default()
@@ -2566,6 +2593,9 @@ async fn remote_tts_exclusion_off_does_not_gate_final_or_tts() {
                 lid_gate_max_wait_ms: None,
                 timing: None,
                 tts_exclusion: Some(false),
+                endpoint: None,
+                api_key: None,
+                timeout_ms: None,
             }),
             vad,
             ..Default::default()
@@ -3885,6 +3915,9 @@ async fn gated_lid_agent(
             lid_gate_max_wait_ms: gate_wait_ms,
             timing: None,
             tts_exclusion: Some(true),
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad,
         ..Default::default()

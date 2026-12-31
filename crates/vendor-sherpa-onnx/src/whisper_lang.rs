@@ -265,6 +265,28 @@ pub(crate) fn slaney_mel_banks(n_mels: usize) -> Vec<Vec<f64>> {
 
 /// Whisper mel power spectrum (frames × n_mels), kaldi-native-fbank `WhisperFeatureComputer`.
 pub(crate) fn mel_power(samples: &[f32], banks: &[Vec<f64>]) -> Vec<f64> {
+    let fft = rustfft::FftPlanner::<f64>::new().plan_fft_forward(FRAME_LENGTH);
+    let mut cbuf = vec![rustfft::num_complex::Complex64::new(0.0, 0.0); FRAME_LENGTH];
+    let mut scratch =
+        vec![rustfft::num_complex::Complex64::new(0.0, 0.0); fft.get_inplace_scratch_len()];
+    mel_power_with(samples, banks, |frame, power| {
+        for (c, x) in cbuf.iter_mut().zip(frame) {
+            *c = rustfft::num_complex::Complex64::new(*x, 0.0);
+        }
+        fft.process_with_scratch(&mut cbuf, &mut scratch);
+        for (p, c) in power.iter_mut().zip(&cbuf) {
+            *p = c.norm_sqr();
+        }
+    })
+}
+
+/// Framing, window and mel projection around a per-frame power spectrum (`frame` of
+/// `FRAME_LENGTH` windowed samples in, `N_FFT_BINS` powers out).
+fn mel_power_with(
+    samples: &[f32],
+    banks: &[Vec<f64>],
+    mut spectrum: impl FnMut(&[f64], &mut [f64]),
+) -> Vec<f64> {
     let n = samples.len();
     if n == 0 {
         return Vec::new();
@@ -273,12 +295,6 @@ pub(crate) fn mel_power(samples: &[f32], banks: &[Vec<f64>]) -> Vec<f64> {
     let window: Vec<f64> = (0..FRAME_LENGTH)
         .map(|i| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / FRAME_LENGTH as f64).cos())
         .collect();
-    let (cos_t, sin_t): (Vec<f64>, Vec<f64>) = (0..FRAME_LENGTH)
-        .map(|j| {
-            let a = 2.0 * std::f64::consts::PI * j as f64 / FRAME_LENGTH as f64;
-            (a.cos(), a.sin())
-        })
-        .unzip();
     let n_mels = banks.len();
     let mut out = Vec::with_capacity(num_frames * n_mels);
     let mut frame = vec![0f64; FRAME_LENGTH];
@@ -297,15 +313,7 @@ pub(crate) fn mel_power(samples: &[f32], banks: &[Vec<f64>]) -> Vec<f64> {
             }
             *slot = samples[idx as usize] as f64 * window[j];
         }
-        for (k, p) in power.iter_mut().enumerate() {
-            let (mut re, mut im) = (0.0, 0.0);
-            for (j, x) in frame.iter().enumerate() {
-                let t = (k * j) % FRAME_LENGTH;
-                re += x * cos_t[t];
-                im -= x * sin_t[t];
-            }
-            *p = re * re + im * im;
-        }
+        spectrum(&frame, &mut power);
         for bank in banks {
             out.push(bank.iter().zip(&power).map(|(w, p)| w * p).sum());
         }
@@ -321,4 +329,81 @@ pub(crate) fn normalized_log_mel(samples: &[f32], banks: &[Vec<f64>]) -> Vec<f32
     logs.iter()
         .map(|x| ((x.max(max - 8.0) + 4.0) / 4.0) as f32)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The previous plain-DFT power spectrum, kept as the reference for the FFT path.
+    fn dft_power(frame: &[f64], power: &mut [f64]) {
+        let (cos_t, sin_t): (Vec<f64>, Vec<f64>) = (0..FRAME_LENGTH)
+            .map(|j| {
+                let a = 2.0 * std::f64::consts::PI * j as f64 / FRAME_LENGTH as f64;
+                (a.cos(), a.sin())
+            })
+            .unzip();
+        for (k, p) in power.iter_mut().enumerate() {
+            let (mut re, mut im) = (0.0, 0.0);
+            for (j, x) in frame.iter().enumerate() {
+                let t = (k * j) % FRAME_LENGTH;
+                re += x * cos_t[t];
+                im -= x * sin_t[t];
+            }
+            *p = re * re + im * im;
+        }
+    }
+
+    fn assert_same(samples: &[f32]) {
+        let banks = slaney_mel_banks(80);
+        let new = mel_power(samples, &banks);
+        let old = mel_power_with(samples, &banks, dft_power);
+        assert_eq!(new.len(), old.len());
+        assert!(!new.is_empty());
+        let scale = old.iter().cloned().fold(0.0, f64::max);
+        for (i, (a, b)) in new.iter().zip(&old).enumerate() {
+            // Relative to the value, with an absolute floor of 1e-6 of the peak for near-zero bins.
+            let tol = 1e-6 * b.abs().max(1e-6 * scale);
+            assert!((a - b).abs() <= tol, "bin {i}: fft {a} vs dft {b}");
+        }
+    }
+
+    #[test]
+    fn fft_matches_dft_on_sine_sweep() {
+        let sr = 16_000f64;
+        let n = 5 * 16_000;
+        let samples: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / sr;
+                // 100 Hz to 7.9 kHz linear chirp over 5 s.
+                let phase =
+                    2.0 * std::f64::consts::PI * (100.0 * t + 0.5 * (7_800.0 / 5.0) * t * t);
+                (0.5 * phase.sin()) as f32
+            })
+            .collect();
+        assert_same(&samples);
+    }
+
+    #[test]
+    fn fft_matches_dft_on_fixture_clips() {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lid-allowed-set");
+        let mut seen = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().and_then(|x| x.to_str()) != Some("wav") {
+                continue;
+            }
+            let bytes = std::fs::read(&p).unwrap();
+            let samples: Vec<f32> = bytes[44..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| i16::from_le_bytes(*b) as f32 / 32768.0)
+                .collect();
+            assert_same(&samples);
+            seen += 1;
+        }
+        assert!(seen >= 5, "expected the lid-allowed-set wav fixtures");
+    }
 }

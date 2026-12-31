@@ -281,7 +281,11 @@ jobs:
           echo "SHERPA_SPEAKER_MODEL=$GITHUB_WORKSPACE/examples/voice-agent-local-sherpa/.models/speaker/nemo_en_titanet_small.onnx" >> "$GITHUB_ENV"
 
       - name: Install gdb (native stack on a crash)
-        run: apk add --no-cache gdb binutils >/dev/null && gdb --version | head -1
+        run: |
+          # gdb pulls musl-dbg, which needs the exact musl revision of the package index. The baked image
+          # may hold an older one, so move musl to the index's revision in the same transaction.
+          apk add --no-cache --upgrade musl musl-dev musl-utils gdb binutils >/dev/null
+          gdb --version | head -1
 
       - name: Build LID test binaries (release)
         run: |

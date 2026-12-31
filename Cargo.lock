@@ -4302,6 +4302,7 @@ dependencies = [
  "node-webrtc-rust-mixer",
  "node-webrtc-rust-speech",
  "ort",
+ "rustfft",
  "serde_json",
  "sherpa-onnx",
  "thiserror 1.0.69",

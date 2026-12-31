@@ -927,8 +927,12 @@ impl LanguageIdTiming {
     }
 }
 
+/// Default client timeout (ms) of one remote language identification call. Below the 3 s
+/// `lid_gate_max_wait_ms` gate, so a dead detection pod never holds a reply past the gate.
+pub const DEFAULT_LID_REMOTE_TIMEOUT_MS: u32 = 2500;
+
 /// Spoken language identification (offline clip, e.g. Sherpa Whisper tiny).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LanguageIdConfig {
     /// When unset, LID is on when `model_path` is non-empty. Set `false` to disable explicitly.
@@ -992,6 +996,39 @@ pub struct LanguageIdConfig {
     /// TTS vendors must not be delayed by LID.
     #[serde(default)]
     pub tts_exclusion: Option<bool>,
+    /// In-cluster detection pod (gRPC URL). When set, identify runs there (`cluster-sherpa`)
+    /// instead of in this process; `model_path` is then the model path on the pod.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Bearer token for `endpoint`. Never printed: [`Debug`] redacts it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    /// Client timeout (ms) around connect plus call of one remote identify. Default
+    /// [`DEFAULT_LID_REMOTE_TIMEOUT_MS`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u32>,
+}
+
+impl std::fmt::Debug for LanguageIdConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LanguageIdConfig")
+            .field("enabled", &self.enabled)
+            .field("model_path", &self.model_path)
+            .field("allowlist", &self.allowlist)
+            .field("allowlist_max_gap", &self.allowlist_max_gap)
+            .field("allowlist_min_margin", &self.allowlist_min_margin)
+            .field("report_out_of_set", &self.report_out_of_set)
+            .field("min_speech_ms", &self.min_speech_ms)
+            .field("continuous", &self.continuous)
+            .field("timing", &self.timing)
+            .field("lid_max_clip_ms", &self.lid_max_clip_ms)
+            .field("lid_gate_max_wait_ms", &self.lid_gate_max_wait_ms)
+            .field("tts_exclusion", &self.tts_exclusion)
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .finish()
+    }
 }
 
 /// Default `allowlist_max_gap` (Whisper logits). Calibrated 2026-11-15 on Whisper-tiny int8 with
@@ -1242,6 +1279,9 @@ mod language_id_config_tests {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         })));
     }
 
@@ -1260,6 +1300,9 @@ mod language_id_config_tests {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         })));
     }
 
@@ -1278,6 +1321,9 @@ mod language_id_config_tests {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         })));
     }
 
@@ -1302,6 +1348,9 @@ mod language_id_config_tests {
             lid_max_clip_ms: None,
             lid_gate_max_wait_ms: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }
     }
 
@@ -1444,6 +1493,9 @@ mod language_id_config_tests {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         };
         assert!(language_id_allowlist_accepts(&cfg, "en"));
         assert!(language_id_allowlist_accepts(&cfg, "DE"));
@@ -1465,6 +1517,9 @@ mod language_id_config_tests {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         };
         assert_eq!(resolved_language_id_min_speech_ms(&cfg), 1000);
     }
@@ -1485,6 +1540,9 @@ mod language_id_config_tests {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         })));
         assert!(!language_id_continuous(&Some(LanguageIdConfig {
             enabled: None,
@@ -1499,6 +1557,9 @@ mod language_id_config_tests {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         })));
     }
 
@@ -1517,6 +1578,9 @@ mod language_id_config_tests {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         })));
     }
 
@@ -1535,6 +1599,9 @@ mod language_id_config_tests {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         };
         let local = Some(TtsConfig {
             provider: TtsVendor::LocalSherpa,
@@ -1573,6 +1640,9 @@ mod language_id_config_tests {
         assert!(!lid_tts_exclusion_enabled(
             &Some(LanguageIdConfig {
                 tts_exclusion: Some(false),
+                endpoint: None,
+                api_key: None,
+                timeout_ms: None,
                 ..lid.clone()
             }),
             &local,
@@ -1580,6 +1650,9 @@ mod language_id_config_tests {
         assert!(lid_tts_exclusion_enabled(
             &Some(LanguageIdConfig {
                 tts_exclusion: Some(true),
+                endpoint: None,
+                api_key: None,
+                timeout_ms: None,
                 ..lid
             }),
             &mock,
@@ -1601,6 +1674,9 @@ mod language_id_config_tests {
                 lid_gate_max_wait_ms: None,
                 timing,
                 tts_exclusion: None,
+                endpoint: None,
+                api_key: None,
+                timeout_ms: None,
             })
         };
         assert_eq!(language_id_timing(&None), LanguageIdTiming::EndOfUtterance);

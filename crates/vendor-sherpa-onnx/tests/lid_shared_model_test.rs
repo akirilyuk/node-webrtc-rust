@@ -56,6 +56,9 @@ fn lid_config(dir: &Path) -> LanguageIdConfig {
         lid_gate_max_wait_ms: None,
         timing: None,
         tts_exclusion: None,
+        endpoint: None,
+        api_key: None,
+        timeout_ms: None,
     }
 }
 

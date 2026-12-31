@@ -1191,6 +1191,9 @@ async fn stale_pump_keyless_final_does_not_start_language_id_in_the_new_session(
         lid_gate_max_wait_ms: None,
         timing: None,
         tts_exclusion: Some(true),
+        endpoint: None,
+        api_key: None,
+        timeout_ms: None,
     });
     let mut rig = attached_rig_with_config(config).await;
     rig.agent.start(None).await.unwrap();

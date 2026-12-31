@@ -8,6 +8,9 @@ service Speech {
   rpc Transcribe(stream TranscribeRequest) returns (stream TranscribeResponse);
   // One call == one synthesize_progressive. Client cancel (drop stream) == barge-in.
   rpc Synthesize(SynthesizeRequest) returns (stream SynthesizeResponse);
+  // One unary call == one spoken-language identification of one clip (lid pool). The allowlist travels
+  // with the request, so every decision rule stays in the client's nwr.
+  rpc IdentifyLanguage(IdentifyLanguageRequest) returns (IdentifyLanguageResponse);
 }
 
 message ModelRef {
@@ -61,3 +64,19 @@ message SynthesizeRequest {
   string transport = 12;                                       // TtsConfig.transport: "auto" | "websocket" | "http"; empty = auto
 }
 message SynthesizeResponse { bytes pcm_s16le = 1; uint32 duration_ms = 2; bool last = 3; }  // == TtsAudioChunk
+
+message IdentifyLanguageRequest {
+  ModelRef model = 1;                       // Whisper LID bundle, absolute path under SHERPA_MODEL_ROOT
+  bytes pcm_s16le = 2;                      // one clip, mono s16le
+  uint32 sample_rate = 3;                   // 16000
+  repeated string allowlist = 4;            // ISO 639-1; empty = no restriction
+  optional float allowlist_max_gap = 5;     // unset = server default
+  SessionContext ctx = 6;
+}
+message LanguageLogit { string code = 1; float logit = 2; }
+message IdentifyLanguageResponse {
+  optional string language = 1;             // unset or empty = nothing decided
+  string raw_language = 2;                  // unrestricted top language; empty when not scored
+  optional float gap = 3;
+  repeated LanguageLogit allowed_logits = 4;
+}

@@ -853,7 +853,7 @@ impl From<JsVoiceSessionContext> for VoiceSessionContext {
 }
 
 #[napi(object)]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct JsLanguageIdConfig {
     pub enabled: Option<bool>,
     pub model_path: Option<String>,
@@ -870,6 +870,26 @@ pub struct JsLanguageIdConfig {
     pub lid_max_clip_ms: Option<u32>,
     pub lid_gate_max_wait_ms: Option<u32>,
     pub tts_exclusion: Option<bool>,
+    /// In-cluster detection pod (gRPC URL). Set: identify runs there instead of in this process.
+    pub endpoint: Option<String>,
+    /// Bearer token for `endpoint`. Never printed.
+    pub api_key: Option<String>,
+    /// Client timeout (ms) of one remote identify. Default 2500.
+    pub timeout_ms: Option<u32>,
+}
+
+impl std::fmt::Debug for JsLanguageIdConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JsLanguageIdConfig")
+            .field("enabled", &self.enabled)
+            .field("model_path", &self.model_path)
+            .field("allowlist", &self.allowlist)
+            .field("timing", &self.timing)
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("timeout_ms", &self.timeout_ms)
+            .finish_non_exhaustive()
+    }
 }
 
 impl From<JsLanguageIdConfig> for node_webrtc_rust_speech::config::LanguageIdConfig {
@@ -897,6 +917,9 @@ impl From<JsLanguageIdConfig> for node_webrtc_rust_speech::config::LanguageIdCon
             lid_max_clip_ms: value.lid_max_clip_ms,
             lid_gate_max_wait_ms: value.lid_gate_max_wait_ms,
             tts_exclusion: value.tts_exclusion,
+            endpoint: value.endpoint,
+            api_key: value.api_key,
+            timeout_ms: value.timeout_ms,
         }
     }
 }

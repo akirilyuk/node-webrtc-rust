@@ -296,6 +296,10 @@ LID says "de" (or the agent asks for German)
 
 `SpeechEventType` includes `voice_language_switching`, `voice_language_changed`, and `voice_language_switch_failed` so **session coordinators** can mirror switch lifecycle on the same `speech_event` wire as STT/TTS events (for example when forwarding to a browser DataChannel). The native `VoiceAgent` pipeline emits `stt_config_updated` / `tts_config_updated`; the `voice_language_*` kinds are for **your** coordinator to emit when it orchestrates catalog lookups, secrets, and `updateStt` / `updateTts` as one logical “switch.”
 
+### `languageId.endpoint`
+
+`languageId.endpoint` (with `apiKey` and `timeoutMs`, default 2500 ms) sends each identify clip to an in-cluster detection pod instead of running Whisper in this process. `modelPath` is then the model path on the pod. The allowlist and `allowlistMaxGap` travel with the clip, so decisions are identical. A failed or timed-out call ends in `language_id_skipped`; there is no retry and no local fallback. Unset: local detection as before.
+
 ### `languageId.timing`
 
 `minSpeechMs` counts speech (VAD-voiced audio): pauses between words count; silence after the caller stops speaking does not. The classifier still receives the whole buffered audio.

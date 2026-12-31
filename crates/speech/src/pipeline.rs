@@ -398,6 +398,9 @@ impl LanguageIdResult {
 #[allow(clippy::double_must_use)] // async_trait expansion re-adds must_use on boxed futures
 #[async_trait]
 pub trait LanguageIdProvider: Send + Sync {
+    /// Attach the session identity (logs, tracing on a remote detection pod). Default: ignored.
+    fn bind_session_context(&self, _ctx: &VoiceSessionContext) {}
+
     /// Identify language from mono PCM at `sample_rate` Hz (typically 16_000).
     async fn identify(
         &self,

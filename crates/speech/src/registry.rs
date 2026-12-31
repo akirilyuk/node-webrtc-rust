@@ -65,6 +65,18 @@ impl VendorRegistry {
         &self,
         config: &LanguageIdConfig,
     ) -> SpeechResult<Option<Box<dyn LanguageIdProvider>>> {
+        let remote = config
+            .endpoint
+            .as_deref()
+            .is_some_and(|e| !e.trim().is_empty());
+        if remote {
+            let factory = self.stt.get(&SttVendor::ClusterSherpa).ok_or_else(|| {
+                SpeechError::Config(
+                    "remote spoken language ID requires cluster-sherpa vendor registration".into(),
+                )
+            })?;
+            return factory.create_language_id(config);
+        }
         let factory = self.stt.get(&SttVendor::LocalSherpa).ok_or_else(|| {
             SpeechError::Config(
                 "spoken language ID requires local-sherpa vendor registration".into(),
@@ -109,5 +121,88 @@ mod s2s_tests {
         r.register_s2s(S2sVendor::Gemini, Arc::new(NoFactory));
         assert!(r.s2s(S2sVendor::Gemini).is_ok());
         assert!(r.s2s(S2sVendor::Meta).is_err());
+    }
+}
+
+#[cfg(test)]
+mod language_id_routing_tests {
+    use super::*;
+    use crate::config::{LanguageIdConfig, SttConfig, TtsConfig};
+    use crate::pipeline::{LanguageIdResult, TtsProvider};
+    use async_trait::async_trait;
+    use bytes::Bytes;
+
+    struct Tagged(&'static str);
+
+    #[async_trait]
+    impl LanguageIdProvider for Tagged {
+        async fn identify(&self, _: Bytes, _: u32) -> SpeechResult<Option<LanguageIdResult>> {
+            Ok(Some(LanguageIdResult::new(self.0)))
+        }
+    }
+
+    struct TaggedFactory(&'static str);
+
+    impl VendorFactory for TaggedFactory {
+        fn create_stt(&self, _: &SttConfig) -> SpeechResult<Box<dyn SttProvider>> {
+            Err(SpeechError::Config("unused".into()))
+        }
+        fn create_tts(&self, _: &TtsConfig) -> SpeechResult<Box<dyn TtsProvider>> {
+            Err(SpeechError::Config("unused".into()))
+        }
+        fn create_language_id(
+            &self,
+            _: &LanguageIdConfig,
+        ) -> SpeechResult<Option<Box<dyn LanguageIdProvider>>> {
+            Ok(Some(Box::new(Tagged(self.0))))
+        }
+    }
+
+    fn cfg(endpoint: Option<&str>) -> LanguageIdConfig {
+        LanguageIdConfig {
+            enabled: Some(true),
+            model_path: Some("/m".into()),
+            allowlist: None,
+            allowlist_max_gap: None,
+            allowlist_min_margin: None,
+            report_out_of_set: None,
+            min_speech_ms: None,
+            continuous: None,
+            timing: None,
+            lid_max_clip_ms: None,
+            lid_gate_max_wait_ms: None,
+            tts_exclusion: None,
+            endpoint: endpoint.map(str::to_string),
+            api_key: None,
+            timeout_ms: None,
+        }
+    }
+
+    async fn tag(registry: &VendorRegistry, cfg: &LanguageIdConfig) -> String {
+        let lid = registry.create_language_id(cfg).unwrap().unwrap();
+        lid.identify(Bytes::from_static(&[0, 0]), 16_000)
+            .await
+            .unwrap()
+            .unwrap()
+            .language
+    }
+
+    #[tokio::test]
+    async fn endpoint_picks_cluster_factory_else_local() {
+        let mut r = VendorRegistry::new();
+        r.register_stt(SttVendor::LocalSherpa, Arc::new(TaggedFactory("local")));
+        r.register_stt(SttVendor::ClusterSherpa, Arc::new(TaggedFactory("cluster")));
+        assert_eq!(tag(&r, &cfg(None)).await, "local");
+        assert_eq!(tag(&r, &cfg(Some("  "))).await, "local");
+        assert_eq!(tag(&r, &cfg(Some("http://pod:50051"))).await, "cluster");
+    }
+
+    #[test]
+    fn endpoint_without_cluster_registration_is_a_config_error() {
+        let mut r = VendorRegistry::new();
+        r.register_stt(SttVendor::LocalSherpa, Arc::new(TaggedFactory("local")));
+        assert!(r
+            .create_language_id(&cfg(Some("http://pod:50051")))
+            .is_err());
     }
 }

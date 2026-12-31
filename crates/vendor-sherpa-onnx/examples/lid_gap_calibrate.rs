@@ -68,6 +68,9 @@ async fn main() {
         lid_max_clip_ms: None,
         lid_gate_max_wait_ms: None,
         tts_exclusion: None,
+        endpoint: None,
+        api_key: None,
+        timeout_ms: None,
     };
     let scorer = WhisperLanguageScorer::load_for_config(&config).expect("load scorer");
     let sherpa = SherpaFactory

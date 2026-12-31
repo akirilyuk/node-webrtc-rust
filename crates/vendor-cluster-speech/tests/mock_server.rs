@@ -8,9 +8,10 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use node_webrtc_rust_speech_proto::v1::speech_server::{Speech, SpeechServer};
 use node_webrtc_rust_speech_proto::v1::{
-    transcribe_request, transcribe_response, PrepareRequest, PrepareResponse, SttAudio, SttError,
-    SttFinalize, SttFinalized, SttReady, SttRelocate, SttStop, SttTranscript, SynthesizeRequest,
-    SynthesizeResponse, TranscribeRequest, TranscribeResponse,
+    transcribe_request, transcribe_response, IdentifyLanguageRequest, IdentifyLanguageResponse,
+    PrepareRequest, PrepareResponse, SttAudio, SttError, SttFinalize, SttFinalized, SttReady,
+    SttRelocate, SttStop, SttTranscript, SynthesizeRequest, SynthesizeResponse, TranscribeRequest,
+    TranscribeResponse,
 };
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -89,6 +90,20 @@ pub struct MockSpeechState {
     pub tts_first_call_at: Arc<Mutex<Option<std::time::Instant>>>,
     /// `synthesize` calls answered with an error status.
     pub tts_refused_calls: Arc<AtomicUsize>,
+    /// `identify_language` calls received.
+    pub lid_calls: Arc<AtomicUsize>,
+    /// Answer of `identify_language`; `None` answers an empty response.
+    pub lid_response: Arc<Mutex<Option<IdentifyLanguageResponse>>>,
+    /// Last `identify_language` request the server read.
+    pub lid_last_request: Arc<Mutex<Option<IdentifyLanguageRequest>>>,
+    /// While `true`, `identify_language` answers `UNAVAILABLE`.
+    pub lid_unavailable: Arc<AtomicBool>,
+    /// While `true`, `identify_language` answers `CANCELLED` at once.
+    pub lid_cancelled: Arc<AtomicBool>,
+    /// `authorization` metadata of the last `identify_language` call.
+    pub lid_last_auth: Arc<Mutex<Option<String>>>,
+    /// `identify_language` sleeps this many ms before answering (0 = none).
+    pub lid_delay_ms: Arc<AtomicUsize>,
 }
 
 /// Decrements `open_transcribe_streams` when dropped (end of the call's spawned task).
@@ -128,6 +143,31 @@ impl Speech for MockSpeech {
             tts_loaded: 1,
             server_version: "mock".into(),
         }))
+    }
+
+    async fn identify_language(
+        &self,
+        request: Request<IdentifyLanguageRequest>,
+    ) -> Result<Response<IdentifyLanguageResponse>, Status> {
+        self.state.lid_calls.fetch_add(1, Ordering::SeqCst);
+        *self.state.lid_last_auth.lock().unwrap() = request
+            .metadata()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        *self.state.lid_last_request.lock().unwrap() = Some(request.into_inner());
+        if self.state.lid_cancelled.load(Ordering::SeqCst) {
+            return Err(Status::cancelled("mock: cancelled"));
+        }
+        let delay = self.state.lid_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+        }
+        if self.state.lid_unavailable.load(Ordering::SeqCst) {
+            return Err(Status::unavailable("mock: detection pod not ready"));
+        }
+        let response = self.state.lid_response.lock().unwrap().clone();
+        Ok(Response::new(response.unwrap_or_default()))
     }
 
     type TranscribeStream = ReceiverStream<Result<TranscribeResponse, Status>>;

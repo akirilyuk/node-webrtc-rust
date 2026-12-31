@@ -667,6 +667,84 @@ async fn s_text_only_response_while_previous_plays() {
     assert_eq!(event_count(&after, &id2), 0, "{after:?}");
 }
 
+fn agent_final(text: &str) -> S2sOutput {
+    S2sOutput::AgentTranscript {
+        text: text.into(),
+        is_final: true,
+    }
+}
+
+/// `(text, interrupted, played_ms)` of every agent item.
+fn agent_rows(h: &H) -> Vec<(String, bool, u32)> {
+    h.agent
+        .conversation()
+        .iter()
+        .map(|it| {
+            let (_, text, interrupted, played) = agent_fields(it);
+            (text.to_string(), interrupted, played)
+        })
+        .collect()
+}
+
+/// The response end closes the wait for a late final: the next final is a new answer.
+#[tokio::test(start_paused = true)]
+async fn text_only_answer_after_an_interrupted_one_is_its_own_item() {
+    let h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio(1000, 24_000));
+    sleep(Duration::from_millis(100)).await;
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(0),
+    });
+    h.mock.send(response_end());
+    h.mock.send(agent_final("ok"));
+    h.mock.send(response_end());
+    sleep(Duration::from_millis(50)).await;
+    let rows = agent_rows(&h);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0].0.as_str(), rows[0].1), ("", true));
+    assert_eq!(rows[1], ("ok".to_string(), false, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn text_only_answer_after_audio_without_transcript_is_its_own_item() {
+    let mut h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio(200, 24_000));
+    h.mock.send(response_end());
+    // The item closes with playback: wait for its event.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(
+            h.rx.recv().await.unwrap().item,
+            Some(ConversationItem::Agent { .. })
+        ) {}
+    })
+    .await
+    .expect("the audio item finishes");
+    h.mock.send(agent_final("ok"));
+    h.mock.send(response_end());
+    sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        agent_rows(&h),
+        [(String::new(), false, 200), ("ok".to_string(), false, 0)]
+    );
+}
+
+/// OpenAI Realtime and Fish Audio send the final of a cancelled response before its end.
+#[tokio::test(start_paused = true)]
+async fn final_between_interruption_and_response_end_updates_the_item() {
+    let h = harness(MockS2s::new(24_000), |_| {}).await;
+    h.mock.send(audio(1000, 24_000));
+    sleep(Duration::from_millis(100)).await;
+    h.mock.send(S2sOutput::Interrupted {
+        output_index: Some(0),
+    });
+    h.mock.send(agent_final("ok"));
+    h.mock.send(response_end());
+    sleep(Duration::from_millis(50)).await;
+    let rows = agent_rows(&h);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!((rows[0].0.as_str(), rows[0].1), ("ok", true));
+}
+
 #[tokio::test(start_paused = true)]
 async fn t_interrupt_with_two_items_open() {
     let mut h = harness(MockS2s::new(24_000), |_| {}).await;

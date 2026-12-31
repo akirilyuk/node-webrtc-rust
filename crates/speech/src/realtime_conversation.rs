@@ -34,7 +34,13 @@
 //! running: `gemini-live-duplex-1` starts to answer before it is complete, and `gpt-realtime`
 //! transcribes next to the response. An item that closed without its final therefore waits for it.
 //! User text and the final that arrive later update that item under the same id, and so does a late
-//! agent final. `LOST_FINAL_MS` limits how long a user item waits.
+//! agent final.
+//!
+//! Limits: a late agent final counts only until the `ResponseEnd` of its response; after that a
+//! final is a new answer. A vendor without `ResponseEnd` (`gemini-live-duplex-1`) has no such
+//! limit. For a user item, `LOST_FINAL_MS` is the limit: when a user final is lost, the next
+//! question joins that item if it comes within 5 s of the last user text or while the same answer
+//! is still playing.
 
 use std::collections::HashSet;
 
@@ -121,7 +127,7 @@ struct Entry {
     first_start_ms: Option<u64>,
     /// Agent items: vendor `end_ms` of the last fragment (`E`).
     last_end_ms: Option<u64>,
-    /// Vendor finals: the item closed with assembled text and its final has not arrived.
+    /// Vendor finals: the item closed with assembled text and its final can still arrive.
     awaiting_final: bool,
     /// User items: arrival of the last text.
     last_text_ms: u64,
@@ -311,6 +317,14 @@ impl ConversationLog {
     fn awaiting_agent(&self) -> Option<usize> {
         let i = self.items.iter().rposition(Entry::is_agent)?;
         self.items[i].awaiting_final.then_some(i)
+    }
+
+    /// The response ended: its item gets no late final any more.
+    fn stop_awaiting_agent(&mut self) {
+        let waiting = |e: &&mut Entry| e.is_agent() && e.awaiting_final;
+        if let Some(e) = self.items.iter_mut().rev().find(waiting) {
+            e.awaiting_final = false;
+        }
     }
 
     fn push_user(&mut self, text: &str, now: u64) {
@@ -610,6 +624,7 @@ impl ConversationLog {
     /// The vendor's response end arrived: marks the newest open agent item so the next agent
     /// activity starts a new item. The item stays open until playback ends or is interrupted.
     pub fn agent_response_done(&mut self) {
+        self.stop_awaiting_agent();
         if let Some(i) = self.open_agent() {
             self.items[i].response_done = true;
         }
@@ -640,15 +655,16 @@ impl ConversationLog {
             *int = interrupted;
             *ended_at_ms = now;
         }
+        let e = &mut self.items[i];
         let assembled = matches!(
-            &self.items[i].item,
+            &e.item,
             ConversationItem::Agent {
                 text_source: TextSource::AssembledDeltas,
                 ..
             }
         );
-        self.items[i].open = false;
-        self.items[i].awaiting_final = assembled && !self.derive_finals;
+        e.open = false;
+        e.awaiting_final = assembled && !self.derive_finals && !e.response_done;
         if let Some(u) = self.items.iter().rposition(Entry::is_user) {
             self.items[u].agent_closed_since |= self.items[u].awaiting_final;
         }
@@ -708,10 +724,12 @@ impl ConversationLog {
     /// drained): finishes the newest open agent item, unless that item belongs to an earlier
     /// response (already response-done and still playing).
     pub fn agent_end_newest(&mut self, now: u64) -> Vec<ConversationItem> {
-        match self.open_agent() {
+        let done = match self.open_agent() {
             Some(i) if !self.items[i].response_done => self.finish_agent(i, false, now),
             _ => Vec::new(),
-        }
+        };
+        self.stop_awaiting_agent();
+        done
     }
 
     pub fn tool_call(&mut self, call_id: &str, name: &str, arguments: &str, now: u64) {

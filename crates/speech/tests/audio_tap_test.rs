@@ -519,6 +519,9 @@ async fn lid_tap_agent_with(
             lid_gate_max_wait_ms: None,
             timing,
             tts_exclusion: Some(true),
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad,
         ..Default::default()

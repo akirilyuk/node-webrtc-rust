@@ -694,6 +694,9 @@ mod tests {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         };
 
         // Park a "load in progress" deterministically: a loader for the same key blocks inside

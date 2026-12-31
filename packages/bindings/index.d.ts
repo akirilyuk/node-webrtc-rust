@@ -613,6 +613,12 @@ export interface JsLanguageIdConfig {
   lidMaxClipMs?: number
   lidGateMaxWaitMs?: number
   ttsExclusion?: boolean
+  /** In-cluster detection pod (gRPC URL). Set: identify runs there instead of in this process. */
+  endpoint?: string
+  /** Bearer token for `endpoint`. Never printed. */
+  apiKey?: string
+  /** Client timeout (ms) of one remote identify. Default 2500. */
+  timeoutMs?: number
 }
 export interface JsReplayConfig {
   maxAgeMs?: number

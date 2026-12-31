@@ -124,6 +124,9 @@ fn lid_load_within_thread_budget() {
         lid_gate_max_wait_ms: None,
         timing: None,
         tts_exclusion: None,
+        endpoint: None,
+        api_key: None,
+        timeout_ms: None,
     };
     assert_load_within_budget("lid", "SHERPA_LID_NUM_THREADS", 1, 0, || {
         preload_language_id(&config).expect("preload LID")
@@ -149,6 +152,9 @@ fn lid_allowlist_load_within_thread_budget() {
         lid_gate_max_wait_ms: None,
         timing: None,
         tts_exclusion: None,
+        endpoint: None,
+        api_key: None,
+        timeout_ms: None,
     };
     assert_load_within_budget("lid_allowlist", "SHERPA_LID_NUM_THREADS", 1, 0, || {
         preload_language_id(&config).expect("preload LID")

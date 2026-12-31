@@ -1,7 +1,16 @@
 # node-webrtc-rust-vendor-cluster-speech
 
 In-cluster gRPC STT/TTS vendor (`cluster-sherpa`). STT uses the bidirectional `Transcribe` stream of
-the speech service; TTS uses `Synthesize`.
+the speech service; TTS uses `Synthesize`. Spoken-language identification (`ClusterLanguageId`) uses
+the unary `IdentifyLanguage` call: one clip in, one result out. It is chosen when
+`languageId.endpoint` is set; otherwise the in-process Whisper identifier runs as before.
+
+Language identification details: the request carries `languageId.modelPath` (the model path on the
+pod), the allowlist and `allowlistMaxGap`, so every decision rule stays in nwr. The bearer token is
+`languageId.apiKey` (else `SPEECH_SERVICE_TOKEN`). One timeout (`languageId.timeoutMs`, default
+2500 ms, below the 3 s `lidGateMaxWaitMs`) covers connect plus call; after a timeout the cached
+channel is dropped. There is no retry and no local fallback: a failed call surfaces as
+`language_id_skipped` and the call goes on. `languageId.apiKey` is redacted in `Debug` output.
 
 ## Environment
 

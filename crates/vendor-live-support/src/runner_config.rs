@@ -104,6 +104,9 @@ pub fn runner_staging_config_with_lid(
             lid_max_clip_ms: None,
             lid_gate_max_wait_ms: None,
             tts_exclusion: None,
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         noise_suppression: NoiseSuppressionConfig {
             provider: NoiseSuppressionProvider::Rnnoise,

@@ -157,6 +157,9 @@ fn agent_with_lid(stt_bytes: Arc<Mutex<usize>>) -> Arc<VoiceAgent> {
             lid_gate_max_wait_ms: None,
             timing: None,
             tts_exclusion: Some(true),
+            endpoint: None,
+            api_key: None,
+            timeout_ms: None,
         }),
         vad,
         ..Default::default()

@@ -293,6 +293,15 @@ export interface LanguageIdConfig {
    * When false, final and TTS are never delayed; `userLanguage` follows when identify completes.
    */
   ttsExclusion?: boolean
+  /**
+   * In-cluster detection pod (gRPC URL). When set, identify runs there instead of in this
+   * process; `modelPath` is then the model path on the pod. Unset: local detection.
+   */
+  endpoint?: string
+  /** Bearer token for `endpoint`. Never logged. */
+  apiKey?: string
+  /** Client timeout (ms) around connect plus call of one remote identify. Default 2500. */
+  timeoutMs?: number
 }
 
 /** Full configuration for {@link VoiceAgent}. */

@@ -43,6 +43,9 @@ fn lid_load_does_not_spawn_host_sized_thread_pool() {
         lid_gate_max_wait_ms: None,
         timing: None,
         tts_exclusion: None,
+        endpoint: None,
+        api_key: None,
+        timeout_ms: None,
     };
 
     let baseline = thread_count();

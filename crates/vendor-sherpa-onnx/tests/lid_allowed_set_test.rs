@@ -29,6 +29,9 @@ fn config(allowlist: Option<Vec<&str>>) -> LanguageIdConfig {
         lid_max_clip_ms: None,
         lid_gate_max_wait_ms: None,
         tts_exclusion: None,
+        endpoint: None,
+        api_key: None,
+        timeout_ms: None,
     }
 }
 

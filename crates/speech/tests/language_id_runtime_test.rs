@@ -219,6 +219,9 @@ fn lid_config(enabled: Option<bool>, model_path: Option<&str>) -> LanguageIdConf
         lid_gate_max_wait_ms: None,
         timing: None,
         tts_exclusion: None,
+        endpoint: None,
+        api_key: None,
+        timeout_ms: None,
     }
 }
 

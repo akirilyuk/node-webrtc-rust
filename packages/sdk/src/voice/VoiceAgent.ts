@@ -284,6 +284,9 @@ export function toJsConfig(config?: VoiceAgentConfig): JsVoiceAgentConfig | unde
           minSpeechMs: config.languageId.minSpeechMs,
           continuous: config.languageId.continuous,
           timing: config.languageId.timing,
+          endpoint: config.languageId.endpoint,
+          apiKey: config.languageId.apiKey,
+          timeoutMs: config.languageId.timeoutMs,
         }
       : undefined,
     postUtteranceSilenceMs,

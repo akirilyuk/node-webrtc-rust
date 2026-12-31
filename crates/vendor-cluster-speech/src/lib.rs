@@ -2,11 +2,13 @@
 
 mod channel;
 mod factory;
+mod language_id;
 pub mod metrics;
 mod stt;
 mod tts;
 
 pub use factory::ClusterSherpaFactory;
+pub use language_id::ClusterLanguageId;
 pub use metrics::{
     inc_stt_reopen, inc_stt_utterance_streams, inc_tts_open_retries, record_stt_stream_open_ms,
     record_tts_open_wait_ms, reset_stt_reopen_metrics, reset_tts_open_metrics, stt_reopen_total,

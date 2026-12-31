@@ -581,6 +581,9 @@ async fn lid_result_applies_to_closing_utterance() {
         lid_gate_max_wait_ms: Some(50),
         timing: None,
         tts_exclusion: Some(true),
+        endpoint: None,
+        api_key: None,
+        timeout_ms: None,
     };
     let agent = agent_with(
         Box::new(|| {

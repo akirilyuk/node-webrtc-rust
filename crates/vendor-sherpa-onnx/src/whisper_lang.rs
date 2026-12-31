@@ -267,11 +267,13 @@ pub(crate) fn slaney_mel_banks(n_mels: usize) -> Vec<Vec<f64>> {
 pub(crate) fn mel_power(samples: &[f32], banks: &[Vec<f64>]) -> Vec<f64> {
     let fft = rustfft::FftPlanner::<f64>::new().plan_fft_forward(FRAME_LENGTH);
     let mut cbuf = vec![rustfft::num_complex::Complex64::new(0.0, 0.0); FRAME_LENGTH];
+    let mut scratch =
+        vec![rustfft::num_complex::Complex64::new(0.0, 0.0); fft.get_inplace_scratch_len()];
     mel_power_with(samples, banks, |frame, power| {
         for (c, x) in cbuf.iter_mut().zip(frame) {
             *c = rustfft::num_complex::Complex64::new(*x, 0.0);
         }
-        fft.process(&mut cbuf);
+        fft.process_with_scratch(&mut cbuf, &mut scratch);
         for (p, c) in power.iter_mut().zip(&cbuf) {
             *p = c.norm_sqr();
         }
@@ -374,7 +376,8 @@ mod tests {
             .map(|i| {
                 let t = i as f64 / sr;
                 // 100 Hz to 7.9 kHz linear chirp over 5 s.
-                let phase = 2.0 * std::f64::consts::PI * (100.0 * t + 0.5 * (7_800.0 / 5.0) * t * t);
+                let phase =
+                    2.0 * std::f64::consts::PI * (100.0 * t + 0.5 * (7_800.0 / 5.0) * t * t);
                 (0.5 * phase.sin()) as f32
             })
             .collect();
@@ -383,7 +386,8 @@ mod tests {
 
     #[test]
     fn fft_matches_dft_on_fixture_clips() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lid-allowed-set");
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lid-allowed-set");
         let mut seen = 0;
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();

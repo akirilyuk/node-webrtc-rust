@@ -8,6 +8,21 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.35.0] - 2026-12-31
+
+### Added
+
+- **sdk, speech:** Spoken-language detection can run in a speech pod instead of the process that holds the call. `languageId` takes `endpoint`, `apiKey` and `timeoutMs` (default 2500): with an endpoint set, the detection goes to that pod and no Whisper model is loaded locally. When the pod is slow or unreachable the call goes on, and `language_id_skipped` reports it. Without an endpoint nothing changes.
+
+### Changed
+
+- **speech:** The local allowlist scorer of the language detection computes its spectrum with an FFT, which takes less CPU. The detected languages and scores stay the same.
+
+### Fixed
+
+- **speech:** `gemini-live-duplex-1` now emits `agent_speaking_end`. The model streams audio without a break, also while it is silent, and that silence was played as speech, so the agent counted as speaking until the session ended. The adapter now drops the silence between two answers: after 400 ms once the transcript of the answer is complete, after 3 s when it is still open. Pauses inside an answer are kept.
+- **speech:** `gemini-live-1` sessions with tools no longer fail at the start with `Unknown name "additionalProperties"`. Tool parameters are now sent as `parametersJsonSchema`, the field that takes JSON Schema, so schemas from `defineTool` pass unchanged.
+
 ## [0.34.5] - 2026-12-30
 
 ### Fixed

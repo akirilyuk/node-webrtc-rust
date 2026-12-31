@@ -64,7 +64,11 @@ pub fn setup_frame(model: &str, cfg: &S2sSessionConfig) -> Value {
             .tools
             .iter()
             .map(|t| {
-                json!({"name": t.name, "description": t.description, "parameters": t.parameters})
+                // `parameters` is Google's own `Schema` type and rejects JSON Schema keywords such
+                // as `additionalProperties`; `parametersJsonSchema` takes JSON Schema as it is
+                // (https://aistudio.google.com/api-reference/caching, FunctionDeclaration).
+                json!({"name": t.name, "description": t.description,
+                       "parametersJsonSchema": t.parameters})
             })
             .collect();
         setup.insert("tools".into(), json!([{"functionDeclarations": decls}]));

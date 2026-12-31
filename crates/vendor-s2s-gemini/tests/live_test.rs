@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceAgentConfig};
+use node_webrtc_rust_speech::realtime_conversation::ConversationItem;
 use node_webrtc_rust_speech::realtime_events::{RealtimeEvent, RealtimeEventKind};
 use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{S2sSessionConfig, S2sTool, S2sVendor};
@@ -176,10 +177,19 @@ async fn answer_round(model: Option<&str>) {
     while let Ok(ev) = events.try_recv() {
         finals.record(&ev);
     }
+    let items = agent.conversation();
     println!(
-        "{ID} finals: user {}, agent {}",
+        "{ID} finals: user {}, agent {}; conversation items: user {}, agent {}",
         finals.user.len(),
-        finals.agent.len()
+        finals.agent.len(),
+        items
+            .iter()
+            .filter(|i| matches!(i, ConversationItem::User { .. }))
+            .count(),
+        items
+            .iter()
+            .filter(|i| matches!(i, ConversationItem::Agent { .. }))
+            .count()
     );
     assert!(
         stopped.elapsed() < Duration::from_millis(2500),

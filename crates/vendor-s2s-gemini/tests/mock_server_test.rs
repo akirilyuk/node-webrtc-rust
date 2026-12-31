@@ -16,6 +16,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use node_webrtc_rust_speech::error::SpeechError;
 use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceAgentConfig};
+use node_webrtc_rust_speech::realtime_conversation::ConversationItem;
 use node_webrtc_rust_speech::realtime_events::RealtimeEventKind;
 use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{
@@ -1224,4 +1225,172 @@ async fn duplex_transcript_stop_is_the_final() {
     )
     .await;
     assert_eq!(got, ["U:what time", "A:It is noon", "closed"]);
+}
+
+// ---------------------------------------------------------------- Duplex: end of speech
+
+/// 40 ms of 24 kHz audio, every sample `level`, as the live stream sends it.
+fn chunk_40ms(level: i16) -> Vec<u8> {
+    level.to_le_bytes().repeat(960)
+}
+
+/// Level of the noise that the live stream carries between two answers.
+const NOISE: i16 = 60;
+const SPEECH: i16 = 3000;
+
+async fn send_audio(ws: &mut Ws, level: i16) {
+    send(
+        ws,
+        json!({"event_type": "output.audio.append", "stream_id": "out_0",
+               "data": b64(&chunk_40ms(level))}),
+    )
+    .await;
+}
+
+/// Runs a real agent against a server that never stops sending audio: `(level, ms)` stretches in
+/// real time inside one model transcript per stretch of speech, whose stop comes `stop_after_ms`
+/// into the silence. Returns the kinds of the speaking events and the agent's conversation texts.
+async fn speak(script: &'static [(i16, u64)], stop_after_ms: u64) -> (Vec<String>, Vec<String>) {
+    let mock = start(move |mut ws| async move {
+        duplex_handshake(&mut ws).await;
+        let mut tick = tokio::time::interval(Duration::from_millis(40));
+        let mut turn = 0;
+        let mut open = false;
+        for (level, ms) in script.iter().chain([&(NOISE, 60_000)]) {
+            for i in 0..ms / 40 {
+                tick.tick().await;
+                let id = format!("m{turn}");
+                if *level == SPEECH && !open {
+                    open = true;
+                    for v in [
+                        json!({"event_type": "output.transcript.start", "transcript_id": id,
+                               "source": "model"}),
+                        json!({"event_type": "output.transcript.delta", "transcript_id": id,
+                               "text": format!("answer {turn}")}),
+                    ] {
+                        send(&mut ws, v).await;
+                    }
+                }
+                if *level == NOISE && open && i * 40 >= stop_after_ms {
+                    open = false;
+                    turn += 1;
+                    send(
+                        &mut ws,
+                        json!({"event_type": "output.transcript.stop", "transcript_id": id}),
+                    )
+                    .await;
+                }
+                let frame = json!({"event_type": "output.audio.append", "stream_id": "out_0",
+                                   "data": b64(&chunk_40ms(*level))});
+                if ws
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    let mut registry = VendorRegistry::new();
+    registry.register_s2s(S2sVendor::Gemini, Arc::new(GeminiS2sFactory));
+    let agent = RealtimeVoiceAgent::new(
+        RealtimeVoiceAgentConfig::new(cfg(&mock.endpoint, DUPLEX)),
+        Arc::new(registry),
+    );
+    agent.attach(Arc::new(|_: Bytes, _: u32| Ok(())));
+    let mut events = agent.subscribe_events();
+    agent.start().await.unwrap();
+    let total: u64 = script.iter().map(|(_, ms)| ms).sum();
+    let deadline = Instant::now() + Duration::from_millis(total + 1500);
+    let mut kinds = Vec::new();
+    while Instant::now() < deadline {
+        let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(50), events.recv()).await
+        else {
+            continue;
+        };
+        if matches!(
+            ev.kind,
+            RealtimeEventKind::AgentSpeakingStart | RealtimeEventKind::AgentSpeakingEnd
+        ) {
+            kinds.push(format!("{:?}", ev.kind));
+        }
+    }
+    let texts = agent
+        .conversation()
+        .into_iter()
+        .filter_map(|i| match i {
+            ConversationItem::Agent { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    agent.stop().await.unwrap();
+    (kinds, texts)
+}
+
+const ONE_SPEECH: [&str; 2] = ["AgentSpeakingStart", "AgentSpeakingEnd"];
+
+#[tokio::test]
+async fn duplex_continuous_audio_gives_one_start_and_end_per_speech() {
+    let (kinds, texts) = speak(
+        &[(0, 400), (SPEECH, 400), (NOISE, 2000), (SPEECH, 400)],
+        200,
+    )
+    .await;
+    assert_eq!(kinds, [ONE_SPEECH, ONE_SPEECH].concat());
+    assert_eq!(texts, ["answer 0", "answer 1"]);
+}
+
+#[tokio::test]
+async fn duplex_short_pause_stays_inside_one_speech() {
+    let (kinds, texts) = speak(&[(SPEECH, 400), (NOISE, 320), (SPEECH, 400)], 0).await;
+    assert_eq!(kinds, ONE_SPEECH);
+    assert_eq!(texts.len(), 1);
+}
+
+/// The live stream ends the transcript up to 1.7 s after the last word. The final must land in
+/// the item of the speech, not in a second one.
+#[tokio::test]
+async fn duplex_late_transcript_stop_keeps_one_conversation_item() {
+    let (kinds, texts) = speak(&[(SPEECH, 400), (NOISE, 2400)], 1600).await;
+    assert_eq!(kinds, ONE_SPEECH);
+    assert_eq!(texts, ["answer 0"]);
+}
+
+#[tokio::test]
+async fn duplex_gate_loses_no_speech() {
+    let mock = start(|mut ws| async move {
+        duplex_handshake(&mut ws).await;
+        for turn in 0..3i16 {
+            for _ in 0..25 {
+                send_audio(&mut ws, NOISE).await;
+            }
+            for i in 0..10 {
+                send_audio(&mut ws, SPEECH + turn * 10 + i).await;
+            }
+        }
+        send(&mut ws, json!({"event_type": "interaction.completed"})).await;
+        let _ = ws.next().await;
+    })
+    .await;
+    let p = open(&cfg(&mock.endpoint, DUPLEX)).await;
+    let mut levels = Vec::new();
+    loop {
+        match next(&p).await {
+            S2sOutput::Audio { pcm, .. } => {
+                assert_eq!(pcm.len(), 1920);
+                levels.push(i16::from_le_bytes([pcm[0], pcm[1]]));
+            }
+            S2sOutput::Closed { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    let speech: Vec<i16> = levels.iter().copied().filter(|l| *l != NOISE).collect();
+    let sent: Vec<i16> = (0..3i16)
+        .flat_map(|turn| (0..10).map(move |i| SPEECH + turn * 10 + i))
+        .collect();
+    assert_eq!(speech, sent);
+    // 80 ms before each speech, 400 ms after the first two.
+    assert_eq!(levels.len() - speech.len(), 3 * 2 + 2 * 10);
 }

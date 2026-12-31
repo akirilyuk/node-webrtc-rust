@@ -169,7 +169,11 @@ impl Protocol for Interactions {
                 "output.audio.start" => {
                     st.out_rate = rate_of(str_of(e, "mime_type")).unwrap_or(24000);
                 }
-                "output.audio.append" => out.push(audio_output(str_of(e, "data"), st.out_rate)),
+                "output.audio.append" => {
+                    let audio = audio_output(str_of(e, "data"), st.out_rate);
+                    let in_transcript = st.transcripts.values().any(|t| !t.is_user);
+                    out.extend(st.gate.push(audio, in_transcript));
+                }
                 "output.transcript.start" => {
                     st.transcripts.insert(
                         str_of(e, "transcript_id").to_string(),

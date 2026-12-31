@@ -3,8 +3,14 @@
 //!
 //! - Every `crates/vendor-*/tests/live_test.rs` has `.github/workflows/vendor-live-<id>.yml`
 //!   with the fork-skip `if`, `_LIVE_REQUIRED: '1'`, the cargo command, `--test-threads=1`, and a
-//!   pull_request path filter that covers the vendor crate, the support crate's `src/**` and
-//!   `Cargo.toml` (not its docs or tests) and the workflow, and no other vendor's crate.
+//!   pull_request path filter that covers the vendor crate, the workflow, the support crate's
+//!   `Cargo.toml` and exactly the support files its test targets reach (see below), and no other
+//!   vendor's crate.
+//! - The support files are computed from the sources: the test targets named by the workflow's
+//!   own `cargo test` commands, `node_webrtc_rust_vendor_live_support::<module>` in them, then
+//!   `crate::<module>` between the support files (comments and `#[cfg(test)]` modules ignored).
+//!   `lib.rs` always counts; the fixture folder counts when the reached code includes a fixture.
+//!   A workflow that lists too few or too many files fails with its name and the file.
 //! - A vendor with `tests/live_fullstack.rs` (the real `VoiceAgent` / STT actor path) also runs
 //!   it in that workflow, as an extra `--test live_fullstack` step of the same job.
 //! - Every `crates/vendor-*/tests/live_bench.rs` is a vendor option of `vendor-bench.yml`.
@@ -12,6 +18,7 @@
 //! The checkers are plain functions over the workflow text so the negative tests can feed them
 //! a broken workflow.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -59,8 +66,246 @@ fn pull_request_section(workflow: &str) -> String {
     section
 }
 
+const SUPPORT: &str = "crates/vendor-live-support";
+const SUPPORT_CRATE: &str = "node_webrtc_rust_vendor_live_support";
+const FIXTURES_GLOB: &str = "crates/vendor-live-support/fixtures/**";
+
+/// Source text without `//` comments (a `//` after a `:` is a URL) and without `#[cfg(test)]`
+/// blocks, so only code that a live run compiles into the helper is read.
+fn code_only(source: &str) -> String {
+    let mut text = String::new();
+    for line in source.lines() {
+        let mut cut = line.len();
+        let mut from = 0;
+        while let Some(at) = line[from..].find("//") {
+            let at = from + at;
+            if !line[..at].ends_with(':') {
+                cut = at;
+                break;
+            }
+            from = at + 2;
+        }
+        text.push_str(&line[..cut]);
+        text.push('\n');
+    }
+    while let Some(start) = text.find("#[cfg(test)]") {
+        let Some(open) = text[start..].find('{').map(|i| start + i) else {
+            text.truncate(start);
+            break;
+        };
+        let mut depth = 0usize;
+        let mut end = text.len();
+        for (i, c) in text[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = open + i + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        text.replace_range(start..end, "");
+    }
+    text
+}
+
+/// The first path segments after `<prefix>::` in `text`: `prefix::a::b` gives `a`, and
+/// `prefix::{a, b::c}` gives `a` and `b`.
+fn first_segments(text: &str, prefix: &str) -> BTreeSet<String> {
+    let ident = |s: &str| -> String {
+        s.trim_start()
+            .chars()
+            .take_while(|c| c.is_alphanumeric() || *c == '_')
+            .collect()
+    };
+    let mut out = BTreeSet::new();
+    let needle = format!("{prefix}::");
+    let mut rest = text;
+    while let Some(at) = rest.find(&needle) {
+        let before_ok = !rest[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_');
+        let tail = &rest[at + needle.len()..];
+        rest = tail;
+        if !before_ok {
+            continue;
+        }
+        if let Some(group) = tail.strip_prefix('{') {
+            let end = group.find('}').unwrap_or(group.len());
+            for item in group[..end].split(',') {
+                let name = ident(item);
+                if !name.is_empty() {
+                    out.insert(name);
+                }
+            }
+        } else {
+            let name = ident(tail);
+            if !name.is_empty() {
+                out.insert(name);
+            }
+        }
+    }
+    out
+}
+
+/// The test files (`crates/vendor-<id>/tests/<target>.rs`) that the `cargo test` commands of a
+/// workflow build. Panics on a selector this check does not understand, so it never guesses.
+fn workflow_test_files(workflow_name: &str, workflow: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for line in workflow
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+    {
+        let Some(at) = line.find("cargo test -p node-webrtc-rust-vendor-") else {
+            continue;
+        };
+        let command = line[at..]
+            .split(" -- ")
+            .next()
+            .unwrap_or("")
+            .split(" 2>&1")
+            .next()
+            .unwrap_or("");
+        let mut words = command.split_whitespace().skip(3);
+        let krate = words
+            .next()
+            .and_then(|c| c.strip_prefix("node-webrtc-rust-"))
+            .unwrap_or_else(|| panic!("{workflow_name}: cannot read the crate of `{command}`"));
+        let mut targets = 0;
+        while let Some(word) = words.next() {
+            match word {
+                "--test" => {
+                    let target = words.next().unwrap_or_else(|| {
+                        panic!("{workflow_name}: `--test` without a target in `{command}`")
+                    });
+                    files.push(format!("crates/{krate}/tests/{target}.rs"));
+                    targets += 1;
+                }
+                "--features" => {
+                    words.next();
+                }
+                other => panic!(
+                    "{workflow_name}: the lockstep test cannot compute the helper files for `{other}` in `{command}`; use `--test <target>` selectors"
+                ),
+            }
+        }
+        assert!(
+            targets > 0,
+            "{workflow_name}: `{command}` has no `--test <target>` selector"
+        );
+    }
+    files
+}
+
+/// The helper files that `test_sources` reach, as repo-relative path filters. `module_source`
+/// returns the source of `src/<module>.rs`; `lib_source` is `src/lib.rs`.
+fn support_closure(
+    test_sources: &[String],
+    lib_source: &str,
+    modules: &[String],
+    module_source: &dyn Fn(&str) -> String,
+) -> BTreeSet<String> {
+    let mut reached: BTreeSet<String> = BTreeSet::new();
+    let mut uses_lib_item = false;
+    for source in test_sources {
+        for name in first_segments(&code_only(source), SUPPORT_CRATE) {
+            if modules.contains(&name) {
+                reached.insert(name);
+            } else {
+                uses_lib_item = true;
+            }
+        }
+    }
+    let lib = code_only(lib_source);
+    let mut paths = BTreeSet::from([
+        format!("{SUPPORT}/src/lib.rs"),
+        format!("{SUPPORT}/Cargo.toml"),
+    ]);
+    if uses_lib_item {
+        // A root item of lib.rs was used: what the non-test code of lib.rs touches counts too.
+        for module in modules {
+            if lib.contains(&format!("{module}::")) {
+                reached.insert(module.clone());
+            }
+        }
+        if lib.contains("include_bytes!(\"../fixtures/") {
+            paths.insert(FIXTURES_GLOB.to_string());
+        }
+    }
+    let mut pending: Vec<String> = reached.iter().cloned().collect();
+    while let Some(module) = pending.pop() {
+        for next in first_segments(&code_only(&module_source(&module)), "crate") {
+            if modules.contains(&next) && reached.insert(next.clone()) {
+                pending.push(next);
+            }
+        }
+    }
+    paths.extend(reached.into_iter().map(|m| format!("{SUPPORT}/src/{m}.rs")));
+    paths
+}
+
+/// The helper files that the live tests of workflow `name` reach, from the real sources.
+fn expected_support_paths(name: &str, workflow: &str) -> BTreeSet<String> {
+    let src = repo_root().join(SUPPORT).join("src");
+    let lib_source = fs::read_to_string(src.join("lib.rs")).expect("support lib.rs");
+    let modules: Vec<String> = lib_source
+        .lines()
+        .filter_map(|l| l.strip_prefix("pub mod "))
+        .filter_map(|l| l.strip_suffix(';'))
+        .map(str::to_string)
+        .collect();
+    let tests: Vec<String> = workflow_test_files(name, workflow)
+        .iter()
+        .map(|file| {
+            fs::read_to_string(repo_root().join(file))
+                .unwrap_or_else(|e| panic!("{name}: cannot read {file}: {e}"))
+        })
+        .collect();
+    support_closure(&tests, &lib_source, &modules, &|module| {
+        fs::read_to_string(src.join(format!("{module}.rs"))).expect("support module")
+    })
+}
+
+/// What is wrong with the support files that `listed` (the `pull_request` paths) names, against
+/// `expected`. Each problem names the file.
+fn check_support_paths(listed: &[String], expected: &BTreeSet<String>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for path in expected {
+        if !listed.contains(path) {
+            problems.push(format!(
+                "pull_request `paths` is missing `{path}` (a test of this workflow reaches it)"
+            ));
+        }
+    }
+    for path in listed.iter().filter(|p| p.starts_with(SUPPORT)) {
+        if expected.contains(path) {
+            continue;
+        }
+        if path.ends_with("/**") && path != FIXTURES_GLOB {
+            problems.push(format!(
+                "pull_request `paths` has the wildcard `{path}`; list the helper files the tests reach"
+            ));
+        } else {
+            problems.push(format!(
+                "pull_request `paths` lists `{path}`, which no test of this workflow reaches"
+            ));
+        }
+    }
+    problems
+}
+
 /// Everything wrong with the live-test workflow of vendor `id`, empty when it is fine.
-fn check_live_workflow(id: &str, workflow: &str, has_fullstack: bool) -> Vec<String> {
+fn check_live_workflow(
+    id: &str,
+    workflow: &str,
+    has_fullstack: bool,
+    support: &BTreeSet<String>,
+) -> Vec<String> {
     let mut problems = Vec::new();
     let mut require = |ok: bool, what: String| {
         if !ok {
@@ -95,8 +340,6 @@ fn check_live_workflow(id: &str, workflow: &str, has_fullstack: bool) -> Vec<Str
     let paths = pull_request_section(workflow);
     for wanted in [
         format!("crates/vendor-{id}/**"),
-        "crates/vendor-live-support/src/**".to_string(),
-        "crates/vendor-live-support/Cargo.toml".to_string(),
         format!(".github/workflows/vendor-live-{id}.yml"),
     ] {
         require(
@@ -104,19 +347,15 @@ fn check_live_workflow(id: &str, workflow: &str, has_fullstack: bool) -> Vec<Str
             format!("pull_request `paths` is missing `{wanted}`"),
         );
     }
-    // One vendor's change runs only its own live job; the shared harness runs all of them.
-    let listed: Vec<&str> = paths
+    // One vendor's change runs only its own live job; a harness file runs only the jobs whose
+    // tests reach it.
+    let listed: Vec<String> = paths
         .lines()
         .filter_map(|l| l.trim().strip_prefix("- "))
-        .map(|p| p.trim_matches('\''))
+        .map(|p| p.trim_matches('\'').to_string())
         .collect();
+    problems.extend(check_support_paths(&listed, support));
     for path in &listed {
-        if *path == "crates/vendor-live-support/**" {
-            problems.push(
-                "pull_request `paths` has the `crates/vendor-live-support/**` wildcard; use `src/**` and `Cargo.toml`"
-                    .to_string(),
-            );
-        }
         if let Some(rest) = path.strip_prefix("crates/vendor-") {
             let owner = rest.split('/').next().unwrap_or("");
             if owner != id && owner != "live-support" && !shares_crate(id, owner) {
@@ -202,7 +441,9 @@ fn every_live_test_has_a_complete_workflow() {
                 "{name}: missing (crates/vendor-{id}/tests/live_test.rs exists)"
             )),
             Some(workflow) => {
-                for problem in check_live_workflow(id, &workflow, fullstack.contains(id)) {
+                let support = expected_support_paths(&name, &workflow);
+                for problem in check_live_workflow(id, &workflow, fullstack.contains(id), &support)
+                {
                     failures.push(format!("{name}: {problem}"));
                 }
             }
@@ -239,17 +480,22 @@ fn pull_request_paths_are_scoped_to_the_vendor() {
         for wanted in [
             format!("crates/vendor-{id}/**"),
             format!(".github/workflows/vendor-live-{id}.yml"),
-            "crates/vendor-live-support/src/**".to_string(),
             "crates/vendor-live-support/Cargo.toml".to_string(),
+            "crates/vendor-live-support/src/lib.rs".to_string(),
         ] {
             if !listed.contains(&wanted) {
                 failures.push(format!("{name}: pull_request `paths` lacks `{wanted}`"));
             }
         }
-        if listed.iter().any(|p| p == "crates/vendor-live-support/**") {
-            failures.push(format!(
-                "{name}: pull_request `paths` still has the `crates/vendor-live-support/**` wildcard"
-            ));
+        for wildcard in [
+            "crates/vendor-live-support/**",
+            "crates/vendor-live-support/src/**",
+        ] {
+            if listed.iter().any(|p| p == wildcard) {
+                failures.push(format!(
+                    "{name}: pull_request `paths` still has the `{wildcard}` wildcard"
+                ));
+            }
         }
         for other in ids.iter().filter(|o| *o != id) {
             let foreign = format!("crates/vendor-{other}/");
@@ -469,13 +715,25 @@ fn bench_workflow_without_the_all_option_fails() {
 
 // --- negative tests: the checker must reject a broken workflow and say what is missing ---
 
+/// The helper files that the tests of the synthetic workflow `good_workflow` reach.
+fn x_support() -> BTreeSet<String> {
+    [
+        "crates/vendor-live-support/src/lib.rs",
+        "crates/vendor-live-support/src/env.rs",
+        "crates/vendor-live-support/Cargo.toml",
+    ]
+    .map(String::from)
+    .into()
+}
+
 fn good_workflow(id: &str) -> String {
     format!(
         "on:
   pull_request:
     paths:
       - 'crates/vendor-{id}/**'
-      - 'crates/vendor-live-support/src/**'
+      - 'crates/vendor-live-support/src/lib.rs'
+      - 'crates/vendor-live-support/src/env.rs'
       - 'crates/vendor-live-support/Cargo.toml'
       - '.github/workflows/vendor-live-{id}.yml'
   workflow_dispatch:
@@ -494,7 +752,7 @@ jobs:
 #[test]
 fn checker_accepts_a_complete_workflow() {
     assert_eq!(
-        check_live_workflow("x", &good_workflow("x"), false),
+        check_live_workflow("x", &good_workflow("x"), false, &x_support()),
         Vec::<String>::new()
     );
 }
@@ -506,10 +764,10 @@ fn checker_requires_the_fullstack_step_when_the_vendor_has_one() {
         good_workflow("x")
     );
     assert_eq!(
-        check_live_workflow("x", &with_step, true),
+        check_live_workflow("x", &with_step, true, &x_support()),
         Vec::<String>::new()
     );
-    let problems = check_live_workflow("x", &good_workflow("x"), true);
+    let problems = check_live_workflow("x", &good_workflow("x"), true, &x_support());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
         problems[0].contains("--test live_fullstack"),
@@ -523,7 +781,7 @@ fn checker_rejects_a_missing_fork_skip() {
         " || github.event.pull_request.head.repo.full_name == github.repository",
         "",
     );
-    let problems = check_live_workflow("x", &bad, false);
+    let problems = check_live_workflow("x", &bad, false, &x_support());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("fork-skip"), "{problems:?}");
 }
@@ -531,32 +789,32 @@ fn checker_rejects_a_missing_fork_skip() {
 #[test]
 fn checker_rejects_a_missing_required_flag() {
     let bad = good_workflow("x").replace("X_LIVE_REQUIRED: '1'", "X_LIVE_REQUIRED: '0'");
-    let problems = check_live_workflow("x", &bad, false);
+    let problems = check_live_workflow("x", &bad, false, &x_support());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("_LIVE_REQUIRED: '1'"), "{problems:?}");
 }
 
 #[test]
 fn checker_rejects_a_wrong_path_filter() {
-    let bad = good_workflow("x").replace("      - 'crates/vendor-live-support/src/**'\n", "");
-    let problems = check_live_workflow("x", &bad, false);
+    let bad = good_workflow("x").replace("      - 'crates/vendor-live-support/src/env.rs'\n", "");
+    let problems = check_live_workflow("x", &bad, false, &x_support());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
-        problems[0].contains("crates/vendor-live-support/src/**"),
+        problems[0].contains("crates/vendor-live-support/src/env.rs"),
         "{problems:?}"
     );
 
     let wildcard = good_workflow("x").replace(
-        "      - 'crates/vendor-live-support/src/**'\n      - 'crates/vendor-live-support/Cargo.toml'\n",
+        "      - 'crates/vendor-live-support/src/lib.rs'\n      - 'crates/vendor-live-support/src/env.rs'\n      - 'crates/vendor-live-support/Cargo.toml'\n",
         "      - 'crates/vendor-live-support/**'\n",
     );
-    assert!(!check_live_workflow("x", &wildcard, false).is_empty());
+    assert!(!check_live_workflow("x", &wildcard, false, &x_support()).is_empty());
 
     let foreign = good_workflow("x").replace(
         "      - 'crates/vendor-live-support/Cargo.toml'\n",
         "      - 'crates/vendor-live-support/Cargo.toml'\n      - 'crates/vendor-y/**'\n",
     );
-    let problems = check_live_workflow("x", &foreign, false);
+    let problems = check_live_workflow("x", &foreign, false, &x_support());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("another vendor"), "{problems:?}");
 
@@ -564,7 +822,7 @@ fn checker_rejects_a_wrong_path_filter() {
     let elsewhere = good_workflow("x")
         .replace("      - '.github/workflows/vendor-live-x.yml'\n", "")
         + "# .github/workflows/vendor-live-x.yml\n";
-    let problems = check_live_workflow("x", &elsewhere, false);
+    let problems = check_live_workflow("x", &elsewhere, false, &x_support());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("vendor-live-x.yml"), "{problems:?}");
 }
@@ -572,12 +830,12 @@ fn checker_rejects_a_wrong_path_filter() {
 #[test]
 fn checker_rejects_a_missing_command_or_thread_pin() {
     let bad = good_workflow("x").replace("--test-threads=1", "");
-    let problems = check_live_workflow("x", &bad, false);
+    let problems = check_live_workflow("x", &bad, false, &x_support());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("--test-threads=1"), "{problems:?}");
 
     let wrong_crate = good_workflow("x").replace("vendor-x --features", "vendor-y --features");
-    let problems = check_live_workflow("x", &wrong_crate, false);
+    let problems = check_live_workflow("x", &wrong_crate, false, &x_support());
     assert!(
         problems
             .iter()
@@ -741,7 +999,7 @@ fn gated_workflow_with_everything_else_intact_is_accepted() {
     assert!(workflow.contains("vars.GOOGLE_LIVE_ENABLED == 'true'"));
     assert_eq!(check_gate("google", &workflow), Vec::<String>::new());
     assert_eq!(
-        check_live_workflow("google", &workflow, false),
+        check_live_workflow("google", &workflow, false, &x_support()),
         Vec::<String>::new()
     );
 }
@@ -749,7 +1007,7 @@ fn gated_workflow_with_everything_else_intact_is_accepted() {
 #[test]
 fn gated_workflow_without_the_required_flag_is_reported() {
     let bad = gated_workflow("azure").replace("X_LIVE_REQUIRED: '1'", "X_LIVE_REQUIRED: '0'");
-    let problems = check_live_workflow("azure", &bad, false);
+    let problems = check_live_workflow("azure", &bad, false, &x_support());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("_LIVE_REQUIRED: '1'"), "{problems:?}");
 }
@@ -760,7 +1018,7 @@ fn gated_workflow_that_lost_the_fork_skip_is_reported() {
         "github.event.pull_request.head.repo.full_name == github.repository",
         "true",
     );
-    let problems = check_live_workflow("aws", &bad, false);
+    let problems = check_live_workflow("aws", &bad, false, &x_support());
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(problems[0].contains("fork-skip"), "{problems:?}");
 }
@@ -772,6 +1030,197 @@ fn gate_on_the_wrong_variable_is_reported() {
     assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
         problems[0].contains("vars.GOOGLE_LIVE_ENABLED == 'true'"),
+        "{problems:?}"
+    );
+}
+
+// ---- the helper files a live workflow lists are the ones its tests reach ----
+
+fn modules(names: &[&str]) -> Vec<String> {
+    names.iter().map(|n| n.to_string()).collect()
+}
+
+fn fake_modules(module: &str) -> String {
+    match module {
+        "a" => "use crate::b::thing;\n#[cfg(test)]\nmod tests {\n    use crate::c::other;\n}\n",
+        "b" => "// crate::c::in_a_comment\npub fn thing() { crate::d::deep(); }\n",
+        "d" => "pub fn deep() {}\n",
+        _ => "pub fn leaf() {}\n",
+    }
+    .to_string()
+}
+
+#[test]
+fn closure_follows_crate_paths_between_helper_files_and_skips_tests_and_comments() {
+    let all = modules(&["a", "b", "c", "d", "e"]);
+    let test = "use node_webrtc_rust_vendor_live_support::a::run;\n\
+                // node_webrtc_rust_vendor_live_support::e::unused\n";
+    let got = support_closure(&[test.to_string()], "pub mod a;\n", &all, &fake_modules);
+    let names: Vec<&str> = got.iter().map(String::as_str).collect();
+    assert_eq!(
+        names,
+        [
+            "crates/vendor-live-support/Cargo.toml",
+            "crates/vendor-live-support/src/a.rs",
+            "crates/vendor-live-support/src/b.rs",
+            "crates/vendor-live-support/src/d.rs",
+            "crates/vendor-live-support/src/lib.rs",
+        ]
+    );
+}
+
+#[test]
+fn closure_reads_grouped_imports_and_lib_items_with_their_modules_and_fixture() {
+    let all = modules(&["a", "b", "c", "d", "e"]);
+    let lib = "pub mod a;\nconst F: &[u8] = include_bytes!(\"../fixtures/x.pcm\");\n\
+               pub fn fixture() { c::leaf(); }\n\
+               #[cfg(test)]\nmod tests { fn t() { e::leaf(); } }\n";
+    let test = "use node_webrtc_rust_vendor_live_support::{fixture, d::deep};\n";
+    let got = support_closure(&[test.to_string()], lib, &all, &fake_modules);
+    assert!(
+        got.contains("crates/vendor-live-support/src/c.rs"),
+        "{got:?}"
+    );
+    assert!(
+        got.contains("crates/vendor-live-support/src/d.rs"),
+        "{got:?}"
+    );
+    assert!(got.contains(FIXTURES_GLOB), "{got:?}");
+    assert!(
+        !got.contains("crates/vendor-live-support/src/e.rs"),
+        "a #[cfg(test)] use in lib.rs must not count: {got:?}"
+    );
+    // Without a lib.rs item in the test, neither the fixture nor lib.rs's modules count.
+    let plain = "use node_webrtc_rust_vendor_live_support::d::deep;\n";
+    let got = support_closure(&[plain.to_string()], lib, &all, &fake_modules);
+    assert!(!got.contains(FIXTURES_GLOB) && !got.contains("crates/vendor-live-support/src/c.rs"));
+}
+
+#[test]
+fn workflow_test_files_come_from_its_own_cargo_commands() {
+    let workflow = "      - run: |
+          cargo test -p node-webrtc-rust-vendor-y --features live --test live_test --test live_endpoints -- --nocapture 2>&1 | tee a.log
+          cargo test -p node-webrtc-rust-vendor-y --features live --test live_fullstack -- --test-threads=1
+          # cargo test -p node-webrtc-rust-vendor-z --test commented
+";
+    assert_eq!(
+        workflow_test_files("w.yml", workflow),
+        [
+            "crates/vendor-y/tests/live_test.rs",
+            "crates/vendor-y/tests/live_endpoints.rs",
+            "crates/vendor-y/tests/live_fullstack.rs",
+        ]
+    );
+}
+
+#[test]
+#[should_panic(expected = "cannot compute the helper files for `--benches`")]
+fn a_cargo_selector_the_check_does_not_understand_stops_it() {
+    workflow_test_files(
+        "w.yml",
+        "cargo test -p node-webrtc-rust-vendor-y --features live --benches -- --nocapture",
+    );
+}
+
+const GEMINI: &str = "vendor-live-s2s-gemini.yml";
+
+fn gemini_workflow() -> String {
+    read_workflow(GEMINI).expect("vendor-live-s2s-gemini.yml")
+}
+
+fn gemini_paths(workflow: &str) -> Vec<String> {
+    pull_request_section(workflow)
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("- "))
+        .map(|p| p.trim_matches('\'').to_string())
+        .collect()
+}
+
+/// The reason for the rewrite: nwr#789 changed `runner_config.rs` alone and started every live job.
+#[test]
+fn a_runner_config_change_alone_does_not_match_the_gemini_workflow() {
+    let workflow = gemini_workflow();
+    let expected = expected_support_paths(GEMINI, &workflow);
+    assert!(
+        !expected.contains("crates/vendor-live-support/src/runner_config.rs"),
+        "{expected:?}"
+    );
+    let listed = gemini_paths(&workflow);
+    let touched = "crates/vendor-live-support/src/runner_config.rs";
+    // GitHub's `paths` match a file by name or by a `/**` directory prefix.
+    let matches = |p: &String| {
+        p == touched
+            || p.strip_suffix("**")
+                .is_some_and(|dir| touched.starts_with(dir))
+    };
+    assert!(
+        !listed.iter().any(matches),
+        "a runner_config.rs change would start the Gemini job: {listed:?}"
+    );
+    // It does reach the vendors that run the runner config in full-stack tests.
+    let deepgram = read_workflow("vendor-live-deepgram.yml").expect("deepgram workflow");
+    assert!(expected_support_paths("vendor-live-deepgram.yml", &deepgram).contains(touched));
+}
+
+fn gemini_problems(workflow: &str) -> Vec<String> {
+    let expected = expected_support_paths(GEMINI, workflow);
+    check_live_workflow("s2s-gemini", workflow, false, &expected)
+}
+
+#[test]
+fn real_gemini_workflow_is_accepted() {
+    assert_eq!(gemini_problems(&gemini_workflow()), Vec::<String>::new());
+}
+
+#[test]
+fn a_workflow_missing_one_reached_helper_file_names_workflow_and_file() {
+    let bad =
+        gemini_workflow().replace("      - 'crates/vendor-live-support/src/vad_gate.rs'\n", "");
+    let problems = gemini_problems(&bad);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("crates/vendor-live-support/src/vad_gate.rs")
+            && problems[0].contains("missing"),
+        "{problems:?}"
+    );
+    // The failing real-workflow assertion names the workflow too.
+    let named = format!("{GEMINI}: {}", problems[0]);
+    assert!(named.starts_with("vendor-live-s2s-gemini.yml: "));
+}
+
+#[test]
+fn a_workflow_listing_one_helper_file_no_test_reaches_names_the_file() {
+    let bad = gemini_workflow().replace(
+        "      - 'crates/vendor-live-support/Cargo.toml'\n",
+        "      - 'crates/vendor-live-support/src/runner_config.rs'\n      - 'crates/vendor-live-support/Cargo.toml'\n",
+    );
+    let problems = gemini_problems(&bad);
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        problems[0].contains("crates/vendor-live-support/src/runner_config.rs")
+            && problems[0].contains("no test of this workflow reaches"),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn the_old_src_wildcard_is_rejected_with_the_files_to_list_instead() {
+    let bad = gemini_workflow().replace(
+        "      - 'crates/vendor-live-support/src/lib.rs'\n      - 'crates/vendor-live-support/src/env.rs'\n      - 'crates/vendor-live-support/src/vad_gate.rs'\n",
+        "      - 'crates/vendor-live-support/src/**'\n",
+    );
+    assert_ne!(bad, gemini_workflow(), "the real workflow layout changed");
+    let problems = gemini_problems(&bad);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("wildcard `crates/vendor-live-support/src/**`")),
+        "{problems:?}"
+    );
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("missing `crates/vendor-live-support/src/lib.rs`")),
         "{problems:?}"
     );
 }

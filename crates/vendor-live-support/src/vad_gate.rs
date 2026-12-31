@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 
 use bytes::Bytes;
-use node_webrtc_rust_speech::config::VadConfig;
+use node_webrtc_rust_speech::config::{BargeInConfig, VadConfig};
 use node_webrtc_rust_speech::pcm::{i16_samples_to_bytes, stereo_48k_to_mono_16k};
 use node_webrtc_rust_speech::stt_pre_roll::stt_pre_roll_capacity_ms;
 use node_webrtc_rust_speech::vad::{VadEngine, VadTransition};
@@ -36,7 +36,35 @@ pub fn preset_vad_config() -> VadConfig {
 /// not the library defaults of [`preset_vad_config`] (threshold 0.15), which close the gate on the
 /// quiet words of a counted phrase.
 pub fn gate_vad_config() -> VadConfig {
-    crate::runner_config::runner_vad_config()
+    runner_vad_config()
+}
+
+/// The VAD block of the runner's session config on staging (`voice agent config resolved`).
+/// The STT gate of the per-vendor live measurements ([`gate_vad_config`]) uses
+/// exactly this, so the audio a vendor test pushes is the audio the runner pushes.
+pub fn runner_vad_config() -> VadConfig {
+    VadConfig {
+        enabled: true,
+        provider: "energy".into(),
+        gate_stt: true,
+        gate_stt_open_on_pending: true,
+        threshold: 0.05,
+        min_speech_duration_ms: 200,
+        min_silence_duration_ms: 1100,
+        speech_pad_ms: 500,
+        stt_gate_hold_ms: 400,
+        stt_listen_timeout_ms: 4000,
+        utterance_finalize_timeout_ms: 1500,
+        barge_in: BargeInConfig {
+            enabled: true,
+            use_vad: true,
+            require_stt_partial: true,
+            min_stt_partial_tokens: 2,
+            flush_tts: true,
+            agent_playback_guard_ms: 0,
+        },
+        ..VadConfig::default()
+    }
 }
 
 /// Silence after the speech in a per-vendor STT clip. The runner's gate ends the segment 1100 ms

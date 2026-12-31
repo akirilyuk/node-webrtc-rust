@@ -50,7 +50,7 @@ is at -1 dBFS (`normalize_peak_stereo_48k`), because vendor TTS can be quieter t
 VAD threshold. A voice activity detector then decides which frames are sent, like the voice agent
 does with `gateStt`: the pre-roll before the speech, the speech, and the gate hold after it
 (`vad_gated_frames` in `crates/vendor-live-support/src/vad_gate.rs`). The VAD settings are
-`runner_vad_config` in `crates/vendor-live-support/src/runner_config.rs`, copied from a VoiceThere
+`runner_vad_config` in `crates/vendor-live-support/src/vad_gate.rs`, copied from a VoiceThere
 agent runner session log of 2026-10-19 (nwr 0.11.6):
 
 | Setting                   | Value  |

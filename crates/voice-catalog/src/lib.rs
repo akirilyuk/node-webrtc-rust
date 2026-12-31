@@ -436,7 +436,7 @@ mod tests {
         );
         assert_eq!(default_s2s_model("openai"), Some("gpt-live-1.2"));
         assert_eq!(default_s2s_voice("openai"), Some("marin"));
-        assert_eq!(default_s2s_delegate_model("openai"), Some("gpt-6.3-astra"));
+        assert_eq!(default_s2s_delegate_model("openai"), Some("gpt-6-luna"));
         assert_eq!(s2s_voice_ids("openai"), Some("listed"));
         assert_eq!(
             s2s_voices_for_model("openai", "gpt-live-1.2")

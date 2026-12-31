@@ -145,6 +145,7 @@ async fn answer_round(model: Option<&str>) {
         &capture,
     );
     let mut events = agent.subscribe_events();
+    let started = Instant::now();
     agent
         .start()
         .await
@@ -160,6 +161,12 @@ async fn answer_round(model: Option<&str>) {
             continue;
         };
         finals.record(&ev);
+        if !matches!(
+            ev.kind,
+            RealtimeEventKind::UserTranscriptPartial | RealtimeEventKind::AgentTranscriptPartial
+        ) {
+            println!("{ID} {} ms {:?}", started.elapsed().as_millis(), ev.kind);
+        }
         match ev.kind {
             RealtimeEventKind::AgentTranscriptPartial | RealtimeEventKind::AgentTranscriptFinal => {
                 transcript.push_str(ev.text.as_deref().unwrap_or(""));
@@ -178,14 +185,15 @@ async fn answer_round(model: Option<&str>) {
         finals.record(&ev);
     }
     let items = agent.conversation();
+    let user_items = items
+        .iter()
+        .filter(|i| matches!(i, ConversationItem::User { .. }))
+        .count();
     println!(
         "{ID} finals: user {}, agent {}; conversation items: user {}, agent {}",
         finals.user.len(),
         finals.agent.len(),
-        items
-            .iter()
-            .filter(|i| matches!(i, ConversationItem::User { .. }))
-            .count(),
+        user_items,
         items
             .iter()
             .filter(|i| matches!(i, ConversationItem::Agent { .. }))
@@ -204,6 +212,7 @@ async fn answer_round(model: Option<&str>) {
     );
     assert!(!transcript.trim().is_empty(), "empty agent transcript");
     finals.assert_one_each();
+    assert_eq!(user_items, 1, "user conversation items");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

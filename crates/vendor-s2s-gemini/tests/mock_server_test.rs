@@ -16,7 +16,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use node_webrtc_rust_speech::error::SpeechError;
 use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceAgentConfig};
-use node_webrtc_rust_speech::realtime_conversation::ConversationItem;
+use node_webrtc_rust_speech::realtime_conversation::{ConversationItem, TextSource};
 use node_webrtc_rust_speech::realtime_events::RealtimeEventKind;
 use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{
@@ -1375,6 +1375,196 @@ async fn duplex_late_transcript_stop_keeps_one_conversation_item() {
     let (kinds, texts) = speak(&[(SPEECH, 400), (NOISE, 2400)], 1600).await;
     assert_eq!(kinds, ONE_SPEECH);
     assert_eq!(texts, ["answer 0"]);
+}
+
+fn t_start(id: &str, source: &str) -> Value {
+    json!({"event_type": "output.transcript.start", "transcript_id": id, "source": source})
+}
+
+fn t_delta(id: &str, text: &str) -> Value {
+    json!({"event_type": "output.transcript.delta", "transcript_id": id, "text": text,
+           "transcription_type": "final"})
+}
+
+fn t_stop(id: &str) -> Value {
+    json!({"event_type": "output.transcript.stop", "transcript_id": id})
+}
+
+/// What a host sees of one round: the conversation at the end, and the finals and distinct item
+/// ids in the order of the events.
+struct Round {
+    items: Vec<ConversationItem>,
+    finals: Vec<String>,
+    ids: Vec<String>,
+}
+
+impl Round {
+    fn assert_one_question_and_answer(&self, question: &str, answer: &str) {
+        let texts: Vec<_> = self
+            .items
+            .iter()
+            .map(|i| match i {
+                ConversationItem::User {
+                    text, text_source, ..
+                } => ("user", text.as_str(), *text_source),
+                ConversationItem::Agent {
+                    text, text_source, ..
+                } => ("agent", text.as_str(), *text_source),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("user", question, TextSource::VendorFinal),
+                ("agent", answer, TextSource::VendorFinal)
+            ]
+        );
+        assert_eq!(
+            self.finals,
+            [format!("U:{question}"), format!("A:{answer}")]
+        );
+        assert_eq!(self.ids.len(), 2, "ids in the events: {:?}", self.ids);
+    }
+}
+
+/// Runs a real agent against a server that streams audio without a break, `SPEECH` between
+/// `speech.0` and `speech.1` ms and `NOISE` around it, and sends `script` at its times between the
+/// chunks. `after_playback` follows once the agent stopped speaking.
+async fn round(
+    script: Vec<(u64, Value)>,
+    speech: (u64, u64),
+    after_playback: Option<Value>,
+) -> Round {
+    let ended = Arc::new(tokio::sync::Notify::new());
+    let plan = Arc::new(Mutex::new(Some((script, after_playback))));
+    let server_ended = ended.clone();
+    let mock = start(move |mut ws| {
+        let (script, mut after) = plan.lock().unwrap().take().unwrap();
+        let ended = server_ended.clone();
+        async move {
+            duplex_handshake(&mut ws).await;
+            let mut script = script.into_iter().peekable();
+            let mut tick = tokio::time::interval(Duration::from_millis(40));
+            for i in 0u64.. {
+                tick.tick().await;
+                let now = i * 40;
+                while let Some((_, v)) = script.next_if(|(at, _)| *at <= now) {
+                    send(&mut ws, v).await;
+                }
+                if after.is_some()
+                    && futures_util::FutureExt::now_or_never(ended.notified()).is_some()
+                {
+                    send(&mut ws, after.take().unwrap()).await;
+                }
+                let level = if (speech.0..speech.1).contains(&now) {
+                    SPEECH
+                } else {
+                    NOISE
+                };
+                let frame = json!({"event_type": "output.audio.append", "stream_id": "out_0",
+                                   "data": b64(&chunk_40ms(level))});
+                if ws
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+    })
+    .await;
+    let mut registry = VendorRegistry::new();
+    registry.register_s2s(S2sVendor::Gemini, Arc::new(GeminiS2sFactory));
+    let agent = RealtimeVoiceAgent::new(
+        RealtimeVoiceAgentConfig::new(cfg(&mock.endpoint, DUPLEX)),
+        Arc::new(registry),
+    );
+    agent.attach(Arc::new(|_: Bytes, _: u32| Ok(())));
+    let mut events = agent.subscribe_events();
+    agent.start().await.unwrap();
+    let (mut finals, mut ids) = (Vec::new(), Vec::new());
+    let (mut spoken, mut answered) = (false, false);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // Both the end of the speech and the final of the answer, in either order, then 300 ms more
+    // for anything that should not come.
+    let mut until = deadline;
+    while Instant::now() < until {
+        let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(50), events.recv()).await
+        else {
+            continue;
+        };
+        match (ev.kind, ev.item) {
+            (RealtimeEventKind::UserTranscriptFinal, _) => {
+                finals.push(format!("U:{}", ev.text.unwrap()))
+            }
+            (RealtimeEventKind::AgentTranscriptFinal, _) => {
+                finals.push(format!("A:{}", ev.text.unwrap()));
+                answered = true;
+            }
+            (RealtimeEventKind::AgentSpeakingEnd, _) => {
+                spoken = true;
+                ended.notify_one();
+            }
+            (_, Some(ConversationItem::User { id, .. } | ConversationItem::Agent { id, .. }))
+                if !ids.contains(&id) =>
+            {
+                ids.push(id)
+            }
+            _ => {}
+        }
+        if spoken && answered && until == deadline {
+            until = Instant::now() + Duration::from_millis(300);
+        }
+    }
+    assert!(spoken && answered, "round not finished: {finals:?}");
+    let items = agent.conversation();
+    agent.stop().await.unwrap();
+    Round { items, finals, ids }
+}
+
+/// Order measured live (2026-12-29): the model starts to answer before the user's transcript is
+/// complete, so user text arrives between chunks of the answer.
+#[tokio::test]
+async fn duplex_user_text_during_the_answer_stays_one_item() {
+    let got = round(
+        vec![
+            (0, t_start("u", "user")),
+            (0, t_delta("u", "what")),
+            (200, t_delta("u", " is")),
+            (400, t_start("m", "model")),
+            (400, t_delta("m", "It is")),
+            (520, t_delta("u", " the")),
+            (640, t_delta("u", " time")),
+            (700, t_stop("u")),
+            (800, t_delta("m", " noon")),
+            (1400, t_stop("m")),
+        ],
+        (400, 1200),
+        None,
+    )
+    .await;
+    got.assert_one_question_and_answer("what is the time", "It is noon");
+}
+
+/// The answer's transcript ends after the 3 s of silence that end the speech: its final updates
+/// the finished item.
+#[tokio::test]
+async fn duplex_transcript_stop_after_the_speech_ended_keeps_one_item() {
+    let got = round(
+        vec![
+            (0, t_start("u", "user")),
+            (0, t_delta("u", "what is the time")),
+            (200, t_stop("u")),
+            (400, t_start("m", "model")),
+            (400, t_delta("m", "It is noon")),
+        ],
+        (400, 800),
+        Some(t_stop("m")),
+    )
+    .await;
+    got.assert_one_question_and_answer("what is the time", "It is noon");
 }
 
 #[tokio::test]

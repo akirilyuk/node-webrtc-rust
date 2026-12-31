@@ -27,6 +27,14 @@
 //! previous user turn. If the user is still talking when the agent turn closes, the words after
 //! that are a turn of their own. The user final comes only at the end of the agent turn or at a tool
 //! call, so partials of the next user turn can precede the final of the previous one.
+//!
+//! # Items of a vendor with transcript finals
+//!
+//! The first agent output closes the open user item, but the user's transcript can still be
+//! running: `gemini-live-duplex-1` starts to answer before it is complete, and `gpt-realtime`
+//! transcribes next to the response. An item that closed without its final therefore waits for it.
+//! User text and the final that arrive later update that item under the same id, and so does a late
+//! agent final. `LOST_FINAL_MS` limits how long a user item waits.
 
 use std::collections::HashSet;
 
@@ -41,6 +49,14 @@ use serde::{Deserialize, Serialize};
 /// never applies before the agent's text ended. Evidence is thin: one recorded speaker, whose
 /// longest pause inside a phrase was 600 ms.
 pub const NEW_TURN_PAUSE_MS: u64 = 1000;
+
+/// A user item that closed without its vendor final stops waiting for it when an agent item has
+/// finished since and the last text of the user is more than this long ago (arrival times).
+///
+/// This is our own heuristic, no vendor documents such a limit. Without it, one lost final would
+/// join two questions into one item. An agent item alone is not enough: the agent can make a short
+/// sound while the user keeps talking.
+const LOST_FINAL_MS: u64 = 5000;
 
 /// How an item's text was obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +121,12 @@ struct Entry {
     first_start_ms: Option<u64>,
     /// Agent items: vendor `end_ms` of the last fragment (`E`).
     last_end_ms: Option<u64>,
+    /// Vendor finals: the item closed with assembled text and its final has not arrived.
+    awaiting_final: bool,
+    /// User items: arrival of the last text.
+    last_text_ms: u64,
+    /// User items that await their final: an agent item closed since this item closed.
+    agent_closed_since: bool,
 }
 
 struct Fragment {
@@ -136,6 +158,24 @@ impl Entry {
         {
             text.push_str(delta);
         }
+    }
+
+    /// The vendor's final of an item that closed without it.
+    fn late_final(&mut self, final_text: &str) -> ConversationItem {
+        if let ConversationItem::User {
+            text, text_source, ..
+        }
+        | ConversationItem::Agent {
+            text, text_source, ..
+        } = &mut self.item
+        {
+            if !final_text.is_empty() {
+                *text = final_text.to_string();
+            }
+            *text_source = TextSource::VendorFinal;
+        }
+        self.awaiting_final = false;
+        self.item.clone()
     }
 }
 
@@ -241,6 +281,9 @@ impl ConversationLog {
             closed_before_ms: None,
             first_start_ms: None,
             last_end_ms: None,
+            awaiting_final: false,
+            last_text_ms: 0,
+            agent_closed_since: false,
         });
         while self.items.len() > self.max_items {
             self.items.remove(0);
@@ -254,6 +297,20 @@ impl ConversationLog {
 
     fn open_agent(&self) -> Option<usize> {
         self.items.iter().rposition(|e| e.open && e.is_agent())
+    }
+
+    /// Vendor finals: the newest user item when it closed without its final and still waits for it.
+    fn awaiting_user(&self, now: u64) -> Option<usize> {
+        let i = self.items.iter().rposition(Entry::is_user)?;
+        let e = &self.items[i];
+        let lost = e.agent_closed_since && now.saturating_sub(e.last_text_ms) > LOST_FINAL_MS;
+        (e.awaiting_final && !lost).then_some(i)
+    }
+
+    /// Vendor finals: the newest agent item when it closed without its final.
+    fn awaiting_agent(&self) -> Option<usize> {
+        let i = self.items.iter().rposition(Entry::is_agent)?;
+        self.items[i].awaiting_final.then_some(i)
     }
 
     fn push_user(&mut self, text: &str, now: u64) {
@@ -346,7 +403,7 @@ impl ConversationLog {
     }
 
     /// Delta of a user transcript; starts an open user item. Returns an item only when the text
-    /// belongs to a turn that is already final.
+    /// belongs to an item that is already closed.
     pub fn user_partial(
         &mut self,
         delta: &str,
@@ -354,10 +411,30 @@ impl ConversationLog {
         now: u64,
     ) -> Vec<ConversationItem> {
         if !self.derive_finals {
-            match self.open_user() {
-                Some(i) => self.items[i].append(delta),
-                None => self.push_user(delta, now),
+            let late = self.open_user().is_none();
+            if let Some(i) = self.awaiting_user(now).filter(|_| late) {
+                if delta.is_empty() {
+                    return Vec::new();
+                }
+                let e = &mut self.items[i];
+                e.append(delta);
+                e.last_text_ms = now;
+                if let ConversationItem::User { ended_at_ms, .. } = &mut e.item {
+                    *ended_at_ms = now;
+                }
+                return vec![e.item.clone()];
             }
+            let i = match self.open_user() {
+                Some(i) => {
+                    self.items[i].append(delta);
+                    i
+                }
+                None => {
+                    self.push_user(delta, now);
+                    self.items.len() - 1
+                }
+            };
+            self.items[i].last_text_ms = now;
             return Vec::new();
         }
         if delta.is_empty() {
@@ -381,7 +458,8 @@ impl ConversationLog {
         Vec::new()
     }
 
-    /// Final user transcript: finishes the open item (replacing assembled text) or adds one.
+    /// Final user transcript: finishes the open item (replacing assembled text), updates the item
+    /// that waits for it, or adds one.
     pub fn user_final(&mut self, final_text: &str, now: u64) -> Vec<ConversationItem> {
         if let Some(i) = self.open_user() {
             if let ConversationItem::User {
@@ -399,6 +477,9 @@ impl ConversationLog {
             }
             self.items[i].open = false;
             return vec![self.items[i].item.clone()];
+        }
+        if let Some(i) = self.awaiting_user(now) {
+            return vec![self.items[i].late_final(final_text)];
         }
         let id = self.new_id();
         let item = ConversationItem::User {
@@ -426,6 +507,7 @@ impl ConversationLog {
                     *ended_at_ms = now;
                 }
                 self.items[i].open = false;
+                self.items[i].awaiting_final = true;
                 done.push(self.items[i].item.clone());
             }
         }
@@ -462,7 +544,7 @@ impl ConversationLog {
         is_late.then_some(a)
     }
 
-    /// Agent transcript: delta appends, final replaces.
+    /// Agent transcript: delta appends, final replaces, also in an item that closed without it.
     pub fn agent_text(
         &mut self,
         text: &str,
@@ -477,6 +559,11 @@ impl ConversationLog {
             if let Some(i) = self.late_agent_item(times.start_ms) {
                 self.items[i].append(text);
                 return vec![self.items[i].item.clone()];
+            }
+        }
+        if is_final && self.open_agent().is_none() {
+            if let Some(i) = self.awaiting_agent() {
+                return vec![self.items[i].late_final(text)];
             }
         }
         let done = self.agent_activity(now);
@@ -553,7 +640,18 @@ impl ConversationLog {
             *int = interrupted;
             *ended_at_ms = now;
         }
+        let assembled = matches!(
+            &self.items[i].item,
+            ConversationItem::Agent {
+                text_source: TextSource::AssembledDeltas,
+                ..
+            }
+        );
         self.items[i].open = false;
+        self.items[i].awaiting_final = assembled && !self.derive_finals;
+        if let Some(u) = self.items.iter().rposition(Entry::is_user) {
+            self.items[u].agent_closed_since |= self.items[u].awaiting_final;
+        }
         self.items[i].item.clone()
     }
 
@@ -755,5 +853,217 @@ mod tests {
         assert_eq!(log.snapshot().len(), 2);
         assert!(log.take_truncation());
         assert!(!log.take_truncation());
+    }
+
+    // ---- vendor with its own transcript finals ----
+
+    const NO_TIMES: FragmentTimes = FragmentTimes {
+        start_ms: None,
+        end_ms: None,
+    };
+
+    fn item_id(item: &ConversationItem) -> &str {
+        match item {
+            ConversationItem::User { id, .. }
+            | ConversationItem::Agent { id, .. }
+            | ConversationItem::ToolCall { id, .. } => id,
+        }
+    }
+
+    /// `(id, text, final from the vendor)` of every user item.
+    fn users(log: &ConversationLog) -> Vec<(String, String, bool)> {
+        let all = log.snapshot();
+        all.iter()
+            .filter_map(|i| match i {
+                ConversationItem::User {
+                    id,
+                    text,
+                    text_source,
+                    ..
+                } => Some((
+                    id.clone(),
+                    text.clone(),
+                    *text_source == TextSource::VendorFinal,
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn agents(log: &ConversationLog) -> Vec<ConversationItem> {
+        let mut all = log.snapshot();
+        all.retain(|i| matches!(i, ConversationItem::Agent { .. }));
+        all
+    }
+
+    /// Audio of an agent turn from `from` to `to`, then the item closes.
+    fn agent_turn(log: &mut ConversationLog, from: u64, to: u64) {
+        log.agent_activity(from);
+        let id = log.open_agent_id().unwrap();
+        assert!(!log.agent_finish_id(&id, 100, false, to).is_empty());
+    }
+
+    /// Order measured on `gemini-live-duplex-1`: the model starts before the user transcript stops.
+    #[test]
+    fn user_text_around_the_start_of_the_answer_is_one_item() {
+        let mut log = ConversationLog::new(10);
+        assert!(log.user_partial("what", NO_TIMES, 100).is_empty());
+        let closed = log.agent_activity(500);
+        assert_eq!(closed.len(), 1);
+        let id = item_id(&closed[0]).to_string();
+        for (delta, now) in [(" is", 520), (" it", 560)] {
+            let again = log.user_partial(delta, NO_TIMES, now);
+            assert_eq!(again.len(), 1);
+            assert_eq!(item_id(&again[0]), id);
+            assert!(
+                matches!(again[0], ConversationItem::User { ended_at_ms, .. } if ended_at_ms == now)
+            );
+            assert!(log.agent_activity(now + 20).is_empty());
+        }
+        let done = log.user_final("What is it?", 700);
+        assert_eq!(done.len(), 1);
+        assert_eq!(item_id(&done[0]), id);
+        assert_eq!(users(&log), [(id, "What is it?".to_string(), true)]);
+        assert_eq!(agents(&log).len(), 1);
+    }
+
+    #[test]
+    fn empty_late_final_keeps_the_assembled_text() {
+        let mut log = ConversationLog::new(10);
+        log.user_partial("what", NO_TIMES, 100);
+        log.agent_activity(200);
+        log.user_final("", 300);
+        assert_eq!(
+            users(&log),
+            [("item-1".to_string(), "what".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn two_questions_are_two_items_even_in_quick_succession() {
+        let mut log = ConversationLog::new(10);
+        for (text, t) in [("one", 0), ("two", 1000)] {
+            log.user_partial(text, NO_TIMES, t);
+            log.agent_activity(t + 100);
+            log.user_final(text, t + 200);
+            agent_turn(&mut log, t + 300, t + 400);
+        }
+        let texts: Vec<_> = users(&log).into_iter().map(|(_, t, f)| (t, f)).collect();
+        assert_eq!(
+            texts,
+            [("one".to_string(), true), ("two".to_string(), true)]
+        );
+    }
+
+    /// Two finals without any partial (Meta) are two items.
+    #[test]
+    fn finals_without_partials_never_join() {
+        let mut log = ConversationLog::new(10);
+        log.user_final("one", 0);
+        log.user_final("two", 10);
+        assert_eq!(users(&log).len(), 2);
+    }
+
+    #[test]
+    fn question_after_a_lost_final_is_its_own_item() {
+        for (gap, items) in [(5_000, 1), (5_001, 2)] {
+            // The next question comes with partials, or with its final only.
+            for partial in [true, false] {
+                let mut log = ConversationLog::new(10);
+                log.user_partial("one", NO_TIMES, 100);
+                agent_turn(&mut log, 200, 1000);
+                if partial {
+                    log.user_partial("two", NO_TIMES, 100 + gap);
+                } else {
+                    log.user_final("two", 100 + gap);
+                }
+                assert_eq!(users(&log).len(), items, "gap {gap}, partial {partial}");
+            }
+        }
+    }
+
+    /// Without a finished agent item in between, a long wait for the final is still one question.
+    #[test]
+    fn late_final_during_a_long_answer_updates_the_question() {
+        let mut log = ConversationLog::new(10);
+        log.user_partial("one", NO_TIMES, 100);
+        log.agent_activity(200);
+        log.user_final("One.", 20_000);
+        assert_eq!(
+            users(&log),
+            [("item-1".to_string(), "One.".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn short_agent_sound_does_not_split_a_question() {
+        let mut log = ConversationLog::new(10);
+        log.user_partial("well", NO_TIMES, 0);
+        agent_turn(&mut log, 100, 400);
+        // 9 s in total: every word restarts the 5 s, not the first one.
+        for t in [3_000, 6_000, 9_000] {
+            log.user_partial(" so", NO_TIMES, t);
+        }
+        log.user_final("Well, so, so, so.", 9_200);
+        assert_eq!(
+            users(&log),
+            [("item-1".to_string(), "Well, so, so, so.".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn agent_final_after_the_item_closed_updates_it() {
+        let mut log = ConversationLog::new(10);
+        log.agent_text("It is", false, NO_TIMES, 100);
+        agent_turn(&mut log, 200, 900);
+        // The next question is already open: the late final must not close it.
+        log.user_partial("and", NO_TIMES, 950);
+        let done = log.agent_text("It is noon.", true, NO_TIMES, 1000);
+        assert_eq!(done.len(), 1);
+        assert!(matches!(
+            &done[0],
+            ConversationItem::Agent { id, text, text_source: TextSource::VendorFinal,
+                ended_at_ms: 900, interrupted: false, .. }
+                if id == "item-1" && text == "It is noon."
+        ));
+        assert_eq!(agents(&log), done);
+        assert!(log.user_partial(" now", NO_TIMES, 1010).is_empty());
+        // That item has its final: the next one belongs to a new answer.
+        log.agent_text("Bye.", true, NO_TIMES, 1100);
+        assert_eq!(agents(&log).len(), 2);
+    }
+
+    #[test]
+    fn late_final_of_an_interrupted_item_keeps_what_was_heard() {
+        let mut log = ConversationLog::new(10);
+        log.agent_text("It is", false, NO_TIMES, 100);
+        log.agent_interrupt_all(Some("item-1"), 300, 500);
+        log.agent_heard("It");
+        log.agent_text("It is noon.", true, NO_TIMES, 600);
+        assert_eq!(
+            agents(&log),
+            [ConversationItem::Agent {
+                id: "item-1".into(),
+                text: "It is noon.".into(),
+                heard_text: Some("It".into()),
+                interrupted: true,
+                played_ms: 300,
+                started_at_ms: 100,
+                ended_at_ms: 500,
+                text_source: TextSource::VendorFinal,
+            }]
+        );
+    }
+
+    /// Derived finals have their own rules: the late-final rules above stay off.
+    #[test]
+    fn derived_finals_ignore_the_late_final_rules() {
+        let mut log = ConversationLog::new(10);
+        log.set_derive_finals(true);
+        log.user_partial("one", NO_TIMES, 0);
+        agent_turn(&mut log, 100, 200);
+        assert!(log.user_partial("two", NO_TIMES, 300).is_empty());
+        let texts: Vec<_> = users(&log).into_iter().map(|(_, t, _)| t).collect();
+        assert_eq!(texts, ["one", "two"]);
     }
 }

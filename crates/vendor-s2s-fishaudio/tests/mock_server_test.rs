@@ -9,6 +9,9 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use node_webrtc_rust_speech::error::SpeechError;
+use node_webrtc_rust_speech::realtime_agent::{RealtimeVoiceAgent, RealtimeVoiceAgentConfig};
+use node_webrtc_rust_speech::realtime_conversation::{ConversationItem, TextSource};
+use node_webrtc_rust_speech::registry::VendorRegistry;
 use node_webrtc_rust_speech::s2s::{
     PlaybackReport, S2sFactory, S2sOutput, S2sProvider, S2sSessionConfig, S2sTool, S2sVendor,
 };
@@ -534,4 +537,69 @@ fn factory_rejects_non_hex_voice_unknown_model_and_other_vendors() {
     c.model = None;
     c.vendor = S2sVendor::Openai;
     assert!(FishAudioS2sFactory.create(&c).is_err());
+}
+
+/// The transcription of the question runs next to the response, so its text can arrive between the
+/// audio of the answer: still one user item per question.
+#[tokio::test]
+async fn late_user_transcript_gives_one_item_per_question() {
+    let mock = start(|mut ws| async move {
+        handshake(&mut ws).await;
+        for (question, answer) in [("what time", "Noon."), ("which day", "Monday.")] {
+            let (first, second) = question.split_at(4);
+            let user = |delta: &str| {
+                json!({"type": "conversation.item.input_audio_transcription.delta",
+                       "item_id": question, "delta": delta})
+            };
+            let chunk = audio(answer, 0, &[1; 1920]);
+            for v in [
+                chunk.clone(),
+                user(first),
+                chunk.clone(),
+                user(second),
+                chunk.clone(),
+                json!({"type": "conversation.item.input_audio_transcription.completed",
+                       "item_id": question, "transcript": question}),
+                chunk,
+                json!({"type": "response.output_audio_transcript.done", "transcript": answer}),
+                done("completed"),
+            ] {
+                send(&mut ws, v).await;
+            }
+        }
+        while let Some(Ok(_)) = ws.next().await {}
+    })
+    .await;
+    let mut registry = VendorRegistry::new();
+    registry.register_s2s(S2sVendor::Fishaudio, Arc::new(FishAudioS2sFactory));
+    let agent = RealtimeVoiceAgent::new(
+        RealtimeVoiceAgentConfig::new(cfg(&mock.endpoint)),
+        Arc::new(registry),
+    );
+    agent.attach(Arc::new(|_, _| Ok(())));
+    agent.start().await.unwrap();
+    let texts = |want_user: bool| -> Vec<(String, TextSource)> {
+        agent
+            .conversation()
+            .into_iter()
+            .filter_map(|i| match i {
+                ConversationItem::User {
+                    text, text_source, ..
+                } if want_user => Some((text, text_source)),
+                ConversationItem::Agent {
+                    text, text_source, ..
+                } if !want_user => Some((text, text_source)),
+                _ => None,
+            })
+            .collect()
+    };
+    let started = Instant::now();
+    while !texts(false).iter().any(|(t, _)| t == "Monday.") {
+        assert!(started.elapsed() < BOUND, "no second answer in time");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let finals = |t: [&str; 2]| t.map(|t| (t.to_string(), TextSource::VendorFinal));
+    assert_eq!(texts(true), finals(["what time", "which day"]));
+    assert_eq!(texts(false), finals(["Noon.", "Monday."]));
+    agent.stop().await.unwrap();
 }

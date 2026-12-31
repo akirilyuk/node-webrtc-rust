@@ -1,0 +1,3 @@
+### Fixed
+
+- **speech:** One question now gives one user item in `getConversation()` when a speech-to-speech model starts to answer before the transcript of the question is complete. Before, each later piece of that transcript and its final added an item of their own; `gemini-live-duplex-1` did this on every turn, and `gpt-realtime` and Fish Audio could. The late text and the final now update the first item, and `conversation_item` is emitted again with the same `id`. A final of the agent's transcript that arrives after the end of its speech or after an interruption updates the finished item in the same way.

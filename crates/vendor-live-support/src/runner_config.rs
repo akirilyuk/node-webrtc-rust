@@ -11,11 +11,13 @@
 use std::path::PathBuf;
 
 use node_webrtc_rust_speech::config::{
-    BargeInConfig, EventDeliveryMode, EventsConfig, LanguageIdConfig, LanguageIdTiming,
-    NoiseSuppressionConfig, NoiseSuppressionProvider, SttConfig, VadConfig, VoiceAgentConfig,
+    EventDeliveryMode, EventsConfig, LanguageIdConfig, LanguageIdTiming, NoiseSuppressionConfig,
+    NoiseSuppressionProvider, SttConfig, VoiceAgentConfig,
 };
 use node_webrtc_rust_speech::stt_hold::ReplayConfig;
 use node_webrtc_rust_speech::VendorRegistry;
+
+use crate::vad_gate::runner_vad_config;
 
 /// Directory name of the Whisper tiny language-ID model.
 pub const WHISPER_TINY_DIR: &str = "sherpa-onnx-whisper-tiny";
@@ -39,34 +41,6 @@ pub fn whisper_tiny_model_dir() -> Option<PathBuf> {
     candidates.into_iter().find(|dir| {
         dir.join("tiny-encoder.int8.onnx").is_file() || dir.join("tiny-encoder.onnx").is_file()
     })
-}
-
-/// The VAD block of the runner's session config on staging (`voice agent config resolved`).
-/// The STT gate of the per-vendor live measurements ([`crate::vad_gate::gate_vad_config`]) uses
-/// exactly this, so the audio a vendor test pushes is the audio the runner pushes.
-pub fn runner_vad_config() -> VadConfig {
-    VadConfig {
-        enabled: true,
-        provider: "energy".into(),
-        gate_stt: true,
-        gate_stt_open_on_pending: true,
-        threshold: 0.05,
-        min_speech_duration_ms: 200,
-        min_silence_duration_ms: 1100,
-        speech_pad_ms: 500,
-        stt_gate_hold_ms: 400,
-        stt_listen_timeout_ms: 4000,
-        utterance_finalize_timeout_ms: 1500,
-        barge_in: BargeInConfig {
-            enabled: true,
-            use_vad: true,
-            require_stt_partial: true,
-            min_stt_partial_tokens: 2,
-            flush_tts: true,
-            agent_playback_guard_ms: 0,
-        },
-        ..VadConfig::default()
-    }
 }
 
 /// The runner's config for `stt` (`model`, `language`, key and the rest of the vendor block are the

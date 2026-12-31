@@ -48,7 +48,7 @@ Use `--test-threads=1`: vendors cap concurrent requests and the tests print timi
 CI: `.github/workflows/vendor-live-<id>.yml`. `tests/workflow_lockstep_test.rs` fails the PR when a
 `crates/vendor-*/tests/live_test.rs` has no such workflow, or the workflow lacks the fork-skip
 `if`, `_LIVE_REQUIRED: '1'`, `--test-threads=1` or the path filter.
-A pull request that adds or changes one vendor runs only that vendor's live job, because each workflow's `pull_request` paths are its own crate, its own workflow file, and this crate's `src/**` and `Cargo.toml`. Changing the shared harness (`src/` or `Cargo.toml`) runs every vendor's live job; this README and the lockstep test do not. `pull_request_paths_are_scoped_to_the_vendor` enforces it.
+A pull request that adds or changes one vendor runs only that vendor's live job, because each workflow's `pull_request` paths are its own crate, its own workflow file, this crate's `Cargo.toml` and `src/lib.rs`, and the helper files its live tests reach (plus `fixtures/**` when the reached code includes a fixture). `workflow_lockstep_test.rs` computes that list from the sources: the test targets of the workflow's own `cargo test` commands, `node_webrtc_rust_vendor_live_support::<module>` in them, then `crate::<module>` between the helper files, ignoring comments and `#[cfg(test)]` modules. A workflow that lists too few or too many files fails with its name and the file, and the old `src/**` wildcard fails too. Changing one helper module (say `runner_config.rs`) starts only the workflows that reach it; docs and the lockstep test start none. When you add a `use` of another module, or a test target to a workflow, update that workflow's `paths`; the failure message says which files to add or drop. `pull_request_paths_are_scoped_to_the_vendor` and `every_live_test_has_a_complete_workflow` enforce it.
 
 The Google, Azure and AWS workflows are additionally gated by the repository variables `GOOGLE_LIVE_ENABLED`, `AZURE_LIVE_ENABLED` and `AWS_LIVE_ENABLED` (skipped until set); no other vendor workflow may carry such a gate.
 
@@ -80,7 +80,7 @@ session (AssemblyAI, Azure, Groq, Google REST, OpenAI `whisper-1`).
 the lazy dog." (3.36 s), rendered by local Sherpa `vits-piper-en_US-amy-low`.
 `stt_fixture_stereo_48k()` returns it as 1 s of silence, the phrase upsampled to 48 kHz stereo,
 and 3 s of silence (`STT_CLIP_TAIL_MS`: the gate ends the segment 1100 ms after the speech and holds 400 ms more, so at least 1 s is not streamed).
-The gate (`vad_gate::gate_vad_config`) is the runner's VAD config from `runner_config::runner_vad_config` (threshold 0.05, minimum silence 1100 ms, hold 400 ms, pad 500 ms); a unit test pins the two together.
+The gate (`vad_gate::gate_vad_config`) is the runner's VAD config from `vad_gate::runner_vad_config` (threshold 0.05, minimum silence 1100 ms, hold 400 ms, pad 500 ms); a unit test pins the two together.
 
 Regenerate on purpose (Piper noise changes the bytes on every render):
 

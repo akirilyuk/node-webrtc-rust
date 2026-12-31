@@ -16,16 +16,21 @@ name: Vendor live — Meta Muse speech-to-speech
 # A missing key fails the job (first step, and S2S_META_LIVE_REQUIRED=1 makes the tests panic
 # instead of skipping), so a skipped live test can never show green.
 
-# Pull request triggers: this vendor's crate and this workflow. Shared harness code
-# (crates/vendor-live-support/src, its Cargo.toml) triggers every vendor; docs and the lockstep
-# test do not.
+# Pull request triggers: this vendor's crate, this workflow, and the harness files its live
+# tests reach (crates/vendor-live-support: lib.rs, Cargo.toml, and the modules and fixtures
+# the test targets of this workflow use). A change to another harness module does not start
+# this job. docs and the lockstep test do not either. The lockstep test computes the list from
+# the sources and fails when it differs.
 on:
   pull_request:
     paths:
       - 'crates/vendor-s2s-meta/**'
       - 'crates/speech/src/s2s.rs'
       - 'crates/speech/src/realtime_agent.rs'
-      - 'crates/vendor-live-support/src/**'
+      - 'crates/vendor-live-support/src/lib.rs'
+      - 'crates/vendor-live-support/src/env.rs'
+      - 'crates/vendor-live-support/src/vad_gate.rs'
+      - 'crates/vendor-live-support/fixtures/**'
       - 'crates/vendor-live-support/Cargo.toml'
       - '.github/workflows/vendor-live-s2s-meta.yml'
   workflow_dispatch:

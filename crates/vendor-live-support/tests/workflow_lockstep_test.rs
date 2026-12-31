@@ -136,13 +136,22 @@ fn first_segments(text: &str, prefix: &str) -> BTreeSet<String> {
             continue;
         }
         if let Some(group) = tail.strip_prefix('{') {
-            let end = group.find('}').unwrap_or(group.len());
-            for item in group[..end].split(',') {
-                let name = ident(item);
-                if !name.is_empty() {
-                    out.insert(name);
+            let mut depth = 0usize;
+            let mut item_start = true;
+            for (i, c) in group.char_indices() {
+                if depth == 0 && item_start && !c.is_whitespace() {
+                    out.insert(ident(&group[i..]));
+                    item_start = false;
+                }
+                match c {
+                    '{' => depth += 1,
+                    '}' if depth == 0 => break,
+                    '}' => depth -= 1,
+                    ',' if depth == 0 => item_start = true,
+                    _ => {}
                 }
             }
+            out.remove("");
         } else {
             let name = ident(tail);
             if !name.is_empty() {
@@ -202,6 +211,31 @@ fn workflow_test_files(workflow_name: &str, workflow: &str) -> Vec<String> {
     files
 }
 
+/// Panics on an import form that `first_segments` cannot follow, so the check never guesses.
+fn assert_readable(what: &str, code: &str, prefix: &str) {
+    let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    for form in [
+        format!("{prefix} as "),
+        format!("{prefix}::*"),
+        format!("{prefix}::{{*"),
+        format!("{prefix}::{{self"),
+        format!("{prefix}::{{ self"),
+        "super::".to_string(),
+    ] {
+        assert!(
+            !(flat.contains(&form) && (prefix == "crate" || form != "super::")),
+            "{what}: the lockstep test cannot follow `{form}`; name the helper module in the path"
+        );
+    }
+    assert!(
+        !code.lines().any(|l| {
+            let l = l.trim().trim_start_matches("pub ");
+            l.starts_with("mod ") && l.ends_with(';')
+        }),
+        "{what}: the lockstep test does not follow `mod <file>;`"
+    );
+}
+
 /// The helper files that `test_sources` reach, as repo-relative path filters. `module_source`
 /// returns the source of `src/<module>.rs`; `lib_source` is `src/lib.rs`.
 fn support_closure(
@@ -213,7 +247,9 @@ fn support_closure(
     let mut reached: BTreeSet<String> = BTreeSet::new();
     let mut uses_lib_item = false;
     for source in test_sources {
-        for name in first_segments(&code_only(source), SUPPORT_CRATE) {
+        let code = code_only(source);
+        assert_readable("live test", &code, SUPPORT_CRATE);
+        for name in first_segments(&code, SUPPORT_CRATE) {
             if modules.contains(&name) {
                 reached.insert(name);
             } else {
@@ -226,21 +262,31 @@ fn support_closure(
         format!("{SUPPORT}/src/lib.rs"),
         format!("{SUPPORT}/Cargo.toml"),
     ]);
-    if uses_lib_item {
-        // A root item of lib.rs was used: what the non-test code of lib.rs touches counts too.
-        for module in modules {
-            if lib.contains(&format!("{module}::")) {
-                reached.insert(module.clone());
+    let mut pending: Vec<String> = reached.iter().cloned().collect();
+    let mut lib_done = false;
+    loop {
+        if uses_lib_item && !lib_done {
+            // A root item of lib.rs was used: what the non-test code of lib.rs touches counts too.
+            lib_done = true;
+            for module in modules {
+                if lib.contains(&format!("{module}::")) && reached.insert(module.clone()) {
+                    pending.push(module.clone());
+                }
+            }
+            if lib.contains("include_bytes!(\"../fixtures/") {
+                paths.insert(FIXTURES_GLOB.to_string());
             }
         }
-        if lib.contains("include_bytes!(\"../fixtures/") {
+        let Some(module) = pending.pop() else { break };
+        let code = code_only(&module_source(&module));
+        assert_readable(&format!("{SUPPORT}/src/{module}.rs"), &code, "crate");
+        if code.contains("include_bytes!(\"../fixtures/") {
             paths.insert(FIXTURES_GLOB.to_string());
         }
-    }
-    let mut pending: Vec<String> = reached.iter().cloned().collect();
-    while let Some(module) = pending.pop() {
-        for next in first_segments(&code_only(&module_source(&module)), "crate") {
-            if modules.contains(&next) && reached.insert(next.clone()) {
+        for next in first_segments(&code, "crate") {
+            if !modules.contains(&next) {
+                uses_lib_item = true;
+            } else if reached.insert(next.clone()) {
                 pending.push(next);
             }
         }
@@ -279,6 +325,16 @@ fn check_support_paths(listed: &[String], expected: &BTreeSet<String>) -> Vec<St
         if !listed.contains(path) {
             problems.push(format!(
                 "pull_request `paths` is missing `{path}` (a test of this workflow reaches it)"
+            ));
+        }
+    }
+    for path in listed {
+        let covers_support = path
+            .strip_suffix("**")
+            .is_some_and(|dir| SUPPORT.starts_with(dir));
+        if path.starts_with('!') || covers_support {
+            problems.push(format!(
+                "pull_request `paths` has `{path}`; list the helper files the tests reach"
             ));
         }
     }
@@ -352,7 +408,7 @@ fn check_live_workflow(
     let listed: Vec<String> = paths
         .lines()
         .filter_map(|l| l.trim().strip_prefix("- "))
-        .map(|p| p.trim_matches('\'').to_string())
+        .map(|p| p.trim_matches(['\'', '"']).to_string())
         .collect();
     problems.extend(check_support_paths(&listed, support));
     for path in &listed {
@@ -475,7 +531,7 @@ fn pull_request_paths_are_scoped_to_the_vendor() {
         let listed: Vec<String> = pull_request_section(&workflow)
             .lines()
             .filter_map(|l| l.trim().strip_prefix("- "))
-            .map(|p| p.trim_matches('\'').to_string())
+            .map(|p| p.trim_matches(['\'', '"']).to_string())
             .collect();
         for wanted in [
             format!("crates/vendor-{id}/**"),
@@ -1132,7 +1188,7 @@ fn gemini_paths(workflow: &str) -> Vec<String> {
     pull_request_section(workflow)
         .lines()
         .filter_map(|l| l.trim().strip_prefix("- "))
-        .map(|p| p.trim_matches('\'').to_string())
+        .map(|p| p.trim_matches(['\'', '"']).to_string())
         .collect()
 }
 
@@ -1223,4 +1279,63 @@ fn the_old_src_wildcard_is_rejected_with_the_files_to_list_instead() {
             .any(|p| p.contains("missing `crates/vendor-live-support/src/lib.rs`")),
         "{problems:?}"
     );
+}
+
+#[test]
+fn segments_after_a_nested_import_group_are_read() {
+    let names = first_segments("use crate::{\n    a::{x, y},\n    b::z,\n};\n", "crate");
+    assert_eq!(names, BTreeSet::from(["a".to_string(), "b".to_string()]));
+}
+
+#[test]
+fn a_lib_item_used_by_a_helper_file_brings_the_fixture_and_the_modules_of_lib() {
+    let all = modules(&["a", "c"]);
+    let lib = "const F: &[u8] = include_bytes!(\"../fixtures/x.pcm\");\n\
+               pub fn fixture() { c::leaf(); }\n";
+    let test = "use node_webrtc_rust_vendor_live_support::a::run;\n";
+    let got = support_closure(&[test.to_string()], lib, &all, &|module| {
+        if module == "a" {
+            "use crate::fixture;\n".to_string()
+        } else {
+            String::new()
+        }
+    });
+    assert!(got.contains(FIXTURES_GLOB), "{got:?}");
+    assert!(
+        got.contains("crates/vendor-live-support/src/c.rs"),
+        "{got:?}"
+    );
+}
+
+#[test]
+fn import_forms_the_check_cannot_follow_stop_it() {
+    for (code, prefix) in [
+        (
+            "use node_webrtc_rust_vendor_live_support as support;",
+            SUPPORT_CRATE,
+        ),
+        (
+            "use node_webrtc_rust_vendor_live_support::*;",
+            SUPPORT_CRATE,
+        ),
+        ("mod common;", SUPPORT_CRATE),
+        ("use super::stt::measure_stt;", "crate"),
+    ] {
+        let result = std::panic::catch_unwind(|| assert_readable("x", code, prefix));
+        assert!(result.is_err(), "accepted `{code}`");
+    }
+}
+
+#[test]
+fn a_quoted_negated_or_broader_glob_over_the_helper_crate_is_rejected() {
+    for extra in [
+        "\"crates/vendor-live-support/src/**\"",
+        "'!crates/vendor-live-support/src/env.rs'",
+        "'crates/**'",
+    ] {
+        let cargo = "      - 'crates/vendor-live-support/Cargo.toml'\n";
+        let bad = good_workflow("x").replace(cargo, &format!("{cargo}      - {extra}\n"));
+        let problems = check_live_workflow("x", &bad, false, &x_support());
+        assert_eq!(problems.len(), 1, "{extra}: {problems:?}");
+    }
 }

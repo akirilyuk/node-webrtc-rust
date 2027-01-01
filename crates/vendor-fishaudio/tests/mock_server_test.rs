@@ -1200,3 +1200,84 @@ async fn fish_chunked_synthesis_has_no_discontinuity_at_chunk_boundaries() {
         "samples were repeated instead of interpolated"
     );
 }
+
+// -- voice choice: every request carries a reference_id ----------------------------------------
+
+/// What a request without a project voice must carry: `FISH_VOICE_ID` when the shell sets it,
+/// otherwise the catalog default. The tests never write the variable (parallel tests share it).
+fn expected_default_reference_id() -> String {
+    std::env::var("FISH_VOICE_ID")
+        .ok()
+        .filter(|voice| !voice.is_empty())
+        .unwrap_or_else(|| "933563129e564b19a115bedd57b7406a".to_string())
+}
+
+/// Runs one HTTP synthesis and returns the `reference_id` of the request body the mock saw.
+async fn http_reference_id(voice: Option<&str>) -> serde_json::Value {
+    let (captured_tx, captured_rx) = oneshot::channel();
+    let http: HttpHandler = Box::new(move |mut req| {
+        Box::pin(async move {
+            let _ = captured_tx.send(req.body.clone());
+            write_chunked_head(&mut req.stream).await;
+            write_chunk(&mut req.stream, &pcm(960, 1)).await;
+            write_chunked_end(&mut req.stream).await;
+        })
+    });
+    let mock = Mock::start(None, Some(http)).await;
+    let tts = provider(&mock.endpoint(), voice);
+    within(tts.synthesize("Hello.")).await.expect("http synth");
+    let body = within(captured_rx).await.unwrap();
+    let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(mock.http_hits(), 1);
+    request["reference_id"].clone()
+}
+
+/// Runs one WebSocket-only synthesis and returns the `reference_id` of the start event.
+async fn ws_reference_id(voice: Option<&str>) -> serde_json::Value {
+    let (captured_tx, captured_rx) = oneshot::channel();
+    let ws: WsHandler = Box::new(move |mut conn| {
+        Box::pin(async move {
+            let frames = read_client_events(&mut conn.ws).await;
+            let _ = captured_tx.send(frames);
+            send_audio(&mut conn.ws, &pcm(960, 1)).await;
+            send_finish(&mut conn.ws, "stop").await;
+        })
+    });
+    let mock = Mock::start(Some(ws), None).await;
+    let tts = provider_with(&mock.endpoint(), voice, Some(SpeechTransport::Websocket));
+    within(tts.synthesize("Hello."))
+        .await
+        .expect("websocket synth");
+    let frames = within(captured_rx).await.unwrap();
+    assert_eq!(frames[0]["event"], "start");
+    assert_eq!(mock.http_hits(), 0);
+    frames[0]["request"]["reference_id"].clone()
+}
+
+#[tokio::test]
+async fn http_without_a_voice_sends_the_default_reference_id() {
+    for voice in [None, Some(""), Some("default")] {
+        assert_eq!(
+            http_reference_id(voice).await,
+            expected_default_reference_id(),
+            "voice {voice:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ws_without_a_voice_sends_the_default_reference_id() {
+    for voice in [None, Some(""), Some("default")] {
+        assert_eq!(
+            ws_reference_id(voice).await,
+            expected_default_reference_id(),
+            "voice {voice:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_set_voice_is_sent_unchanged_over_http_and_ws() {
+    assert_eq!(http_reference_id(Some("my-voice-42")).await, "my-voice-42");
+    assert_eq!(ws_reference_id(Some("my-voice-42")).await, "my-voice-42");
+}

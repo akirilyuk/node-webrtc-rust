@@ -17,12 +17,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use node_webrtc_rust_speech::config::{SttConfig, SttVendor};
+use node_webrtc_rust_speech::config::{SttConfig, SttVendor, TtsConfig, TtsVendor};
 use node_webrtc_rust_speech::pipeline::{
-    SttOutput, SttProvider, SttTranscript, TtsAudioChunk, TtsProgressiveSink,
+    SttOutput, SttProvider, SttTranscript, TtsAudioChunk, TtsProgressiveSink, VendorFactory,
 };
 use node_webrtc_rust_vendor_fishaudio::__test::Client;
-use node_webrtc_rust_vendor_fishaudio::FishAudioStt;
+use node_webrtc_rust_vendor_fishaudio::{FishAudioFactory, FishAudioStt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -152,20 +152,33 @@ async fn s3_pro_live_ws_streams() {
     assert_streams("ws", "s3-pro").await;
 }
 
-/// Decides whether Fish accepts a request without `reference_id` (plan §9 Q3).
+/// A request through the provider with no voice set. The provider adds the catalog default
+/// (or `FISH_VOICE_ID`) as `reference_id`, so this is what a project without a voice gets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drama3_live_without_voice() {
     let Some(key) = live_key() else { return };
-    let client = client(key);
-    match client.synthesize_ws(TEXT, None, MODEL, None).await {
-        Ok(pcm) => {
-            let ms = duration_ms(pcm.len());
+    let config = TtsConfig {
+        provider: TtsVendor::Fishaudio,
+        model: Some(MODEL.to_string()),
+        model_path: None,
+        voice: None,
+        api_key: Some(key),
+        endpoint: None,
+        sentence_case: Default::default(),
+        transport: None,
+    };
+    let tts = FishAudioFactory
+        .create_tts(&config)
+        .unwrap_or_else(|err| panic!("create_tts: {err}"));
+    match tts.synthesize(TEXT).await {
+        Ok(chunks) => {
+            let ms: u64 = chunks.iter().map(|chunk| chunk.duration_ms as u64).sum();
             println!("fishaudio_no_voice status=ok duration_ms={ms}");
             assert!(ms > 1000, "no-voice audio too short: {ms} ms");
         }
         Err(err) => {
             println!("fishaudio_no_voice status=error message={err}");
-            panic!("synthesis without reference_id failed: {err}");
+            panic!("synthesis without a voice failed: {err}");
         }
     }
 }

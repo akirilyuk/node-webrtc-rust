@@ -71,7 +71,7 @@ Optional overrides:
 
 - `ELEVENLABS_VOICE_ID` — ElevenLabs voice id (default: Rachel)
 - `CARTESIA_VOICE_ID` — Cartesia voice id
-- `FISH_VOICE_ID` — Fish Audio voice id (optional; Fish default voice when unset)
+- `FISH_VOICE_ID` — Fish Audio voice id (optional; overrides the default voice "Sarah", which is used when unset)
 - `MISTRAL_VOICE_ID` — Mistral voice id (optional; `voice_478` when unset)
 - `GRADIUM_VOICE_ID` — Gradium voice id (required for `start:live:gradium`; Gradium documents no default voice)
 - `VOICE_VENDOR=openai` — alternative to passing vendor as CLI arg

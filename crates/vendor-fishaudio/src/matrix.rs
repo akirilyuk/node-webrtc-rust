@@ -70,6 +70,13 @@ pub fn default_model_id() -> &'static str {
 /// Alias for callers that expect a `DEFAULT_MODEL_ID` name.
 pub static DEFAULT_MODEL_ID: LazyLock<&'static str> = LazyLock::new(default_model_id);
 
+/// Catalog default voice ("Sarah", a public voice from the Fish Voice Library). Without a
+/// `reference_id` Fish can speak in a different voice on every request, so every request
+/// carries one.
+pub static DEFAULT_TTS_VOICE: LazyLock<&'static str> = LazyLock::new(|| {
+    voice_catalog::default_tts_voice("fishaudio").expect("fishaudio default TTS voice in catalog")
+});
+
 pub static DOCUMENTED_MODELS: LazyLock<&'static [&'static str]> =
     LazyLock::new(|| voice_catalog::tts_models("fishaudio").expect("fishaudio in voice catalog"));
 
@@ -137,6 +144,11 @@ mod tests {
     fn default_model_is_drama_3() {
         assert_eq!(*DEFAULT_MODEL_ID, "drama-3");
         assert!(DOCUMENTED_MODELS.contains(&*DEFAULT_MODEL_ID));
+    }
+
+    #[test]
+    fn default_voice_is_the_catalog_voice() {
+        assert_eq!(*DEFAULT_TTS_VOICE, "933563129e564b19a115bedd57b7406a");
     }
 
     #[test]

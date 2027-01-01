@@ -565,6 +565,16 @@ mod tests {
     }
 
     #[test]
+    fn fishaudio_default_voice_is_sarah_and_voices_stay_open() {
+        assert_eq!(
+            default_tts_voice("fishaudio"),
+            Some("933563129e564b19a115bedd57b7406a")
+        );
+        assert_eq!(tts_voice_ids("fishaudio"), Some("open"));
+        assert!(tts_preset_voices("fishaudio").is_empty());
+    }
+
+    #[test]
     fn mistral_catalog_entry() {
         assert_eq!(default_tts_model("mistral"), Some("voxtral-mini-tts-3-0"));
         assert_eq!(default_tts_voice("mistral"), Some("voice_478"));

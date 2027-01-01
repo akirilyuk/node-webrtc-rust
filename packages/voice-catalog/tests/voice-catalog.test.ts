@@ -301,6 +301,9 @@ describe('crate-aligned allowlist snapshots', () => {
 
   test('fishaudio models', () => {
     expect(getVendor('fishaudio')?.defaultTtsModel).toBe('drama-3')
+    expect(getVendor('fishaudio')?.defaultTtsVoice).toBe('933563129e564b19a115bedd57b7406a')
+    expect(getVendor('fishaudio')?.ttsVoiceIds).toBe('open')
+    expect(getVendor('fishaudio')?.ttsPresetVoices).toBeUndefined()
     expect(ttsModelAllowlist('fishaudio')).toEqual([
       'drama-3',
       's2.1-pro',

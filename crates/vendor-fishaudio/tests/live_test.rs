@@ -3,7 +3,8 @@
 //! Needs `FISH_API_KEY` (CI maps the repo secret `FISH_AUDIO_API` to it). Without a key the
 //! tests print a note and return, unless `FISH_LIVE_REQUIRED=1`, which turns a missing key
 //! into a panic so CI can never go green on a skipped run. The key is never printed.
-//! Optional `FISH_VOICE_ID` picks a `reference_id` for the synthesis tests.
+//! Optional `FISH_VOICE_ID` picks the `reference_id` for the synthesis tests; unset uses the
+//! catalog default voice.
 //!
 //! The STT test synthesizes a known phrase with Drama 3, gates it with the voice agent's
 //! default VAD so only speech is streamed to Fish (STT is billed for the audio streamed), and
@@ -17,12 +18,12 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use node_webrtc_rust_speech::config::{SttConfig, SttVendor};
+use node_webrtc_rust_speech::config::{SttConfig, SttVendor, TtsConfig, TtsVendor};
 use node_webrtc_rust_speech::pipeline::{
-    SttOutput, SttProvider, SttTranscript, TtsAudioChunk, TtsProgressiveSink,
+    SttOutput, SttProvider, SttTranscript, TtsAudioChunk, TtsProgressiveSink, VendorFactory,
 };
 use node_webrtc_rust_vendor_fishaudio::__test::Client;
-use node_webrtc_rust_vendor_fishaudio::FishAudioStt;
+use node_webrtc_rust_vendor_fishaudio::{FishAudioFactory, FishAudioStt, DEFAULT_TTS_VOICE};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -43,10 +44,12 @@ fn live_key() -> Option<String> {
     live_env("fish", &["FISH_API_KEY"]).map(|mut env| env.remove("FISH_API_KEY").expect("key"))
 }
 
-fn env_voice() -> Option<String> {
+/// `FISH_VOICE_ID` when set, else the catalog default, as the provider does.
+fn live_voice() -> String {
     std::env::var("FISH_VOICE_ID")
         .ok()
         .filter(|voice| !voice.is_empty())
+        .unwrap_or_else(|| (*DEFAULT_TTS_VOICE).to_string())
 }
 
 fn client(key: String) -> Client {
@@ -87,17 +90,17 @@ fn sink() -> (TtsProgressiveSink, JoinHandle<SinkStats>) {
 async fn assert_streams(transport: &str, model: &str) {
     let Some(key) = live_key() else { return };
     let client = client(key);
-    let voice = env_voice();
+    let voice = live_voice();
     let (sink, task) = sink();
 
     let started = Instant::now();
     let result = if transport == "ws" {
         client
-            .synthesize_ws(TEXT, voice.as_deref(), model, Some(&sink))
+            .synthesize_ws(TEXT, Some(voice.as_str()), model, Some(&sink))
             .await
     } else {
         client
-            .synthesize_http(TEXT, voice.as_deref(), model, Some(&sink))
+            .synthesize_http(TEXT, Some(voice.as_str()), model, Some(&sink))
             .await
     };
     let returned_at = Instant::now();
@@ -152,20 +155,33 @@ async fn s3_pro_live_ws_streams() {
     assert_streams("ws", "s3-pro").await;
 }
 
-/// Decides whether Fish accepts a request without `reference_id` (plan §9 Q3).
+/// A request through the provider with no voice set. The provider adds the catalog default
+/// (or `FISH_VOICE_ID`) as `reference_id`, so this is what a project without a voice gets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn drama3_live_without_voice() {
     let Some(key) = live_key() else { return };
-    let client = client(key);
-    match client.synthesize_ws(TEXT, None, MODEL, None).await {
-        Ok(pcm) => {
-            let ms = duration_ms(pcm.len());
+    let config = TtsConfig {
+        provider: TtsVendor::Fishaudio,
+        model: Some(MODEL.to_string()),
+        model_path: None,
+        voice: None,
+        api_key: Some(key),
+        endpoint: None,
+        sentence_case: Default::default(),
+        transport: None,
+    };
+    let tts = FishAudioFactory
+        .create_tts(&config)
+        .unwrap_or_else(|err| panic!("create_tts: {err}"));
+    match tts.synthesize(TEXT).await {
+        Ok(chunks) => {
+            let ms: u64 = chunks.iter().map(|chunk| chunk.duration_ms as u64).sum();
             println!("fishaudio_no_voice status=ok duration_ms={ms}");
             assert!(ms > 1000, "no-voice audio too short: {ms} ms");
         }
         Err(err) => {
             println!("fishaudio_no_voice status=error message={err}");
-            panic!("synthesis without reference_id failed: {err}");
+            panic!("synthesis without a voice failed: {err}");
         }
     }
 }
@@ -179,9 +195,9 @@ async fn transcribe_2_pro_live_vad_gated_roundtrip() {
 
     // 48 kHz stereo s16le of the phrase, 1 s of silence before and 2 s after. The tail is longer
     // than the VAD's default 1300 ms hangover, otherwise the speech segment never ends.
-    let voice = env_voice();
+    let voice = live_voice();
     let speech = client(key.clone())
-        .synthesize_ws(STT_PHRASE, voice.as_deref(), MODEL, None)
+        .synthesize_ws(STT_PHRASE, Some(voice.as_str()), MODEL, None)
         .await
         .unwrap_or_else(|err| panic!("drama 3 synthesis failed: {err}"));
     let stereo = [

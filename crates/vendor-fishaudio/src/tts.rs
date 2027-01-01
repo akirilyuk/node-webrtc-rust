@@ -5,7 +5,9 @@ use node_webrtc_rust_speech::pcm::{duration_ms_from_mono_s16le, WEBRTC_PCM_SAMPL
 use node_webrtc_rust_speech::pipeline::{TtsAudioChunk, TtsProgressiveSink, TtsProvider};
 
 use crate::client::{FishAudioClient, StreamOutcome};
-use crate::matrix::{resolve_tts_transport, validate_model_id, DEFAULT_MODEL_ID};
+use crate::matrix::{
+    resolve_tts_transport, validate_model_id, DEFAULT_MODEL_ID, DEFAULT_TTS_VOICE,
+};
 
 pub struct FishAudioTts {
     client: FishAudioClient,
@@ -39,7 +41,7 @@ impl FishAudioTts {
         })
     }
 
-    fn reference_id(&self) -> Option<String> {
+    fn reference_id(&self) -> String {
         resolve_reference_id(
             self.voice.as_deref(),
             std::env::var("FISH_VOICE_ID").ok().as_deref(),
@@ -47,14 +49,15 @@ impl FishAudioTts {
     }
 }
 
-/// `None`, `""` and `"default"` mean "no explicit voice": use `FISH_VOICE_ID` when set,
-/// otherwise omit `reference_id` so Fish picks the model's default voice.
-fn resolve_reference_id(voice: Option<&str>, env_voice: Option<&str>) -> Option<String> {
+/// Order: the project voice, then `FISH_VOICE_ID`, then the catalog default voice. `None`,
+/// `""` and `"default"` mean "no explicit voice". Never empty: Fish speaks in a different voice
+/// per request when `reference_id` is missing, so every request carries one.
+fn resolve_reference_id(voice: Option<&str>, env_voice: Option<&str>) -> String {
     match voice {
-        Some(voice) if !voice.is_empty() && voice != "default" => Some(voice.to_string()),
+        Some(voice) if !voice.is_empty() && voice != "default" => voice.to_string(),
         _ => env_voice
             .filter(|voice| !voice.is_empty())
-            .map(str::to_string),
+            .map_or_else(|| (*DEFAULT_TTS_VOICE).to_string(), str::to_string),
     }
 }
 
@@ -110,7 +113,7 @@ impl TtsProvider for FishAudioTts {
         sink: Option<TtsProgressiveSink>,
     ) -> SpeechResult<Vec<TtsAudioChunk>> {
         let reference_id = self.reference_id();
-        let reference_id = reference_id.as_deref();
+        let reference_id = Some(reference_id.as_str());
 
         if self.transport == SpeechTransport::Websocket {
             // Explicit `websocket`: the socket only. No fallback to HTTP, so a failure is the
@@ -171,21 +174,16 @@ mod tests {
 
     #[test]
     fn explicit_voice_wins_over_env() {
-        assert_eq!(
-            resolve_reference_id(Some("v1"), Some("env")).as_deref(),
-            Some("v1")
-        );
+        assert_eq!(resolve_reference_id(Some("v1"), Some("env")), "v1");
+        assert_eq!(resolve_reference_id(Some("v1"), None), "v1");
     }
 
     #[test]
-    fn unset_empty_and_default_use_env_then_omit() {
+    fn unset_empty_and_default_use_env_then_catalog_default() {
         for voice in [None, Some(""), Some("default")] {
-            assert_eq!(
-                resolve_reference_id(voice, Some("env")).as_deref(),
-                Some("env")
-            );
-            assert_eq!(resolve_reference_id(voice, Some("")), None);
-            assert_eq!(resolve_reference_id(voice, None), None);
+            assert_eq!(resolve_reference_id(voice, Some("env")), "env");
+            assert_eq!(resolve_reference_id(voice, Some("")), *DEFAULT_TTS_VOICE);
+            assert_eq!(resolve_reference_id(voice, None), *DEFAULT_TTS_VOICE);
         }
     }
 }

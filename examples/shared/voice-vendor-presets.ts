@@ -219,7 +219,7 @@ export const LIVE_VENDOR_PRESETS: Record<LiveVendorId, LiveVendorPreset> = {
     ),
     ttsPhrase: 'Fish Audio Drama three live synthesis check.',
     notes:
-      'FISH_VOICE_ID optional (Fish default voice when unset). STT uses OpenAI for the demo pairing.',
+      'FISH_VOICE_ID optional (overrides the default voice "Sarah", used when unset). STT uses OpenAI for the demo pairing.',
   },
   'fishaudio-stt': {
     id: 'fishaudio-stt',

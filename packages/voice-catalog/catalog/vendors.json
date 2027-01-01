@@ -395,6 +395,7 @@
       "tts": true,
       "defaultSttModel": "transcribe-2-pro",
       "defaultTtsModel": "drama-3",
+      "defaultTtsVoice": "933563129e564b19a115bedd57b7406a",
       "sttModels": ["transcribe-2-pro"],
       "ttsModels": ["drama-3", "s2.1-pro", "s2.1-pro-free", "s2-pro", "s3-pro"],
       "ttsVoices": [],

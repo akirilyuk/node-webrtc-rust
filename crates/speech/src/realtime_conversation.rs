@@ -20,7 +20,8 @@
 //! - A tool call and the end of the session also make the user turn final. A tool call splits the
 //!   turn at `E` of the open agent turn as above: what was said before `E` is one final and what
 //!   follows is another. The agent holds a tool call for a moment when the user's last words may
-//!   still arrive (`TOOL_CALL_SETTLE_MS` in `realtime_agent`).
+//!   still arrive (`TOOL_CALL_SETTLE_MS` in `realtime_agent`). During a hold `E` is the one at the
+//!   arrival of the call, whatever the agent says meanwhile and whichever event closes the turn.
 //! - An agent turn is final where its item closes.
 //! - Text that belongs to a turn that is already final (a user fragment before `E`, an agent
 //!   fragment before the user speech that followed it) is appended to that item. `E` grows from
@@ -224,6 +225,9 @@ pub struct ConversationLog {
     truncated: bool,
     truncation_reported: bool,
     derive_finals: bool,
+    /// While the agent holds a tool call: `E` at the arrival of that call (see
+    /// [`Self::set_held_call_end`]).
+    held_call_end: Option<Option<u64>>,
     /// Items whose derived final was handed out.
     finals_sent: HashSet<String>,
 }
@@ -237,6 +241,7 @@ impl ConversationLog {
             truncated: false,
             truncation_reported: false,
             derive_finals: false,
+            held_call_end: None,
             finals_sent: HashSet::new(),
         }
     }
@@ -418,11 +423,25 @@ impl ConversationLog {
         self.items[i].fragments.last().map(|f| f.at)
     }
 
+    /// `E` of the open agent turn.
+    pub fn open_agent_text_end(&self) -> Option<u64> {
+        self.open_agent().and_then(|a| self.items[a].last_end_ms)
+    }
+
+    /// Set while a tool call is held, to [`Self::open_agent_text_end`] at its arrival: the user turn
+    /// closes against that `E`. With a later one, a word that overlaps what the agent said during
+    /// the hold would be appended to the closed turn and get no final.
+    pub fn set_held_call_end(&mut self, end: Option<Option<u64>>) {
+        self.held_call_end = end;
+    }
+
     /// Derived finals: a tool call makes the user turn that caused it final. When the agent's text
     /// ended in the middle of the fragments (a question that came after the agent's answer), the
     /// part before that end is one final and the rest another.
     pub fn user_turn_done(&mut self) -> Vec<ConversationItem> {
-        let end = self.open_agent().and_then(|a| self.items[a].last_end_ms);
+        let end = self
+            .held_call_end
+            .unwrap_or_else(|| self.open_agent_text_end());
         let (first, next) = self.close_user(end);
         let mut done: Vec<_> = first.into_iter().collect();
         for f in next {
@@ -440,7 +459,8 @@ impl ConversationLog {
 
     /// Finishes agent item `i`. With derived finals the user turn it answered comes first.
     fn finish_agent(&mut self, i: usize, interrupted: bool, now: u64) -> Vec<ConversationItem> {
-        let (user, next) = self.close_user(self.items[i].last_end_ms);
+        let end = self.held_call_end.unwrap_or(self.items[i].last_end_ms);
+        let (user, next) = self.close_user(end);
         let mut done: Vec<_> = user.into_iter().collect();
         done.push(self.close_agent(i, interrupted, now));
         for f in next {

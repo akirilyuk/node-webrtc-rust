@@ -202,6 +202,9 @@ struct HeldTool {
     call: ToolCallRequest,
     /// Arrival, ms since the agent started.
     arrived_ms: u64,
+    /// `E` of the open agent turn at the arrival: the user turn closes as if the call had not
+    /// been held.
+    agent_end_ms: Option<u64>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -429,11 +432,22 @@ impl Inner {
                 return;
             }
             if !held.is_empty() || self.settle_left_ms(arrived_ms).is_some() {
-                held.push_back(HeldTool { call, arrived_ms });
+                let agent_end_ms = lk(&self.log).open_agent_text_end();
+                held.push_back(HeldTool {
+                    call,
+                    arrived_ms,
+                    agent_end_ms,
+                });
+                self.pin_agent_end(&held);
                 return;
             }
         }
         self.emit_tool_call(call);
+    }
+
+    /// Tells the log which `E` counts while calls are held: that of the first one.
+    fn pin_agent_end(&self, held: &VecDeque<HeldTool>) {
+        lk(&self.log).set_held_call_end(held.front().map(|h| h.agent_end_ms));
     }
 
     /// How long a call that arrived at `arrived_ms` still has to wait; `None` when it is due.
@@ -458,6 +472,8 @@ impl Inner {
                 held.pop_front()?.call
             };
             self.emit_tool_call(call);
+            // Only now: the user turn closed against the `E` of this call.
+            self.pin_agent_end(&lk(&self.held_tools));
         }
     }
 
@@ -516,7 +532,8 @@ impl Inner {
 
     fn on_tool_cancelled(&self, mut call_ids: Vec<String>) {
         let mut host_saw_none = false;
-        lk(&self.held_tools).retain(|h| {
+        let mut held = lk(&self.held_tools);
+        held.retain(|h| {
             let id = &h.call.call_id;
             let cancelled = call_ids.contains(id);
             if cancelled {
@@ -526,6 +543,8 @@ impl Inner {
             }
             !cancelled
         });
+        self.pin_agent_end(&held);
+        drop(held);
         if host_saw_none {
             return;
         }
@@ -579,11 +598,17 @@ impl Inner {
         self.enqueue_full_frames(st);
     }
 
-    fn on_user_transcript(&self, text: &str, is_final: bool, times: FragmentTimes) {
+    fn on_user_transcript(self: &Arc<Self>, text: &str, is_final: bool, times: FragmentTimes) {
         if is_final {
             self.emit_transcript(RealtimeEventKind::UserTranscriptFinal, text, true);
             self.log_op(|log, now| log.user_final(text, now));
             return;
+        }
+        // The agent turn can close the question while a call is held. The hold is over then, and
+        // this word comes after it.
+        let question_open = lk(&self.log).open_user_text_at().is_some();
+        if !question_open {
+            self.release_held_tools();
         }
         self.emit_transcript(RealtimeEventKind::UserTranscriptPartial, text, false);
         self.log_op(|log, now| log.user_partial(text, times, now));

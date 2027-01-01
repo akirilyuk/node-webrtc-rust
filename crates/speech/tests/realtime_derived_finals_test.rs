@@ -1027,3 +1027,127 @@ async fn detach_and_resume_while_a_tool_call_is_held_emit_it_once() {
         assert_eq!(handled.load(Ordering::SeqCst), 1);
     }
 }
+
+/// What the agent says during the hold must not turn a later word into text of the closed question.
+#[tokio::test(start_paused = true)]
+async fn word_after_the_hold_keeps_its_own_final_although_the_agent_spoke_during_the_hold() {
+    let mut h = harness(false).await;
+    h.user("what time", 1000);
+    h.tool_call();
+    sleep(Duration::from_millis(356)).await;
+    h.agent("One moment", 1600);
+    sleep(Duration::from_millis(60)).await;
+    h.user(" please", 1400);
+    h.settle().await;
+    h.agent.stop().await.unwrap();
+    assert_eq!(
+        h.story(),
+        [
+            "U:what time",
+            "u:what time",
+            "tool",
+            "U: please",
+            "u: please",
+            "A:One moment",
+            "a:One moment",
+            "closed"
+        ]
+    );
+}
+
+/// How the agent turn ends while a call is held.
+#[derive(Clone, Copy, Debug)]
+enum AgentEnd {
+    Interrupted,
+    PlayedOut,
+}
+
+/// A question, a tool call, `in_hold` during the hold, a short reply whose turn ends during the
+/// hold, and the word " please", which overlaps the reply, `word_after` ms later.
+async fn agent_turn_ends_during_the_hold(
+    end: AgentEnd,
+    in_hold: Option<&str>,
+    word_after: u64,
+) -> Vec<String> {
+    let mut h = harness_with(false, |cfg| cfg.post_speech_silence_ms = 0).await;
+    h.user("what time", 1000);
+    h.tool_call();
+    h.settle().await;
+    if let Some(text) = in_hold {
+        h.user(text, 1200);
+    }
+    h.agent("One moment", 1600);
+    match end {
+        AgentEnd::Interrupted => {
+            h.audio(5000);
+            h.settle().await;
+            h.mock.send(S2sOutput::Interrupted { output_index: None });
+        }
+        AgentEnd::PlayedOut => h.audio(60),
+    }
+    sleep(Duration::from_millis(100)).await;
+    let closed = h.agent.conversation().iter().any(|i| {
+        matches!(i, ConversationItem::Agent { ended_at_ms, started_at_ms, .. } if ended_at_ms > started_at_ms)
+    });
+    assert!(closed, "the agent turn ended during the hold");
+    sleep(Duration::from_millis(word_after)).await;
+    h.user(" please", 1400);
+    h.settle().await;
+    h.agent.stop().await.unwrap();
+    h.story()
+}
+
+/// The word gets its own final, as it did when a tool call closed the question at once. The
+/// position of the tool call is the only thing the hold changes, so it is checked apart.
+async fn assert_overlapping_word_keeps_its_final(end: AgentEnd) {
+    for word_after in [0, 400] {
+        let mut story = agent_turn_ends_during_the_hold(end, None, word_after).await;
+        let tools: Vec<_> = (0..story.len()).filter(|i| story[*i] == "tool").collect();
+        assert_eq!(tools.len(), 1, "{story:?}");
+        assert!((2..=4).contains(&tools[0]), "{story:?}");
+        story.remove(tools[0]);
+        assert_eq!(
+            story,
+            [
+                "U:what time",
+                "u:what time",
+                "A:One moment",
+                "a:One moment",
+                "U: please",
+                "u: please",
+                "closed"
+            ],
+            "{end:?}, word {word_after} ms later"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn word_after_an_interruption_during_the_hold_keeps_its_own_final() {
+    assert_overlapping_word_keeps_its_final(AgentEnd::Interrupted).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn word_after_a_reply_that_played_out_during_the_hold_keeps_its_own_final() {
+    assert_overlapping_word_keeps_its_final(AgentEnd::PlayedOut).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn word_during_the_hold_is_in_the_final_although_the_agent_turn_ends_in_it() {
+    for end in [AgentEnd::Interrupted, AgentEnd::PlayedOut] {
+        assert_eq!(
+            agent_turn_ends_during_the_hold(end, Some(" is it"), 400).await,
+            [
+                "U:what time is it",
+                "u:what time is it",
+                "A:One moment",
+                "a:One moment",
+                "tool",
+                "U: please",
+                "u: please",
+                "closed"
+            ],
+            "{end:?}"
+        );
+    }
+}

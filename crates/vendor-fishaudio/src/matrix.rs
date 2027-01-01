@@ -149,7 +149,8 @@ mod tests {
         }
         // Fish sent the first audio after 83 to 90 s on 2027-01-01, so the model is not offered.
         let err = validate_model_id("s3-pro-free").unwrap_err();
-        assert!(err.contains("s3-pro"), "{err}");
+        // The list ends the message, so this fails if the free model is listed again.
+        assert!(err.ends_with(", s2-pro, s3-pro"), "{err}");
     }
 
     #[test]

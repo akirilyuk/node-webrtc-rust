@@ -1151,3 +1151,29 @@ async fn word_during_the_hold_is_in_the_final_although_the_agent_turn_ends_in_it
         );
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_held_tool_call_does_not_change_how_a_later_turn_is_split() {
+    let mut h = harness(false).await;
+    h.user("Q1", 1000);
+    h.tool_call();
+    h.settle().await;
+    h.cancel(&["c1"]);
+    h.hold_ends().await;
+    h.agent("Answer", 2000);
+    h.audio(1000);
+    h.user("tail", 2100);
+    h.user("Q2", 4000);
+    h.playback_ends().await;
+    h.agent("Second", 5000);
+    h.audio(200);
+    h.playback_ends().await;
+    h.agent.stop().await.unwrap();
+    assert_eq!(
+        h.story(),
+        [
+            "U:Q1tail", "u:Q1tail", "A:Answer", "a:Answer", "U:Q2", "u:Q2", "A:Second", "a:Second",
+            "closed"
+        ]
+    );
+}

@@ -8,6 +8,26 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.36.0] - 2027-01-01
+
+### Changed
+
+- **vendor-fishaudio:** Fish Audio speech-to-text uses `transcribe-2-pro`. Fish retired `transcribe-1` on 2026-12-31; configs with the old name keep working and are sent as `transcribe-2-pro`.
+- **voice-catalog, speech:** OpenAI Live sessions (`gpt-live-1.2`) without a `delegateModel` now hand questions and tool calls to `gpt-6-luna` instead of `gpt-6.3-astra`. Luna costs $0.10 per 1M input tokens and $0.50 per 1M output tokens, Astra $8 and $40. Set `delegateModel: 'gpt-6.3-astra'` to keep the old model, for example for complex tool use.
+
+### Removed
+
+- **vendor-fishaudio:** the Fish Audio model `s3-pro-free`. On 2027-01-01 Fish sent the first audio after 83 to 90 s, too slow for a voice agent. A config that names it now fails with an error that lists the allowed models. Use `s3-pro`.
+
+### Fixed
+
+- **vendor-fishaudio:** speaker markers such as `<|speaker:0|>` are removed from Fish transcripts, and a text that holds only markers counts as an empty transcript.
+- **vendor-fishaudio:** a refusal on the Fish TTS WebSocket is reported with Fish's message instead of a 15 s first-audio timeout.
+- **speech:** Realtime voice agents of a vendor without transcript finals (OpenAI Live): a tool call that came while the answer to the previous question was still playing no longer merges both questions into one user final, and a late word joins the question it belongs to instead of the newest one. The record of finals already sent follows the history cap.
+- **speech:** Realtime voice agents of every vendor: the conversation items of an interruption are emitted before the playback report, so they are no longer lost when the session stops while the report is stalled.
+- **speech:** Realtime voice agents of a vendor without transcript finals (OpenAI Live, `gemini-live-1`): the last word of a question that arrives just after the tool call is now part of the one user final, instead of a second final of its own. For this, a tool call that comes within 400 ms of the caller's last transcript text is held until that text is 400 ms old, and for at most 400 ms, so such a tool can start up to 400 ms later. Vendors with transcript finals are not affected.
+- **speech:** One question now gives one user item in `getConversation()` when a speech-to-speech model starts to answer before the transcript of the question is complete. Before, each later piece of that transcript and its final added an item of their own; `gemini-live-duplex-1` did this on every turn, and `gpt-realtime` and Fish Audio could. The late text and the final now update the first item, and `conversation_item` is emitted again with the same `id`. A final of the agent's transcript that arrives after the end of its speech or after an interruption updates the finished item in the same way.
+
 ## [0.35.0] - 2026-12-31
 
 ### Added

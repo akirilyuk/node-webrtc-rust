@@ -307,7 +307,6 @@ describe('crate-aligned allowlist snapshots', () => {
       's2.1-pro-free',
       's2-pro',
       's3-pro',
-      's3-pro-free',
     ])
     expect(ttsModelAllowlist('fishaudio')).not.toContain('s1')
     expect(getVendor('fishaudio')?.stt).toBe(true)

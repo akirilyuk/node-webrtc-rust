@@ -396,7 +396,7 @@
       "defaultSttModel": "transcribe-2-pro",
       "defaultTtsModel": "drama-3",
       "sttModels": ["transcribe-2-pro"],
-      "ttsModels": ["drama-3", "s2.1-pro", "s2.1-pro-free", "s2-pro", "s3-pro", "s3-pro-free"],
+      "ttsModels": ["drama-3", "s2.1-pro", "s2.1-pro-free", "s2-pro", "s3-pro"],
       "ttsVoices": [],
       "ttsTransports": ["http", "websocket"],
       "defaultTtsTransport": "http",

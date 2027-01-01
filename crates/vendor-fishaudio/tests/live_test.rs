@@ -146,15 +146,10 @@ async fn drama3_live_http_streams() {
     assert_streams("http", MODEL).await;
 }
 
-/// The S3 Pro models go through the same `model` header as Drama 3, over the WebSocket.
+/// The S3 Pro model goes through the same `model` header as Drama 3, over the WebSocket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s3_pro_live_ws_streams() {
     assert_streams("ws", "s3-pro").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s3_pro_free_live_ws_streams() {
-    assert_streams("ws", "s3-pro-free").await;
 }
 
 /// Decides whether Fish accepts a request without `reference_id` (plan §9 Q3).

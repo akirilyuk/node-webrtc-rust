@@ -1001,7 +1001,8 @@ async fn delegated_tool_call_follows_the_user_final() {
             Step::Send(nested("d1", "response.created")),
             Step::Send(call_event("d1", "c1")),
         ],
-        Duration::from_millis(400),
+        // The agent holds the call for 400 ms after the user's last words.
+        Duration::from_millis(1000),
     )
     .await;
     assert_eq!(

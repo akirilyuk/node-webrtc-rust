@@ -2,7 +2,8 @@
 //!
 //! Tests push [`S2sOutput`]s with [`MockS2s::send`] and inspect what the agent pushed, the tool
 //! results it submitted and the playback reports it made. `set_hang_close(true)` makes `close`
-//! never return.
+//! never return; `set_block_report(true)` does the same for `report_playback` (after it recorded the
+//! report).
 //!
 //! [`MockS2s::scripted`] needs no test code: it answers the audio it receives on its own (see the
 //! crate README for the script). `MockS2sFactory::scripted` hands every session its own scripted
@@ -29,6 +30,7 @@ struct State {
     opened: Mutex<Option<S2sSessionConfig>>,
     closed: AtomicBool,
     hang_close: AtomicBool,
+    block_report: AtomicBool,
     open_delay_ms: std::sync::atomic::AtomicU64,
     hang_push: AtomicBool,
     fail_push: AtomicBool,
@@ -89,6 +91,7 @@ impl MockS2s {
                 opened: Mutex::new(None),
                 closed: AtomicBool::new(false),
                 hang_close: AtomicBool::new(false),
+                block_report: AtomicBool::new(false),
                 open_delay_ms: std::sync::atomic::AtomicU64::new(0),
                 hang_push: AtomicBool::new(false),
                 fail_push: AtomicBool::new(false),
@@ -163,6 +166,11 @@ impl MockS2s {
     /// Makes `push_audio` fail with a vendor error (the socket is gone).
     pub fn set_fail_push(&self, fail: bool) {
         self.state.fail_push.store(fail, Ordering::SeqCst);
+    }
+
+    /// Makes `report_playback` record the report and then never return.
+    pub fn set_block_report(&self, block: bool) {
+        self.state.block_report.store(block, Ordering::SeqCst);
     }
 
     pub fn set_hang_close(&self, hang: bool) {
@@ -326,6 +334,9 @@ impl S2sProvider for MockS2s {
 
     async fn report_playback(&self, r: PlaybackReport) -> SpeechResult<()> {
         self.state.reports.lock().unwrap().push(r);
+        if self.state.block_report.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
         Ok(())
     }
 

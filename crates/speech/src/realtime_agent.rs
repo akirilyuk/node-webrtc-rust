@@ -40,6 +40,20 @@ const DETACH_WRITE_BOUND: Duration = Duration::from_millis(100);
 /// Inbound audio held while the provider session opens: 5 s of 48 kHz stereo s16le.
 const PRE_OPEN_MAX_BYTES: usize = 5_000 / FRAME_MS as usize * FRAME_BYTES;
 
+/// Longest wait of the output task for the vendor's next output; the audio tail is flushed after
+/// this much silence.
+const OUTPUT_IDLE: Duration = Duration::from_millis(250);
+/// A vendor without transcript finals can send the last word of a question just after the tool
+/// call it caused. A call is therefore held until the caller's last transcript fragment is this
+/// old, and never longer than this after the call arrived, so the word is in the user final that
+/// precedes the `ToolCall`.
+///
+/// This is our own heuristic, not a limit any vendor documents. Evidence is thin: one recorded
+/// OpenAI Live session, where the last word came 2 ms after the call and 280 ms after the word
+/// before it. Cost: a tool starts up to 400 ms later. A word that comes after the hold is a user
+/// item of its own, with its own final.
+const TOOL_CALL_SETTLE_MS: u64 = 400;
+
 /// Boxed future returned by a [`ToolHandler`].
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
@@ -183,6 +197,16 @@ struct PendingTool {
     timer: Option<AbortHandle>,
 }
 
+/// A tool call that waits for the caller's last words (see [`TOOL_CALL_SETTLE_MS`]).
+struct HeldTool {
+    call: ToolCallRequest,
+    /// Arrival, ms since the agent started.
+    arrived_ms: u64,
+    /// `E` of the open agent turn at the arrival: the user turn closes as if the call had not
+    /// been held.
+    agent_end_ms: Option<u64>,
+}
+
 #[derive(PartialEq, Eq)]
 enum Flow {
     Continue,
@@ -202,6 +226,8 @@ struct Inner {
     provider: Mutex<Option<Arc<dyn S2sProvider>>>,
     handler: Mutex<Option<ToolHandler>>,
     pending: Mutex<HashMap<String, PendingTool>>,
+    /// Calls the host has not seen yet, oldest first. Only the output task adds and releases them.
+    held_tools: Mutex<VecDeque<HeldTool>>,
     queue: Mutex<VecDeque<Frame>>,
     /// Locked after `queue` (never the other way round); `log` is locked after both.
     play: Mutex<PlayState>,
@@ -331,7 +357,7 @@ impl Inner {
         self.emit(ev);
     }
 
-    /// Stops the writer, drops pending tool timers and finishes the open items.
+    /// Stops the writer, drops held tool calls and pending tool timers and finishes the open items.
     fn end_session(&self) {
         self.writer_stop.store(true, Ordering::SeqCst);
         self.notify.notify_one();
@@ -340,6 +366,10 @@ impl Inner {
         // writer pops nothing more once `writer_stop` is set.
         if let Ok(mut q) = self.queue.try_lock() {
             q.clear();
+        }
+        for h in lk(&self.held_tools).drain(..) {
+            let id = h.call.call_id;
+            self.debug_line(&format!("s2s held tool call {id} dropped: session ended"));
         }
         for (_, p) in lk(&self.pending).drain() {
             if let Some(t) = p.timer {
@@ -389,10 +419,70 @@ impl Inner {
         Ok(())
     }
 
-    fn on_tool_call(self: &Arc<Self>, call_id: String, name: String, arguments: String) {
-        if lk(&self.pending).contains_key(&call_id) {
+    /// Emits the call, or holds it while the caller's last words can still arrive (see
+    /// [`TOOL_CALL_SETTLE_MS`]). A call never overtakes a held one.
+    fn on_tool_call(self: &Arc<Self>, call: ToolCallRequest) {
+        if lk(&self.pending).contains_key(&call.call_id) {
             return;
         }
+        let arrived_ms = self.now_ms();
+        {
+            let mut held = lk(&self.held_tools);
+            if held.iter().any(|h| h.call.call_id == call.call_id) {
+                return;
+            }
+            if !held.is_empty() || self.settle_left_ms(arrived_ms).is_some() {
+                let agent_end_ms = lk(&self.log).open_agent_text_end();
+                held.push_back(HeldTool {
+                    call,
+                    arrived_ms,
+                    agent_end_ms,
+                });
+                self.pin_agent_end(&held);
+                return;
+            }
+        }
+        self.emit_tool_call(call);
+    }
+
+    /// Tells the log which `E` counts while calls are held: that of the first one.
+    fn pin_agent_end(&self, held: &VecDeque<HeldTool>) {
+        lk(&self.log).set_held_call_end(held.front().map(|h| h.agent_end_ms));
+    }
+
+    /// How long a call that arrived at `arrived_ms` still has to wait; `None` when it is due.
+    fn settle_left_ms(&self, arrived_ms: u64) -> Option<u64> {
+        let said_ms = lk(&self.log).open_user_text_at()?;
+        let due = said_ms.min(arrived_ms) + TOOL_CALL_SETTLE_MS;
+        due.checked_sub(self.now_ms()).filter(|left| *left > 0)
+    }
+
+    /// Emits the held calls that are due. Returns how long the next one still has to wait.
+    fn release_held_tools(self: &Arc<Self>) -> Option<Duration> {
+        loop {
+            let call = {
+                let mut held = lk(&self.held_tools);
+                let arrived_ms = held.front()?.arrived_ms;
+                if self.stopped.load(Ordering::SeqCst) {
+                    return None;
+                }
+                if let Some(left) = self.settle_left_ms(arrived_ms) {
+                    return Some(Duration::from_millis(left));
+                }
+                held.pop_front()?.call
+            };
+            self.emit_tool_call(call);
+            // Only now: the user turn closed against the `E` of this call.
+            self.pin_agent_end(&lk(&self.held_tools));
+        }
+    }
+
+    fn emit_tool_call(self: &Arc<Self>, call: ToolCallRequest) {
+        let ToolCallRequest {
+            call_id,
+            name,
+            arguments,
+        } = call;
         self.log_op(|log, _| log.user_turn_done());
         let mut ev = RealtimeEvent::new(RealtimeEventKind::ToolCall);
         ev.call_id = Some(call_id.clone());
@@ -440,7 +530,24 @@ impl Inner {
         }
     }
 
-    fn on_tool_cancelled(&self, call_ids: Vec<String>) {
+    fn on_tool_cancelled(&self, mut call_ids: Vec<String>) {
+        let mut host_saw_none = false;
+        let mut held = lk(&self.held_tools);
+        held.retain(|h| {
+            let id = &h.call.call_id;
+            let cancelled = call_ids.contains(id);
+            if cancelled {
+                self.debug_line(&format!("s2s held tool call {id} dropped: cancelled"));
+                call_ids.retain(|c| c != id);
+                host_saw_none = call_ids.is_empty();
+            }
+            !cancelled
+        });
+        self.pin_agent_end(&held);
+        drop(held);
+        if host_saw_none {
+            return;
+        }
         for id in &call_ids {
             if let Some(p) = lk(&self.pending).remove(id) {
                 if let Some(t) = p.timer {
@@ -491,11 +598,17 @@ impl Inner {
         self.enqueue_full_frames(st);
     }
 
-    fn on_user_transcript(&self, text: &str, is_final: bool, times: FragmentTimes) {
+    fn on_user_transcript(self: &Arc<Self>, text: &str, is_final: bool, times: FragmentTimes) {
         if is_final {
             self.emit_transcript(RealtimeEventKind::UserTranscriptFinal, text, true);
             self.log_op(|log, now| log.user_final(text, now));
             return;
+        }
+        // The agent turn can close the question while a call is held. The hold is over then, and
+        // this word comes after it.
+        let question_open = lk(&self.log).open_user_text_at().is_some();
+        if !question_open {
+            self.release_held_tools();
         }
         self.emit_transcript(RealtimeEventKind::UserTranscriptPartial, text, false);
         self.log_op(|log, now| log.user_partial(text, times, now));
@@ -585,7 +698,11 @@ impl Inner {
                 call_id,
                 name,
                 arguments,
-            } => self.on_tool_call(call_id, name, arguments),
+            } => self.on_tool_call(ToolCallRequest {
+                call_id,
+                name,
+                arguments,
+            }),
             S2sOutput::ToolCallCancelled { call_ids } => self.on_tool_cancelled(call_ids),
             S2sOutput::Interrupted { output_index } => {
                 let played;
@@ -607,16 +724,21 @@ impl Inner {
                     skip_report = cur.is_none() && ps.done_index == Some(target);
                     items = log.agent_interrupt_all(cur.as_deref(), cur_played, now);
                     ps.done_index = Some(target);
+                    drop(ps);
+                    drop(q);
+                    // The log guard is held from the Interrupted event to the last item, before
+                    // `report_playback` runs, so `Closed` cannot overtake them.
+                    st.carry.clear();
+                    if let Some(rate) = st.rate {
+                        st.conv = MonoToStereo48k::new(rate).ok();
+                    }
+                    st.response_audio_ms = 0;
+                    let mut ev = RealtimeEvent::new(RealtimeEventKind::Interrupted);
+                    ev.played_ms = Some(played);
+                    ev.interrupted = true;
+                    self.emit(ev);
+                    self.emit_items(&mut log, items);
                 }
-                st.carry.clear();
-                if let Some(rate) = st.rate {
-                    st.conv = MonoToStereo48k::new(rate).ok();
-                }
-                st.response_audio_ms = 0;
-                let mut ev = RealtimeEvent::new(RealtimeEventKind::Interrupted);
-                ev.played_ms = Some(played);
-                ev.interrupted = true;
-                self.emit(ev);
                 // A writer that waits for a new connection has to see the new generation.
                 self.notify.notify_one();
                 if !skip_report {
@@ -625,11 +747,20 @@ impl Inner {
                         played_ms: played,
                         done: true,
                     };
-                    if let Err(e) = provider.report_playback(report).await {
+                    let mut sent = provider.report_playback(report);
+                    // A report that blocks does not hold a tool call longer than its settle time.
+                    let result = loop {
+                        let Some(left) = self.release_held_tools() else {
+                            break sent.await;
+                        };
+                        if let Ok(r) = tokio::time::timeout(left, &mut sent).await {
+                            break r;
+                        }
+                    };
+                    if let Err(e) = result {
                         self.debug_line(&format!("s2s report_playback failed: {e}"));
                     }
                 }
-                self.emit_items(&mut lk(&self.log), items);
             }
             S2sOutput::ResponseEnd { status } => {
                 self.flush_carry(st);
@@ -687,17 +818,30 @@ impl Inner {
 
     async fn run_output(self: Arc<Self>, provider: Arc<dyn S2sProvider>) {
         let mut st = OutState::default();
+        // A held tool call shortens the wait, so the silence is added up over several waits.
+        let mut quiet = Duration::ZERO;
         loop {
             if self.stopped.load(Ordering::SeqCst) {
                 break;
             }
-            match provider.next_output(Duration::from_millis(250)).await {
+            let idle_left = OUTPUT_IDLE - quiet;
+            let wait = self
+                .release_held_tools()
+                .map_or(idle_left, |left| left.min(idle_left));
+            match provider.next_output(wait).await {
                 Ok(Some(out)) => {
+                    quiet = Duration::ZERO;
                     if self.handle_output(&provider, &mut st, out).await == Flow::End {
                         break;
                     }
                 }
-                Ok(None) => self.flush_carry(&mut st),
+                Ok(None) => {
+                    quiet += wait;
+                    if quiet >= OUTPUT_IDLE {
+                        quiet = Duration::ZERO;
+                        self.flush_carry(&mut st);
+                    }
+                }
                 Err(e) => {
                     if self.stopped.load(Ordering::SeqCst) {
                         break;
@@ -955,6 +1099,7 @@ impl RealtimeVoiceAgent {
                 provider: Mutex::new(None),
                 handler: Mutex::new(None),
                 pending: Mutex::new(HashMap::new()),
+                held_tools: Mutex::new(VecDeque::new()),
                 queue: Mutex::new(VecDeque::new()),
                 play: Mutex::new(PlayState::default()),
                 generation: AtomicU64::new(0),

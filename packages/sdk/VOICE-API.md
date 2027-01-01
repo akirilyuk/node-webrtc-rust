@@ -506,7 +506,7 @@ Every event has a `type`. Fields not listed for a type are absent.
 | `error`                                               | `code?`, `error?`, `fatal`                             | A vendor or session error. `fatal: true` means the session cannot continue. Codes set by the agent: `push_audio_failed` (see below), `tool_result_too_large` (Soniox). |
 | `closed`                                              | `reason?`                                              | The session ended. It is always the last event.                                                                                                                        |
 
-`gpt-live-*` and `gemini-live-1` send no end marker for transcripts, so nwr derives one final per turn from its own grouping. For these models `user_transcript_final` arrives when the agent finishes its turn, at a tool call or when the session ends, so it can come seconds after the caller spoke. Words spoken over the agent join the previous user turn.
+`gpt-live-*` and `gemini-live-1` send no end marker for transcripts, so nwr derives one final per turn from its own grouping. For these models `user_transcript_final` arrives when the agent finishes its turn, at a tool call or when the session ends, so it can come seconds after the caller spoke. A `tool_call` that comes within 400 ms of the caller's last words is held for up to 400 ms, so that a last word that arrives late is still part of that final. Words spoken over the agent join the previous user turn.
 
 ### Tools
 

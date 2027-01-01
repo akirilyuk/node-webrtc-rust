@@ -17,10 +17,16 @@
 //!   turn has no transcript, nothing is split off.
 //! - When the agent spoke first (a greeting) and the user started at or after `E`, there is nothing
 //!   to be final: the whole user turn stays open, whatever the pause.
-//! - A tool call and the end of the session also make the user turn final.
+//! - A tool call and the end of the session also make the user turn final. A tool call splits the
+//!   turn at `E` of the open agent turn as above: what was said before `E` is one final and what
+//!   follows is another. The agent holds a tool call for a moment when the user's last words may
+//!   still arrive (`TOOL_CALL_SETTLE_MS` in `realtime_agent`). During a hold `E` is the one at the
+//!   arrival of the call, whatever the agent says meanwhile and whichever event closes the turn.
 //! - An agent turn is final where its item closes.
 //! - Text that belongs to a turn that is already final (a user fragment before `E`, an agent
-//!   fragment before the user speech that followed it) is appended to that item, which is returned
+//!   fragment before the user speech that followed it) is appended to that item. `E` grows from
+//!   turn to turn, so the first final user turn whose `E` is after the fragment's start is the one;
+//!   a fragment before the first `E` joins the first turn, which is returned
 //!   again under the same id. It gets no second final.
 //!
 //! Limits: words that overlap the agent's speech, or follow it after a shorter pause, join the
@@ -135,6 +141,14 @@ struct Entry {
     agent_closed_since: bool,
 }
 
+fn item_id(item: &ConversationItem) -> &str {
+    match item {
+        ConversationItem::User { id, .. }
+        | ConversationItem::Agent { id, .. }
+        | ConversationItem::ToolCall { id, .. } => id,
+    }
+}
+
 struct Fragment {
     text: String,
     times: FragmentTimes,
@@ -211,6 +225,9 @@ pub struct ConversationLog {
     truncated: bool,
     truncation_reported: bool,
     derive_finals: bool,
+    /// While the agent holds a tool call: `E` at the arrival of that call (see
+    /// [`Self::set_held_call_end`]).
+    held_call_end: Option<Option<u64>>,
     /// Items whose derived final was handed out.
     finals_sent: HashSet<String>,
 }
@@ -224,6 +241,7 @@ impl ConversationLog {
             truncated: false,
             truncation_reported: false,
             derive_finals: false,
+            held_call_end: None,
             finals_sent: HashSet::new(),
         }
     }
@@ -252,8 +270,13 @@ impl ConversationLog {
         else {
             return None;
         };
-        if !self.derive_finals || text.trim().is_empty() || !self.finals_sent.insert(id.clone()) {
+        if !self.derive_finals || text.trim().is_empty() || self.finals_sent.contains(id) {
             return None;
+        }
+        // An item that was evicted between closing and emitting still gets its final, but its id
+        // is not kept: nothing can ask for it again.
+        if self.items.iter().any(|e| item_id(&e.item) == id) {
+            self.finals_sent.insert(id.clone());
         }
         Some(text.clone())
     }
@@ -292,7 +315,8 @@ impl ConversationLog {
             agent_closed_since: false,
         });
         while self.items.len() > self.max_items {
-            self.items.remove(0);
+            let gone = self.items.remove(0);
+            self.finals_sent.remove(item_id(&gone.item));
             self.truncated = true;
         }
     }
@@ -393,21 +417,50 @@ impl ConversationLog {
         (Some(e.item.clone()), next)
     }
 
-    /// Derived finals: a tool call makes the user turn that caused it final.
+    /// Derived finals: arrival of the last fragment of the open user turn.
+    pub fn open_user_text_at(&self) -> Option<u64> {
+        let i = self.open_user().filter(|_| self.derive_finals)?;
+        self.items[i].fragments.last().map(|f| f.at)
+    }
+
+    /// `E` of the open agent turn.
+    pub fn open_agent_text_end(&self) -> Option<u64> {
+        self.open_agent().and_then(|a| self.items[a].last_end_ms)
+    }
+
+    /// Set while a tool call is held, to [`Self::open_agent_text_end`] at its arrival: the user turn
+    /// closes against that `E`. With a later one, a word that overlaps what the agent said during
+    /// the hold would be appended to the closed turn and get no final.
+    pub fn set_held_call_end(&mut self, end: Option<Option<u64>>) {
+        self.held_call_end = end;
+    }
+
+    /// Derived finals: a tool call makes the user turn that caused it final. When the agent's text
+    /// ended in the middle of the fragments (a question that came after the agent's answer), the
+    /// part before that end is one final and the rest another.
     pub fn user_turn_done(&mut self) -> Vec<ConversationItem> {
-        let (done, _) = self.close_user(None);
-        if done.is_some() {
-            let agent_end_ms = self.open_agent().and_then(|a| self.items[a].last_end_ms);
+        let end = self
+            .held_call_end
+            .unwrap_or_else(|| self.open_agent_text_end());
+        let (first, next) = self.close_user(end);
+        let mut done: Vec<_> = first.into_iter().collect();
+        for f in next {
+            self.add_user_fragment(f);
+        }
+        let (rest, _) = self.close_user(None);
+        done.extend(rest);
+        if !done.is_empty() {
             if let Some(u) = self.items.iter().rposition(Entry::is_user) {
-                self.items[u].closed_before_ms = agent_end_ms;
+                self.items[u].closed_before_ms = end;
             }
         }
-        done.into_iter().collect()
+        done
     }
 
     /// Finishes agent item `i`. With derived finals the user turn it answered comes first.
     fn finish_agent(&mut self, i: usize, interrupted: bool, now: u64) -> Vec<ConversationItem> {
-        let (user, next) = self.close_user(self.items[i].last_end_ms);
+        let end = self.held_call_end.unwrap_or(self.items[i].last_end_ms);
+        let (user, next) = self.close_user(end);
         let mut done: Vec<_> = user.into_iter().collect();
         done.push(self.close_agent(i, interrupted, now));
         for f in next {
@@ -455,13 +508,18 @@ impl ConversationLog {
             return Vec::new();
         }
         if self.open_user().is_none() {
-            if let Some(i) = self.items.iter().rposition(Entry::is_user) {
+            // `E` grows from turn to turn, so the first match is the turn the fragment belongs to.
+            let late = self.items.iter().position(|e| {
+                e.is_user()
+                    && times
+                        .start_ms
+                        .zip(e.closed_before_ms)
+                        .is_some_and(|(s, end)| s < end)
+            });
+            if let Some(i) = late {
                 let e = &mut self.items[i];
-                let late = times.start_ms.zip(e.closed_before_ms);
-                if late.is_some_and(|(start, end)| start < end) {
-                    e.append(delta);
-                    return vec![e.item.clone()];
-                }
+                e.append(delta);
+                return vec![e.item.clone()];
             }
         }
         self.add_user_fragment(Fragment {
@@ -880,14 +938,6 @@ mod tests {
         end_ms: None,
     };
 
-    fn item_id(item: &ConversationItem) -> &str {
-        match item {
-            ConversationItem::User { id, .. }
-            | ConversationItem::Agent { id, .. }
-            | ConversationItem::ToolCall { id, .. } => id,
-        }
-    }
-
     /// `(id, text, final from the vendor)` of every user item.
     fn users(log: &ConversationLog) -> Vec<(String, String, bool)> {
         let all = log.snapshot();
@@ -1083,5 +1133,112 @@ mod tests {
         assert!(log.user_partial("two", NO_TIMES, 300).is_empty());
         let texts: Vec<_> = users(&log).into_iter().map(|(_, t, _)| t).collect();
         assert_eq!(texts, ["one", "two"]);
+    }
+
+    #[test]
+    fn finals_sent_follows_the_cap_and_each_turn_gets_one_final() {
+        let mut log = ConversationLog::new(2);
+        log.set_derive_finals(true);
+        let mut finals = 0;
+        for i in 0..10u64 {
+            let times = FragmentTimes {
+                start_ms: Some(i * 10_000),
+                end_ms: Some(i * 10_000 + 200),
+            };
+            log.user_partial(&format!("q{i}"), times, i * 10_000);
+            for item in log.user_turn_done() {
+                if log.take_derived_final(&item).is_some() {
+                    finals += 1;
+                }
+                assert!(
+                    log.take_derived_final(&item).is_none(),
+                    "second final for {item:?}"
+                );
+            }
+            assert!(log.finals_sent.len() <= 2, "{:?}", log.finals_sent);
+        }
+        assert_eq!(finals, 10);
+    }
+
+    #[test]
+    fn evicted_item_still_gets_its_final_but_is_not_remembered() {
+        let mut log = ConversationLog::new(1);
+        log.set_derive_finals(true);
+        log.user_partial("a", FragmentTimes::default(), 1);
+        let done = log.user_turn_done();
+        log.user_final("other", 2);
+        assert_eq!(log.take_derived_final(&done[0]).as_deref(), Some("a"));
+        assert!(log.finals_sent.is_empty());
+    }
+
+    fn times(start: u64) -> FragmentTimes {
+        FragmentTimes {
+            start_ms: Some(start),
+            end_ms: Some(start + 200),
+        }
+    }
+
+    fn user(log: &mut ConversationLog, text: &str, start: u64) {
+        assert!(log.user_partial(text, times(start), start).is_empty());
+    }
+
+    fn agent_answer(log: &mut ConversationLog, text: &str, start: u64) {
+        log.agent_text(text, false, times(start), start);
+        log.agent_interrupt_all(None, 0, start);
+    }
+
+    fn texts(log: &ConversationLog) -> Vec<String> {
+        log.snapshot()
+            .into_iter()
+            .filter_map(|i| match i {
+                ConversationItem::User { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn late_fragment_before_the_first_start_joins_its_closed_turn() {
+        let late = |log: &mut ConversationLog, text: &str, start: u64, want: &str| {
+            let out = log.user_partial(text, times(start), 9000);
+            assert_eq!(out.len(), 1, "{out:?}");
+            assert!(matches!(&out[0], ConversationItem::User { text, .. } if text == want));
+        };
+        // Before the first start.
+        let mut log = ConversationLog::new(20);
+        log.set_derive_finals(true);
+        user(&mut log, "Q1", 1000);
+        agent_answer(&mut log, "A1", 2000);
+        late(&mut log, "early", 900, "Q1early");
+        assert_eq!(texts(&log), ["Q1early"]);
+
+        // Between two closed questions: the second one.
+        let mut log = ConversationLog::new(20);
+        log.set_derive_finals(true);
+        user(&mut log, "Q1", 1000);
+        agent_answer(&mut log, "A1", 2000);
+        user(&mut log, "Q2", 4000);
+        agent_answer(&mut log, "A2", 5000);
+        late(&mut log, "mid", 3800, "Q2mid");
+        assert_eq!(texts(&log), ["Q1", "Q2mid"]);
+
+        // Overlapping a greeting, closed by a tool call.
+        let mut log = ConversationLog::new(20);
+        log.set_derive_finals(true);
+        log.agent_text("Hi", false, times(1000), 1000);
+        user(&mut log, "Q1", 1300);
+        log.user_turn_done();
+        late(&mut log, "ov", 1100, "Q1ov");
+        assert_eq!(texts(&log), ["Q1ov"]);
+
+        // Before E1, after Q2 was closed too: the first question.
+        let mut log = ConversationLog::new(20);
+        log.set_derive_finals(true);
+        user(&mut log, "Q1", 1000);
+        agent_answer(&mut log, "A1", 2000);
+        user(&mut log, "Q2", 4000);
+        agent_answer(&mut log, "A2", 5000);
+        late(&mut log, "x", 1500, "Q1x");
+        assert_eq!(texts(&log), ["Q1x", "Q2"]);
     }
 }

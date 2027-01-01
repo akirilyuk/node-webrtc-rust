@@ -51,12 +51,12 @@ fn stt_config(model: Option<&str>) -> SttConfig {
 }
 
 #[test]
-fn fishaudio_factory_creates_stt_with_transcribe_1() {
+fn fishaudio_factory_creates_stt_with_transcribe_2_pro() {
     let factory = FishAudioFactory;
-    for model in [None, Some("transcribe-1")] {
+    for model in [None, Some("transcribe-2-pro"), Some("transcribe-1")] {
         let stt = factory
             .create_stt(&stt_config(model))
-            .unwrap_or_else(|_| panic!("transcribe-1 should be accepted"));
+            .unwrap_or_else(|_| panic!("{model:?} should be accepted"));
         assert_eq!(stt.vendor_name(), "fishaudio");
         assert_eq!(stt.finalize_mode(), FinalizeMode::Deferred);
     }

@@ -56,7 +56,7 @@ Presets live in [`examples/shared/voice-vendor-presets.ts`](../shared/voice-vend
 | ElevenLabs     | `elevenlabs`    | OpenAI (pairing)                                            | ElevenLabs       | `ELEVENLABS_API_KEY`, `OPENAI_API_KEY`                  | `start:live:elevenlabs`    |
 | Cartesia       | `cartesia`      | OpenAI (pairing)                                            | Cartesia         | `CARTESIA_API_KEY`, `OPENAI_API_KEY`                    | `start:live:cartesia`      |
 | Fish Audio     | `fishaudio`     | OpenAI (pairing)                                            | Fish Audio       | `FISH_API_KEY`, `OPENAI_API_KEY`                        | `start:live:fishaudio`     |
-| Fish Audio STT | `fishaudio-stt` | Fish Audio (`transcribe-1`, VAD-gated)                      | Fish Audio       | `FISH_API_KEY`                                          | `start:live:fishaudio-stt` |
+| Fish Audio STT | `fishaudio-stt` | Fish Audio (`transcribe-2-pro`, VAD-gated)                  | Fish Audio       | `FISH_API_KEY`                                          | `start:live:fishaudio-stt` |
 | Mistral        | `mistral`       | OpenAI (pairing)                                            | Mistral          | `MISTRAL_API_KEY`, `OPENAI_API_KEY`                     | `start:live:mistral`       |
 | Mistral STT    | `mistral-stt`   | Mistral (`voxtral-mini-transcribe-realtime-3-0`, VAD-gated) | Mistral          | `MISTRAL_API_KEY`                                       | `start:live:mistral-stt`   |
 | Inworld STT    | `inworld`       | Inworld                                                     | OpenAI (pairing) | `INWORLD_API_KEY`, `OPENAI_API_KEY`                     | `start:live:inworld`       |
@@ -112,7 +112,7 @@ CARTESIA_API_KEY=... OPENAI_API_KEY=sk-... \
 FISH_API_KEY=... OPENAI_API_KEY=sk-... \
   npm run start:live:fishaudio --workspace=@node-webrtc-rust/example-voice-agent-browser
 
-# Fish Audio STT (transcribe-1, VAD-gated) + Fish Audio TTS
+# Fish Audio STT (transcribe-2-pro, VAD-gated) + Fish Audio TTS
 FISH_API_KEY=... \
   npm run start:live:fishaudio-stt --workspace=@node-webrtc-rust/example-voice-agent-browser
 

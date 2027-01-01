@@ -4,7 +4,10 @@
 //!
 //! - Socket: `{ws_base}/compat/elevenlabs/v1/speech-to-text/realtime`, header `xi-api-key`.
 //! - Query: `model_id=fish-audio/<model>`, `commit_strategy=manual` (`vad` is refused at the
-//!   handshake) and `audio_format=pcm_16000`. There is no `language_code`: Fish auto-detects.
+//!   handshake), `audio_format=pcm_16000` and `tag_audio_events=false` (cues such as
+//!   `[laughter]` are not words the user said). There is no `language_code`: Fish auto-detects.
+//! - `transcribe-2-pro` puts speaker markers (`<|speaker:N|>`) into the text; the provider
+//!   removes them (`strip_speaker_markers`).
 //! - Client frames: `{"message_type":"input_audio_chunk","audio_base_64":…,"commit":bool,
 //!   "sample_rate":16000}`; a commit is empty audio with `commit: true`.
 //! - Server frames: `session_started`, `committed_transcript` (`text`) and
@@ -64,14 +67,52 @@ pub const STT_PROACTIVE_RECONNECT: Duration = Duration::from_secs(3300);
 /// Bound for the polite close in `stop` and on reconnect; never waits for the server's answer.
 pub const STT_CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
-pub fn validate_stt_model(model: &str) -> Result<(), String> {
-    if DOCUMENTED_STT_MODELS.contains(&model) {
-        return Ok(());
+/// Resolve a configured STT model name to the one sent to Fish.
+///
+/// Fish retired `transcribe-1` on 2026-12-31 and serves it with `transcribe-2-pro`; stored
+/// configs still carry the old name, so it is accepted and sent as `transcribe-2-pro`.
+pub fn resolve_stt_model(model: &str) -> Result<&'static str, String> {
+    if model == "transcribe-1" {
+        return Ok("transcribe-2-pro");
+    }
+    if let Some(found) = DOCUMENTED_STT_MODELS.iter().find(|m| **m == model) {
+        return Ok(found);
     }
     Err(format!(
         "unsupported Fish Audio STT model `{model}`; documented realtime models: {}",
         DOCUMENTED_STT_MODELS.join(", ")
     ))
+}
+
+/// Remove Fish's speaker markers (`<|speaker:N|>`, N one or more ASCII digits) from a
+/// transcript. Each marker becomes one space, then the text is joined on single spaces.
+/// A text without a marker is returned trimmed and otherwise unchanged.
+pub(crate) fn strip_speaker_markers(text: &str) -> String {
+    const OPEN: &str = "<|speaker:";
+    const CLOSE: &str = "|>";
+    if !text.contains(OPEN) {
+        return text.trim().to_string();
+    }
+    let mut replaced = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(OPEN) {
+        let after = &rest[start + OPEN.len()..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 && after[digits..].starts_with(CLOSE) {
+            replaced.push_str(&rest[..start]);
+            replaced.push(' ');
+            rest = &after[digits + CLOSE.len()..];
+        } else {
+            // Not a marker: keep the opening characters and look further on.
+            replaced.push_str(&rest[..start + OPEN.len()]);
+            rest = after;
+        }
+    }
+    replaced.push_str(rest);
+    if replaced == text {
+        return text.trim().to_string();
+    }
+    replaced.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `{ws_base}/compat/elevenlabs/v1/speech-to-text/realtime?model_id=fish-audio/{model}&…`
@@ -90,7 +131,7 @@ pub fn realtime_stt_url(base: Option<&str>, model: &str) -> String {
         base.to_string()
     };
     format!(
-        "{ws_base}/compat/elevenlabs/v1/speech-to-text/realtime?model_id=fish-audio/{model}&commit_strategy=manual&audio_format=pcm_16000"
+        "{ws_base}/compat/elevenlabs/v1/speech-to-text/realtime?model_id=fish-audio/{model}&commit_strategy=manual&audio_format=pcm_16000&tag_audio_events=false"
     )
 }
 
@@ -177,17 +218,39 @@ mod tests {
     }
 
     #[test]
-    fn default_model_is_transcribe_1() {
-        assert_eq!(*DEFAULT_STT_MODEL, "transcribe-1");
-        assert_eq!(*DOCUMENTED_STT_MODELS, &["transcribe-1"]);
-        assert!(validate_stt_model("transcribe-1").is_ok());
+    fn default_model_is_transcribe_2_pro() {
+        assert_eq!(*DEFAULT_STT_MODEL, "transcribe-2-pro");
+        assert_eq!(*DOCUMENTED_STT_MODELS, &["transcribe-2-pro"]);
+        assert_eq!(
+            resolve_stt_model("transcribe-2-pro"),
+            Ok("transcribe-2-pro")
+        );
+    }
+
+    #[test]
+    fn transcribe_1_resolves_to_transcribe_2_pro() {
+        assert_eq!(resolve_stt_model("transcribe-1"), Ok("transcribe-2-pro"));
     }
 
     #[test]
     fn undocumented_stt_models_are_rejected() {
         for model in ["transcribe-1-pro", "transcribe1", "scribe_v2_realtime", ""] {
-            let err = validate_stt_model(model).unwrap_err();
-            assert!(err.contains("transcribe-1"), "{err}");
+            let err = resolve_stt_model(model).unwrap_err();
+            assert!(err.contains("transcribe-2-pro"), "{err}");
+        }
+    }
+
+    #[test]
+    fn speaker_markers_are_removed() {
+        assert_eq!(strip_speaker_markers("<|speaker:0|> Hello."), "Hello.");
+        assert_eq!(
+            strip_speaker_markers("<|speaker:0|>Hi. <|speaker:12|>  Yes."),
+            "Hi. Yes."
+        );
+        assert_eq!(strip_speaker_markers("<|speaker:0|>"), "");
+        assert_eq!(strip_speaker_markers("a  b"), "a  b");
+        for text in ["<|speaker:|>", "<|speaker:x|>", "<|other|>", "<|speaker:1"] {
+            assert_eq!(strip_speaker_markers(text), text);
         }
     }
 
@@ -201,21 +264,21 @@ mod tests {
 
     #[test]
     fn url_maps_schemes_and_pins_the_query() {
-        let https = realtime_stt_url(None, "transcribe-1");
+        let https = realtime_stt_url(None, "transcribe-2-pro");
         assert_eq!(
             https,
-            "wss://api.fish.audio/compat/elevenlabs/v1/speech-to-text/realtime?model_id=fish-audio/transcribe-1&commit_strategy=manual&audio_format=pcm_16000"
+            "wss://api.fish.audio/compat/elevenlabs/v1/speech-to-text/realtime?model_id=fish-audio/transcribe-2-pro&commit_strategy=manual&audio_format=pcm_16000&tag_audio_events=false"
         );
-        let http = realtime_stt_url(Some("http://127.0.0.1:9/"), "transcribe-1");
+        let http = realtime_stt_url(Some("http://127.0.0.1:9/"), "transcribe-2-pro");
         assert!(
             http.starts_with("ws://127.0.0.1:9/compat/elevenlabs/"),
             "{http}"
         );
-        let custom = realtime_stt_url(Some("https://example.test"), "transcribe-1");
+        let custom = realtime_stt_url(Some("https://example.test"), "transcribe-2-pro");
         assert!(custom.starts_with("wss://example.test/compat/"), "{custom}");
         assert!(!https.contains("language_code"));
         // An empty endpoint falls back to the public origin.
-        assert_eq!(realtime_stt_url(Some("  "), "transcribe-1"), https);
+        assert_eq!(realtime_stt_url(Some("  "), "transcribe-2-pro"), https);
     }
 
     #[test]

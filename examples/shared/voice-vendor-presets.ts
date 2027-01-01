@@ -223,10 +223,10 @@ export const LIVE_VENDOR_PRESETS: Record<LiveVendorId, LiveVendorPreset> = {
   },
   'fishaudio-stt': {
     id: 'fishaudio-stt',
-    label: 'Fish Audio STT (transcribe-1) + TTS (Drama 3)',
+    label: 'Fish Audio STT (transcribe-2-pro) + TTS (Drama 3)',
     requiredEnv: ['FISH_API_KEY'],
     config: withKeys(
-      { provider: 'fishaudio', model: 'transcribe-1', apiKey: env('FISH_API_KEY') },
+      { provider: 'fishaudio', model: 'transcribe-2-pro', apiKey: env('FISH_API_KEY') },
       {
         provider: 'fishaudio',
         model: 'drama-3',

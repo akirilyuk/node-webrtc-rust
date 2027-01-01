@@ -32,7 +32,7 @@ use tokio::time::Instant;
 
 use crate::client::vendor_error;
 use crate::stt_matrix::{
-    default_stt_model, validate_stt_model, ServerMessage, STT_CLOSE_TIMEOUT,
+    default_stt_model, resolve_stt_model, strip_speaker_markers, ServerMessage, STT_CLOSE_TIMEOUT,
     STT_PROACTIVE_RECONNECT,
 };
 
@@ -102,10 +102,10 @@ impl Shared {
                     return;
                 }
                 state.pending -= 1;
-                let text = text.trim();
+                let text = strip_speaker_markers(&text);
                 if !text.is_empty() {
                     state.queue.push_back(Item::Output(SttOutput::Transcript(
-                        SttTranscript::Final(text.to_string()),
+                        SttTranscript::Final(text),
                     )));
                 }
                 state.queue.push_back(Item::Output(SttOutput::FinalizeDone));
@@ -172,7 +172,9 @@ impl FishAudioStt {
             .model
             .clone()
             .unwrap_or_else(|| default_stt_model().to_string());
-        validate_stt_model(&model).map_err(SpeechError::Config)?;
+        let model = resolve_stt_model(&model)
+            .map_err(SpeechError::Config)?
+            .to_string();
         let (ready, _) = watch::channel(false);
         Ok(Self {
             api_key: config.api_key.clone(),
@@ -366,7 +368,7 @@ impl SttProvider for FishAudioStt {
         "fishaudio"
     }
 
-    /// `transcribe-1` returns text only on `commit` (`Committed`), never an interim result.
+    /// `transcribe-2-pro` returns text only on `commit` (`Committed`), never an interim result.
     fn emits_partials(&self) -> bool {
         false
     }
@@ -535,6 +537,7 @@ mod tests {
     #[test]
     fn new_validates_the_model() {
         assert!(FishAudioStt::new(&config(None)).is_ok());
+        assert!(FishAudioStt::new(&config(Some("transcribe-2-pro"))).is_ok());
         assert!(FishAudioStt::new(&config(Some("transcribe-1"))).is_ok());
         for model in ["transcribe-1-pro", "scribe_v2_realtime"] {
             assert!(matches!(

@@ -27,7 +27,7 @@ describe('VoiceAgent vendor config surface', () => {
   test('fishaudio-stt preset gates STT on VAD and barges in on VAD', () => {
     const cfg = voiceConfigForVendor('fishaudio-stt')
     expect(cfg.stt.provider).toBe('fishaudio')
-    expect(cfg.stt.model).toBe('transcribe-1')
+    expect(cfg.stt.model).toBe('transcribe-2-pro')
     expect('vad' in cfg && cfg.vad.gateStt).toBe(true)
     expect('vad' in cfg && cfg.vad.bargeIn.requireSttPartial).toBe(false)
   })

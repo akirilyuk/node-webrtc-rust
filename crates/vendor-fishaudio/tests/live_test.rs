@@ -176,10 +176,10 @@ async fn drama3_live_without_voice() {
 }
 
 /// Drama 3 speaks a known phrase; the VAD gate drops the silence padding; the gated 16 kHz
-/// frames stream to `transcribe-1` at real-time pace; one commit ends the utterance.
+/// frames stream to `transcribe-2-pro` at real-time pace; one commit ends the utterance.
 /// The transcript is never printed, only the matched word count and timings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transcribe_1_live_vad_gated_roundtrip() {
+async fn transcribe_2_pro_live_vad_gated_roundtrip() {
     let Some(key) = live_key() else { return };
 
     // 48 kHz stereo s16le of the phrase, 1 s of silence before and 2 s after. The tail is longer
@@ -271,5 +271,9 @@ async fn transcribe_1_live_vad_gated_roundtrip() {
         matched >= 7,
         "matched {matched} of {} words (transcript not printed)",
         STT_WORDS.len()
+    );
+    assert!(
+        !transcript.contains("<|"),
+        "the transcript holds a speaker marker (transcript not printed)"
     );
 }

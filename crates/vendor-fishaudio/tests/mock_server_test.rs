@@ -273,6 +273,12 @@ struct FinishEvent<'a> {
 }
 
 #[derive(Serialize)]
+struct ErrorEvent<'a> {
+    event: &'a str,
+    error: &'a str,
+}
+
+#[derive(Serialize)]
 struct UnknownEvent<'a> {
     event: &'a str,
     detail: u32,
@@ -886,6 +892,42 @@ async fn ws_finish_error_is_an_error() {
         other => panic!("expected vendor error, got {other}"),
     }
     assert_eq!(mock.http_hits(), 0, "the direct WS call never touches HTTP");
+}
+
+#[tokio::test]
+async fn ws_error_event_is_an_error_at_once() {
+    let ws: WsHandler = Box::new(move |mut conn| {
+        Box::pin(async move {
+            let _ = read_client_events(&mut conn.ws).await;
+            send_msgpack(
+                &mut conn.ws,
+                &ErrorEvent {
+                    event: "error",
+                    error: "Reference not found",
+                },
+            )
+            .await;
+            // Keep the socket open: the client must not wait for a close or a finish.
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        })
+    });
+    let mock = Mock::start(Some(ws), None).await;
+    let client = ws_client(&mock.endpoint());
+
+    let err = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.synthesize_ws("Fails.", Some("voice-1"), "drama-3", None),
+    )
+    .await
+    .expect("the error event fails the call within 5 s")
+    .expect_err("an error event is an error");
+    match err {
+        SpeechError::Vendor { vendor, message } => {
+            assert_eq!(vendor, "fishaudio");
+            assert_eq!(message, "fishaudio ws error: Reference not found");
+        }
+        other => panic!("expected vendor error, got {other}"),
+    }
 }
 
 #[tokio::test]

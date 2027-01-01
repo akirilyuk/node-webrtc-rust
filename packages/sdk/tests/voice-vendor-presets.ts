@@ -178,7 +178,7 @@ export function voiceConfigForVendor(id: LiveVendorId) {
       }
     case 'fishaudio-stt':
       return {
-        stt: { provider: 'fishaudio' as const, model: 'transcribe-1' },
+        stt: { provider: 'fishaudio' as const, model: 'transcribe-2-pro' },
         tts: { provider: 'fishaudio' as const, model: 'drama-3', voice: 'default' },
         // Fish returns finals only and bills STT per streamed audio: gate STT on VAD. No
         // partials either, so barge-in must not wait for one.

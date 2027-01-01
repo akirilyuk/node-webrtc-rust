@@ -144,16 +144,13 @@ mod tests {
         assert!(validate_model_id("s1").is_err());
         assert!(validate_model_id("drama3").is_err());
         assert!(validate_model_id("").is_err());
-        for model in [
-            "drama-3",
-            "s2.1-pro",
-            "s2.1-pro-free",
-            "s2-pro",
-            "s3-pro",
-            "s3-pro-free",
-        ] {
+        for model in ["drama-3", "s2.1-pro", "s2.1-pro-free", "s2-pro", "s3-pro"] {
             assert!(validate_model_id(model).is_ok(), "{model}");
         }
+        // Fish sent the first audio after 83 to 90 s on 2027-01-01, so the model is not offered.
+        let err = validate_model_id("s3-pro-free").unwrap_err();
+        // The list ends the message, so this fails if the free model is listed again.
+        assert!(err.ends_with(", s2-pro, s3-pro"), "{err}");
     }
 
     #[test]

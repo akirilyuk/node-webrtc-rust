@@ -76,6 +76,10 @@ enum ServerEvent {
     Finish {
         reason: String,
     },
+    Error {
+        #[serde(default)]
+        error: Option<String>,
+    },
     #[serde(other)]
     Other,
 }
@@ -473,6 +477,15 @@ impl FishAudioClient {
                             return Err(vendor_error(format!(
                                 "fishaudio ws finished with reason {reason}"
                             )))
+                        }
+                        ServerEvent::Error { error } => {
+                            let detail: String = error
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .map(|text| text.chars().take(200).collect())
+                                .unwrap_or_else(|| "no detail".to_string());
+                            return Err(vendor_error(format!("fishaudio ws error: {detail}")));
                         }
                         ServerEvent::Other => {}
                     }

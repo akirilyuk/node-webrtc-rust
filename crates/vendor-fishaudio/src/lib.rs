@@ -15,7 +15,7 @@ pub use matrix::{
 };
 pub use stt::FishAudioStt;
 pub use stt_matrix::{
-    default_stt_model, implemented_stt_transports, realtime_stt_url, validate_stt_model,
+    default_stt_model, implemented_stt_transports, realtime_stt_url, resolve_stt_model,
     DEFAULT_STT_MODEL, DOCUMENTED_STT_MODELS, STT_DOC, STT_PCM_SAMPLE_RATE,
     STT_PROACTIVE_RECONNECT,
 };

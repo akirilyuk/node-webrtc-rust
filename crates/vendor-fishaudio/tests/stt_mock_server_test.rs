@@ -282,12 +282,13 @@ async fn handshake_carries_key_and_documented_query() {
         conn.headers.get("xi-api-key").map(String::as_str),
         Some("test-key")
     );
-    assert_eq!(conn.query["model_id"], "fish-audio/transcribe-1");
+    assert_eq!(conn.query["model_id"], "fish-audio/transcribe-2-pro");
     assert_eq!(conn.query["commit_strategy"], "manual");
     assert_eq!(conn.query["audio_format"], "pcm_16000");
+    assert_eq!(conn.query["tag_audio_events"], "false");
     assert_eq!(
         conn.query.len(),
-        3,
+        4,
         "no other query field: {:?}",
         conn.query
     );
@@ -299,6 +300,19 @@ async fn handshake_carries_key_and_documented_query() {
         .await
         .unwrap());
     assert!(!stt.stream_open_pending());
+}
+
+#[tokio::test]
+async fn a_stored_transcribe_1_config_connects_as_transcribe_2_pro() {
+    let mut mock = Mock::start().await;
+    let mut cfg = config(&mock.endpoint());
+    cfg.model = Some("transcribe-1".into());
+    let mut stt = FishAudioFactory
+        .create_stt(&cfg)
+        .unwrap_or_else(|_| panic!("create_stt"));
+    within(stt.start()).await.expect("start");
+    let conn = mock.next_conn().await;
+    assert_eq!(conn.query["model_id"], "fish-audio/transcribe-2-pro");
 }
 
 #[tokio::test]
@@ -383,6 +397,31 @@ async fn empty_committed_text_yields_only_finalize_done() {
     within(stt.request_finalize()).await.unwrap();
     assert_commit_frame(&read_frame(&mut conn.ws).await);
     committed(&mut conn.ws, "   ").await;
+    expect_done(&mut stt).await;
+    assert!(stt.poll_output().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn speaker_markers_never_reach_the_transcript() {
+    let mut mock = Mock::start().await;
+    let (mut stt, mut conn) = ready_provider(&mut mock).await;
+
+    within(stt.request_finalize()).await.unwrap();
+    assert_commit_frame(&read_frame(&mut conn.ws).await);
+    committed(&mut conn.ws, "<|speaker:0|> Hello there.").await;
+    expect_final(&mut stt, "Hello there.").await;
+    expect_done(&mut stt).await;
+    assert!(stt.poll_output().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_commit_with_only_a_marker_is_an_empty_transcript() {
+    let mut mock = Mock::start().await;
+    let (mut stt, mut conn) = ready_provider(&mut mock).await;
+
+    within(stt.request_finalize()).await.unwrap();
+    assert_commit_frame(&read_frame(&mut conn.ws).await);
+    committed(&mut conn.ws, "<|speaker:0|>").await;
     expect_done(&mut stt).await;
     assert!(stt.poll_output().await.unwrap().is_none());
 }

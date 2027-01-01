@@ -146,15 +146,10 @@ async fn drama3_live_http_streams() {
     assert_streams("http", MODEL).await;
 }
 
-/// The S3 Pro models go through the same `model` header as Drama 3, over the WebSocket.
+/// The S3 Pro model goes through the same `model` header as Drama 3, over the WebSocket.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn s3_pro_live_ws_streams() {
     assert_streams("ws", "s3-pro").await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn s3_pro_free_live_ws_streams() {
-    assert_streams("ws", "s3-pro-free").await;
 }
 
 /// Decides whether Fish accepts a request without `reference_id` (plan §9 Q3).
@@ -176,10 +171,10 @@ async fn drama3_live_without_voice() {
 }
 
 /// Drama 3 speaks a known phrase; the VAD gate drops the silence padding; the gated 16 kHz
-/// frames stream to `transcribe-1` at real-time pace; one commit ends the utterance.
+/// frames stream to `transcribe-2-pro` at real-time pace; one commit ends the utterance.
 /// The transcript is never printed, only the matched word count and timings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn transcribe_1_live_vad_gated_roundtrip() {
+async fn transcribe_2_pro_live_vad_gated_roundtrip() {
     let Some(key) = live_key() else { return };
 
     // 48 kHz stereo s16le of the phrase, 1 s of silence before and 2 s after. The tail is longer
@@ -271,5 +266,9 @@ async fn transcribe_1_live_vad_gated_roundtrip() {
         matched >= 7,
         "matched {matched} of {} words (transcript not printed)",
         STT_WORDS.len()
+    );
+    assert!(
+        !transcript.contains("<|"),
+        "the transcript holds a speaker marker (transcript not printed)"
     );
 }

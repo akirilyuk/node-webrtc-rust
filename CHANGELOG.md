@@ -8,6 +8,12 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.36.1] - 2027-01-01
+
+### Changed
+
+- **fishaudio:** Every Fish Audio TTS request now carries a `reference_id`. Without one, Fish can speak in a different voice on each request. The order is the project voice (`tts.voice`), then `FISH_VOICE_ID`, then the new catalog default voice "Sarah" (`933563129e564b19a115bedd57b7406a`, `defaultTtsVoice` of `fishaudio` in the voice catalog). `reference_id` is no longer omitted.
+
 ## [0.36.0] - 2027-01-01
 
 ### Changed

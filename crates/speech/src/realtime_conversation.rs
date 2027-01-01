@@ -19,7 +19,8 @@
 //!   to be final: the whole user turn stays open, whatever the pause.
 //! - A tool call and the end of the session also make the user turn final. A tool call splits the
 //!   turn at `E` of the open agent turn as above: what was said before `E` is one final and what
-//!   follows is another.
+//!   follows is another. The agent holds a tool call for a moment when the user's last words may
+//!   still arrive (`TOOL_CALL_SETTLE_MS` in `realtime_agent`).
 //! - An agent turn is final where its item closes.
 //! - Text that belongs to a turn that is already final (a user fragment before `E`, an agent
 //!   fragment before the user speech that followed it) is appended to that item. `E` grows from
@@ -409,6 +410,12 @@ impl ConversationLog {
         e.open = false;
         e.closed_before_ms = agent_end_ms;
         (Some(e.item.clone()), next)
+    }
+
+    /// Derived finals: arrival of the last fragment of the open user turn.
+    pub fn open_user_text_at(&self) -> Option<u64> {
+        let i = self.open_user().filter(|_| self.derive_finals)?;
+        self.items[i].fragments.last().map(|f| f.at)
     }
 
     /// Derived finals: a tool call makes the user turn that caused it final. When the agent's text

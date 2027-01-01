@@ -1,6 +1,7 @@
 //! Transcript finals that `RealtimeVoiceAgent` derives for a vendor without any (OpenAI Live):
 //! the scripted `MockS2s` with `emits_transcript_finals` off, tokio paused time.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,11 +9,11 @@ use bytes::Bytes;
 use node_webrtc_rust_speech::s2s::{S2sOutput, S2sSessionConfig, S2sSpeaker, S2sVendor};
 use node_webrtc_rust_speech::{
     ConversationItem, RealtimeEvent, RealtimeEventKind as K, RealtimeVoiceAgent,
-    RealtimeVoiceAgentConfig, TextSource, VendorRegistry,
+    RealtimeVoiceAgentConfig, TextSource, ToolCallAnswer, VendorRegistry,
 };
 use node_webrtc_rust_vendor_mock::{MockS2s, MockS2sFactory};
 use tokio::sync::broadcast;
-use tokio::time::sleep;
+use tokio::time::{sleep, Instant};
 
 struct H {
     agent: RealtimeVoiceAgent,
@@ -21,6 +22,10 @@ struct H {
 }
 
 async fn harness(vendor_finals: bool) -> H {
+    harness_with(vendor_finals, |_| {}).await
+}
+
+async fn harness_with(vendor_finals: bool, tweak: impl FnOnce(&mut RealtimeVoiceAgentConfig)) -> H {
     let mock = MockS2s::new(24_000);
     mock.set_emits_transcript_finals(vendor_finals);
     mock.set_emits_response_end(vendor_finals);
@@ -29,7 +34,8 @@ async fn harness(vendor_finals: bool) -> H {
         S2sVendor::Openai,
         Arc::new(MockS2sFactory::new(mock.clone())),
     );
-    let cfg = RealtimeVoiceAgentConfig::new(S2sSessionConfig::new(S2sVendor::Openai));
+    let mut cfg = RealtimeVoiceAgentConfig::new(S2sSessionConfig::new(S2sVendor::Openai));
+    tweak(&mut cfg);
     let agent = RealtimeVoiceAgent::new(cfg, Arc::new(reg));
     agent.attach(Arc::new(|_, _| Ok(())));
     let rx = agent.subscribe_events();
@@ -64,16 +70,67 @@ impl H {
     }
 
     fn tool_call(&self) {
+        self.tool_call_id("c1");
+    }
+
+    fn tool_call_id(&self, id: &str) {
         self.mock.send(S2sOutput::ToolCall {
-            call_id: "c1".into(),
+            call_id: id.into(),
             name: "lookup".into(),
             arguments: "{}".into(),
         });
     }
 
+    fn cancel(&self, ids: &[&str]) {
+        self.mock.send(S2sOutput::ToolCallCancelled {
+            call_ids: ids.iter().map(|id| id.to_string()).collect(),
+        });
+    }
+
+    /// Counts the calls that reach the tool handler.
+    fn count_handler_calls(&self) -> Arc<AtomicUsize> {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        self.agent.set_tool_handler(Some(Arc::new(move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                ToolCallAnswer {
+                    output: "ok".into(),
+                    is_error: false,
+                }
+            })
+        })));
+        calls
+    }
+
+    /// Counts the written frames that are not silence.
+    fn count_voiced_frames(&self) -> Arc<AtomicUsize> {
+        let voiced = Arc::new(AtomicUsize::new(0));
+        let count = voiced.clone();
+        self.agent.detach_media();
+        let writer = move |pcm: Bytes, _| {
+            let is_voiced = pcm.iter().any(|b| *b != 0);
+            count.fetch_add(usize::from(is_voiced), Ordering::SeqCst);
+            Ok(())
+        };
+        self.agent.resume_media(Arc::new(writer)).unwrap();
+        voiced
+    }
+
+    fn tool_items(&self) -> usize {
+        let items = self.agent.conversation();
+        let is_call = |i: &&ConversationItem| matches!(i, ConversationItem::ToolCall { .. });
+        items.iter().filter(is_call).count()
+    }
+
     /// Lets the agent handle what was sent; far shorter than any playback.
     async fn settle(&self) {
         sleep(Duration::from_millis(5)).await;
+    }
+
+    /// Lets the hold of a tool call that came right after the user's words end.
+    async fn hold_ends(&self) {
+        sleep(Duration::from_millis(405)).await;
     }
 
     /// Lets playback drain, so the open agent item finishes.
@@ -96,7 +153,11 @@ impl H {
                     assert!(ev.is_final);
                     format!("A:{text}")
                 }
-                (K::ToolCall, _) => "tool".into(),
+                (K::ToolCall, _) => match ev.call_id.as_deref() {
+                    Some("c1") => "tool".into(),
+                    id => format!("tool {id:?}"),
+                },
+                (K::ToolCallCancelled, _) => format!("cancelled {:?}", ev.call_ids),
                 (K::Closed, _) => "closed".into(),
                 (_, Some(ConversationItem::User { text, .. })) => format!("u:{text}"),
                 (_, Some(ConversationItem::Agent { text, .. })) => format!("a:{text}"),
@@ -336,7 +397,7 @@ async fn user_final_comes_before_the_tool_call() {
     let mut h = harness(false).await;
     h.user("what time is it", 1000);
     h.tool_call();
-    h.settle().await;
+    h.hold_ends().await;
     assert_eq!(
         h.story(),
         ["U:what time is it", "u:what time is it", "tool"]
@@ -527,7 +588,7 @@ async fn tool_call_during_playback_splits_the_next_question() {
     h.audio(5000);
     h.user("Q2", 4000);
     h.tool_call();
-    h.settle().await;
+    h.hold_ends().await;
     assert_eq!(h.story(), ["U:Q1", "u:Q1", "U:Q2", "u:Q2", "tool"]);
     sleep(Duration::from_secs(6)).await;
     assert_eq!(h.story(), ["A:Answer", "a:Answer"]);
@@ -544,7 +605,7 @@ async fn tool_call_with_a_second_fragment_close_to_the_first_is_one_final() {
     h.user("Q2", 4000);
     h.user("more", 4300);
     h.tool_call();
-    h.settle().await;
+    h.hold_ends().await;
     assert_eq!(h.story(), ["U:Q1", "u:Q1", "U:Q2more", "u:Q2more", "tool"]);
 }
 
@@ -556,7 +617,7 @@ async fn tool_call_with_a_second_fragment_overlapping_the_agent_is_one_final() {
     h.agent("Answer", 1500);
     h.audio(5000);
     h.tool_call();
-    h.settle().await;
+    h.hold_ends().await;
     assert_eq!(h.story(), ["U:Q1Q2", "u:Q1Q2", "tool"]);
 }
 
@@ -568,7 +629,7 @@ async fn late_fragment_after_the_tool_call_split_joins_the_first_question() {
     h.audio(5000);
     h.user("Q2", 4000);
     h.tool_call();
-    h.settle().await;
+    h.hold_ends().await;
     h.story();
     // Starts before the agent's end (2200): belongs to Q1.
     h.user("late", 2100);
@@ -584,7 +645,7 @@ async fn agent_first_then_one_question_then_tool_call_is_one_final() {
     h.audio(5000);
     h.user("Q1", 1000);
     h.tool_call();
-    h.settle().await;
+    h.hold_ends().await;
     assert_eq!(h.story(), ["U:Q1", "u:Q1", "tool"]);
 }
 
@@ -674,4 +735,295 @@ async fn interruption_while_detached_ends_speaking_although_the_playback_report_
     h.agent.resume_media(Arc::new(|_, _| Ok(()))).unwrap();
     h.agent.stop().await.unwrap();
     assert_eq!(h.story(), ["closed"]);
+}
+
+// ---- tool calls that wait for the last words of the question ----
+
+/// Live run 53079918118: the last word came 2 ms after the call, 279 ms after the word before it.
+#[tokio::test(start_paused = true)]
+async fn last_word_just_after_the_tool_call_is_in_the_one_final_before_it() {
+    let mut h = harness(false).await;
+    h.user("what time", 4600);
+    h.user(" is", 4800);
+    sleep(Duration::from_millis(277)).await;
+    h.tool_call();
+    sleep(Duration::from_millis(2)).await;
+    h.user(" it?", 5000);
+    h.hold_ends().await;
+    assert_eq!(
+        h.story(),
+        ["U:what time is it?", "u:what time is it?", "tool"]
+    );
+    h.agent.stop().await.unwrap();
+    assert_eq!(h.story(), ["closed"]);
+}
+
+/// The hold counts from the last word, not from the call.
+#[tokio::test(start_paused = true)]
+async fn tool_call_waits_only_for_the_rest_of_the_settle_time() {
+    let mut h = harness(false).await;
+    h.user("what time is it", 1000);
+    sleep(Duration::from_millis(300)).await;
+    h.tool_call();
+    sleep(Duration::from_millis(95)).await;
+    assert!(h.story().is_empty());
+    sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        h.story(),
+        ["U:what time is it", "u:what time is it", "tool"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_call_with_an_old_last_word_or_no_open_question_is_not_held() {
+    let mut h = harness(false).await;
+    h.tool_call_id("c0");
+    h.settle().await;
+    assert_eq!(h.story(), [r#"tool Some("c0")"#]);
+    h.user("what time is it", 1000);
+    sleep(Duration::from_millis(400)).await;
+    h.tool_call();
+    h.tool_call_id("c2");
+    h.settle().await;
+    assert_eq!(
+        h.story(),
+        [
+            "U:what time is it",
+            "u:what time is it",
+            "tool",
+            r#"tool Some("c2")"#
+        ]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_call_hold_is_capped_while_words_keep_coming_and_later_words_are_not_lost() {
+    let mut h = harness(false).await;
+    h.user("w0", 1000);
+    h.tool_call();
+    for i in 1..8 {
+        sleep(Duration::from_millis(50)).await;
+        h.user(&format!(" w{i}"), 1000 + i * 200);
+    }
+    sleep(Duration::from_millis(45)).await;
+    assert!(h.story().is_empty(), "395 ms after the call");
+    sleep(Duration::from_millis(10)).await;
+    let text = "w0 w1 w2 w3 w4 w5 w6 w7";
+    assert_eq!(
+        h.story(),
+        [format!("U:{text}"), format!("u:{text}"), "tool".into()]
+    );
+    h.user(" w8", 2600);
+    h.settle().await;
+    h.agent.stop().await.unwrap();
+    assert_eq!(h.story(), ["U: w8", "u: w8", "closed"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn held_tool_calls_keep_their_order_and_come_once() {
+    let mut h = harness(false).await;
+    let handled = h.count_handler_calls();
+    h.user("both", 1000);
+    h.tool_call();
+    sleep(Duration::from_millis(100)).await;
+    h.tool_call_id("c2");
+    h.tool_call();
+    sleep(Duration::from_millis(100)).await;
+    h.tool_call_id("c3");
+    sleep(Duration::from_millis(195)).await;
+    assert!(h.story().is_empty());
+    sleep(Duration::from_millis(10)).await;
+    assert_eq!(
+        h.story(),
+        [
+            "U:both",
+            "u:both",
+            "tool",
+            r#"tool Some("c2")"#,
+            r#"tool Some("c3")"#
+        ]
+    );
+    sleep(Duration::from_secs(2)).await;
+    assert!(h.story().is_empty());
+    assert_eq!(handled.load(Ordering::SeqCst), 3);
+    assert_eq!(h.mock.tool_results().len(), 3);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_call_cancelled_while_held_never_reaches_the_host() {
+    let mut h = harness(false).await;
+    h.tool_call_id("c0");
+    h.settle().await;
+    assert_eq!(h.story(), [r#"tool Some("c0")"#]);
+    let handled = h.count_handler_calls();
+    h.user("question", 1000);
+    h.tool_call();
+    h.tool_call_id("c2");
+    h.tool_call_id("c3");
+    h.settle().await;
+    h.cancel(&["c1"]);
+    h.settle().await;
+    assert!(h.story().is_empty(), "the host never saw c1");
+    h.cancel(&["c0", "c3"]);
+    h.settle().await;
+    assert_eq!(h.story(), [r#"cancelled ["c0"]"#]);
+    h.hold_ends().await;
+    assert_eq!(
+        h.story(),
+        ["U:question", "u:question", r#"tool Some("c2")"#]
+    );
+    sleep(Duration::from_secs(2)).await;
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+    assert_eq!(h.tool_items(), 2, "c0 and c2");
+}
+
+/// The close of the vendor takes up to 2 s, longer than the hold.
+#[tokio::test(start_paused = true)]
+async fn session_end_while_a_tool_call_is_held_gives_the_final_and_no_tool() {
+    for end in ["stop", "stop with a hanging close", "closed", "fatal error"] {
+        let mut h = harness(false).await;
+        let handled = h.count_handler_calls();
+        h.user("question", 1000);
+        h.tool_call();
+        h.settle().await;
+        match end {
+            "closed" => h.mock.send(S2sOutput::Closed { reason: "x".into() }),
+            "fatal error" => h.mock.send(S2sOutput::Error {
+                code: None,
+                message: "x".into(),
+                fatal: true,
+            }),
+            _ => {
+                h.mock.set_hang_close(end != "stop");
+                h.agent.stop().await.unwrap();
+            }
+        }
+        sleep(Duration::from_secs(3)).await;
+        assert_eq!(h.story(), ["U:question", "u:question", "closed"], "{end}");
+        assert_eq!(handled.load(Ordering::SeqCst), 0, "{end}");
+        assert_eq!(h.tool_items(), 0, "{end}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn vendor_with_its_own_finals_gets_tool_calls_without_a_hold() {
+    let mut h = harness(true).await;
+    h.mock.send(S2sOutput::UserTranscript {
+        text: "what time".into(),
+        is_final: false,
+    });
+    h.tool_call();
+    h.settle().await;
+    assert_eq!(h.story(), ["tool"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn agent_audio_and_text_flow_while_a_tool_call_is_held() {
+    let mut h = harness(false).await;
+    let voiced = h.count_voiced_frames();
+    h.user("question", 1000);
+    h.tool_call();
+    sleep(Duration::from_millis(50)).await;
+    h.audio(1000);
+    h.agent("One", 1300);
+    sleep(Duration::from_millis(250)).await;
+    let played = voiced.load(Ordering::SeqCst);
+    assert!((12..=14).contains(&played), "20 ms frames: {played}");
+    let mut partials = 0;
+    while let Ok(ev) = h.rx.try_recv() {
+        assert_ne!(ev.kind, K::ToolCall, "still held");
+        partials += usize::from(ev.kind == K::AgentTranscriptPartial);
+    }
+    assert_eq!(partials, 1);
+    sleep(Duration::from_millis(105)).await;
+    assert_eq!(h.story(), ["U:question", "u:question", "tool"]);
+}
+
+/// 30 ms just before the hold ends and 30 ms just after it play as three frames, not as two
+/// padded pairs: the shorter wait for the vendor is not the end of its audio.
+#[tokio::test(start_paused = true)]
+async fn end_of_a_hold_does_not_pad_the_agent_audio() {
+    let mut h = harness(false).await;
+    let voiced = h.count_voiced_frames();
+    h.user("question", 1000);
+    h.tool_call();
+    sleep(Duration::from_millis(390)).await;
+    h.audio(30);
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(h.story(), ["U:question", "u:question", "tool"]);
+    h.audio(30);
+    h.playback_ends().await;
+    assert_eq!(voiced.load(Ordering::SeqCst), 3);
+}
+
+/// An interruption that ends the question releases the call at once. After a greeting the question
+/// stays open, and the call waits for its settle time. A blocking playback report delays neither.
+#[tokio::test(start_paused = true)]
+async fn interruption_while_a_tool_call_is_held_does_not_lose_it_although_the_report_blocks() {
+    let mut h = harness(false).await;
+    h.mock.set_block_report(true);
+    h.user("question", 1000);
+    h.tool_call();
+    h.agent("Well", 2000);
+    h.audio(5000);
+    h.settle().await;
+    assert!(h.story().is_empty());
+    h.mock.send(S2sOutput::Interrupted { output_index: None });
+    h.settle().await;
+    assert_eq!(
+        h.story(),
+        ["U:question", "u:question", "A:Well", "a:Well", "tool"]
+    );
+
+    let mut h = harness(false).await;
+    h.mock.set_block_report(true);
+    h.agent("Hello", 0);
+    h.audio(5000);
+    h.user("question", 1000);
+    h.tool_call();
+    h.settle().await;
+    h.mock.send(S2sOutput::Interrupted { output_index: None });
+    h.settle().await;
+    assert_eq!(h.story(), ["A:Hello", "a:Hello"]);
+    h.hold_ends().await;
+    assert_eq!(h.story(), ["U:question", "u:question", "tool"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn tool_timeout_starts_when_the_held_call_is_emitted() {
+    let mut h = harness_with(false, |cfg| cfg.tool_timeout_ms = 500).await;
+    let t0 = Instant::now();
+    h.user("question", 1000);
+    h.tool_call();
+    let (mut called, mut answered) = (None, None);
+    while answered.is_none() {
+        let ev = h.rx.recv().await.unwrap();
+        match ev.kind {
+            K::ToolCall => called = Some(t0.elapsed().as_millis()),
+            K::ToolResult => answered = Some(t0.elapsed().as_millis()),
+            _ => {}
+        }
+    }
+    let (called, answered) = (called.unwrap(), answered.unwrap());
+    assert!((395..=405).contains(&called), "{called}");
+    assert!((495..=505).contains(&(answered - called)), "{answered}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn detach_and_resume_while_a_tool_call_is_held_emit_it_once() {
+    for resume_in_hold in [true, false] {
+        let mut h = harness(false).await;
+        let handled = h.count_handler_calls();
+        h.user("question", 1000);
+        h.tool_call();
+        h.settle().await;
+        h.agent.detach_media();
+        if !resume_in_hold {
+            h.hold_ends().await;
+        }
+        h.agent.resume_media(Arc::new(|_, _| Ok(()))).unwrap();
+        sleep(Duration::from_secs(2)).await;
+        assert_eq!(h.story(), ["U:question", "u:question", "tool"]);
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+    }
 }
